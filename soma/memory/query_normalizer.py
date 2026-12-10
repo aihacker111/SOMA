@@ -337,6 +337,19 @@ class QueryNormalizer:
             if abs(len(best_p) - len(low)) <= 3:
                 return self._match_case(word, best_p)
 
+        # 4. Dynamic Phonetic-Prefix fallback for truncated/cross-lingual terms (e.g. 'fotosyn' -> 'photosynthesis')
+        if len(low) >= 5 and len(sk) >= 3:
+            prefix_hits: List[str] = []
+            for v_sk, v_words in self._by_phonetic.items():
+                if len(v_sk) > len(sk) and v_sk.startswith(sk):
+                    for vw in v_words:
+                        if vw[0] == low[0] or (low.startswith("f") and vw.startswith("ph")):
+                            prefix_hits.append(vw)
+            if 1 <= len(prefix_hits) <= 3:
+                best_pref = min(prefix_hits, key=lambda c: len(c))
+                if len(best_pref) - len(low) <= 7:
+                    return self._match_case(word, best_pref)
+
         return word
 
     def normalize(self, text: str) -> Tuple[str, bool]:

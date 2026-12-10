@@ -77,7 +77,15 @@ class InteractiveTerminalMind:
 
         self.hippocampus = SharedHippocampus.load(run_dir / "hippocampus_memories.json")
         self.rom_rag = MiniRAGTruthStore(rom_path=run_dir / "truth_rom.jsonl")
-        self.normalizer = QueryNormalizer(extra_vocab=self.rom_rag.vocabulary())
+        extra_words = set(self.rom_rag.vocabulary())
+        # Dynamically harvest clean alphabetic words from loaded BPE tokenizer vocab (if available)
+        hf_tok = getattr(self.tokenizer, "_hf_tok", None)
+        if hf_tok is not None and hasattr(hf_tok, "get_vocab"):
+            for raw_tok in hf_tok.get_vocab().keys():
+                cleaned = raw_tok.lstrip("Ġ ").strip()
+                if len(cleaned) >= 4 and cleaned.isalpha():
+                    extra_words.add(cleaned.lower())
+        self.normalizer = QueryNormalizer(extra_vocab=extra_words)
         self.rag_enabled = True
 
         dict_p = run_dir / "cellular_dictionary.json"
