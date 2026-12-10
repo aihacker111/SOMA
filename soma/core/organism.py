@@ -325,7 +325,7 @@ class EvoOrganism(nn.Module):
         self,
         input_ids: torch.Tensor,
         loops: Optional[int] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Ultra-fast pure-text pretraining forward pass (skips Vision & Voice during Stage 1 Language Pretraining).
         Trains the exact same `token_emb`, `engram_ram`, `cells[0]`, and `final_norm` inherited by Stages 2-3!
