@@ -7,13 +7,14 @@
 #   python main.py chat --run-dir runs/cuda_final_v07 --device cpu --voice
 
 set -euo pipefail
+DEVICE="${DEVICE:-cuda:0}"
 
 echo "=== [0/5] Downloading all real open scientific datasets (13,682 records) ==="
 python main.py download-data
 
 echo "=== [1/5] STAGE 1 (40%): Language + Engram RAM Foundation (SciQ -> Cell 0 Broca) ==="
 python main.py evolve \
-  --device cuda --amp --compile \
+  --device "${DEVICE}" --amp --compile \
   --data-mode real \
   --epochs language \
   --steps-per-epoch 800 \
@@ -24,7 +25,7 @@ python main.py evolve \
 
 echo "=== [2/5] STAGE 2 (20%): Mini-RAG ROM Reading + Symbolic Reasoning (AI Feynman + MiniF2F Lean 4) ==="
 python main.py evolve \
-  --device cuda --amp \
+  --device "${DEVICE}" --amp \
   --resume runs/cuda_s1_lang \
   --data-mode real \
   --epochs math,proof \
@@ -35,7 +36,7 @@ python main.py evolve \
 
 echo "=== [3/5] STAGE 3 (20%): Vision & World Model JEPA + FSQ Bus (Physics + E. coli DNA Biology) ==="
 python main.py evolve \
-  --device cuda --amp \
+  --device "${DEVICE}" --amp \
   --resume runs/cuda_s2_logic \
   --data-mode real \
   --epochs physics,biology \
@@ -46,7 +47,7 @@ python main.py evolve \
 
 echo "=== [4/5] STAGE 4 (10%): Executable Coding, ARC-AGI & Self-Reflection (CS + Sleep STaR) ==="
 python main.py evolve \
-  --device cuda --amp \
+  --device "${DEVICE}" --amp \
   --resume runs/cuda_s3_world \
   --data-mode real \
   --epochs cs \
@@ -58,7 +59,7 @@ python main.py evolve \
 echo "=== [5/5] STAGE 5 (10%): Dedicated Self-Evolving Neural Voice (Warm Glottal Vocal Tract) ==="
 # Optional: drop real human .wav clips into data/speech_wavs/<word>/*.wav before this stage!
 python main.py evolve \
-  --device cuda --amp \
+  --device "${DEVICE}" --amp \
   --resume runs/cuda_s4_cs \
   --data-mode real \
   --epochs voice \

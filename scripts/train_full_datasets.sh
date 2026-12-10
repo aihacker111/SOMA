@@ -17,6 +17,9 @@ set -euo pipefail
 # Customize corpus cap per source if disk is limited (0 = FULL TinyStories + FULL Simple Wiki;
 # note FineWeb-Edu sample-10BT is huge, so we recommend 500-2000 MB for FineWeb-Edu!)
 FINEWEB_MB="${FINEWEB_MB:-500}"
+DEVICE="${DEVICE:-cuda:0}"
+
+echo "=== Training on device: ${DEVICE} | FINEWEB_MB=${FINEWEB_MB} ==="
 
 echo "=== [Phase 0A] Downloading all 6 real scientific datasets (SciQ, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA) ==="
 python main.py download-data
@@ -33,7 +36,7 @@ echo "=== [Phase 1] Full-Scale Language Pretraining (Chinchilla Over-trained: ~4
 # 15,000 steps x 64 batch x 2 grad-accum x 256 seq_len = ~491,520,000 tokens (~100x Chinchilla for 5M model!)
 python main.py pretrain-lang \
   --corpus-dir data/corpus \
-  --device cuda --amp --compile \
+  --device "${DEVICE}" --amp --compile \
   --steps 15000 \
   --batch-size 64 \
   --grad-accum 2 \
@@ -48,7 +51,7 @@ python main.py pretrain-lang \
 
 echo "=== [Phase 2] Full Scientific SFT + Mini-RAG ROM Grounding (SciQ 11,679 samples) ==="
 python main.py evolve \
-  --device cuda --amp \
+  --device "${DEVICE}" --amp \
   --resume runs/full_s1_pretrain \
   --data-mode real \
   --epochs language \
@@ -59,7 +62,7 @@ python main.py evolve \
 
 echo "=== [Phase 3A] Multimodal Evolution: Symbolic Math & Formal Lean 4 Proofs (AI Feynman + MiniF2F) ==="
 python main.py evolve \
-  --device cuda --amp \
+  --device "${DEVICE}" --amp \
   --resume runs/full_s2_sft \
   --data-mode real \
   --epochs math,proof \
@@ -70,7 +73,7 @@ python main.py evolve \
 
 echo "=== [Phase 3B] Multimodal Evolution: Physics, Genomics Biology & Visual CS (AI Feynman + DNA + ARC-AGI + MBPP) ==="
 python main.py evolve \
-  --device cuda --amp \
+  --device "${DEVICE}" --amp \
   --resume runs/full_s3_logic \
   --data-mode real \
   --epochs physics,biology,cs \

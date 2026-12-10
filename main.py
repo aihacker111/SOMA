@@ -472,7 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pre = sub.add_parser("pretrain-lang", help="Stage 1: High-throughput Language Pretraining on packed BPE memmaps")
     p_pre.add_argument("--corpus-dir", default="data/corpus")
-    p_pre.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_pre.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_pre.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
     p_pre.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
     p_pre.add_argument("--steps", type=int, default=10000)
@@ -491,7 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.set_defaults(func=cmd_pretrain_lang)
 
     p_inspect = sub.add_parser("inspect", help="Inspect v0.4 parameter budget (500K->5M), device, and loaded real datasets")
-    p_inspect.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_inspect.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_inspect.add_argument("--amp", action="store_true")
     p_inspect.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
     p_inspect.add_argument("--data-dir", default="data")
@@ -502,7 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.set_defaults(func=cmd_inspect)
 
     p_evolve = sub.add_parser("evolve", help="Run 5-epoch evolution on Real / Hybrid / Synthetic scientific datasets")
-    p_evolve.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_evolve.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_evolve.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
     p_evolve.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
     p_evolve.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
@@ -529,14 +529,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_reason.add_argument("--samples", type=int, default=3)
     p_reason.add_argument("--loops", type=int, default=6)
     p_reason.add_argument("--reflect", action="store_true", help="Enable 2-Pass Sandbox Self-Reflection")
-    p_reason.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_reason.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_reason.add_argument("--native-lean", action="store_true")
     p_reason.add_argument("--seed", type=int, default=42)
     p_reason.set_defaults(func=cmd_reason)
 
     p_chat = sub.add_parser("chat", help="Interactive Terminal Mind (Language + Reasoning + Vision + Voice + /teach)")
     p_chat.add_argument("--run-dir", default="runs/live_demo", help="Checkpoint directory to load/save mind state")
-    p_chat.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_chat.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_chat.add_argument("--loops", type=int, default=4, help="Thinking loops per turn")
     p_chat.add_argument("--max-cells", type=int, default=10)
     p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")

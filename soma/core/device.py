@@ -30,21 +30,31 @@ def set_seed(seed: int) -> None:
 
 
 def resolve_device(requested: str = "auto", use_amp: bool = False) -> RuntimeDevice:
-    """Resolve runtime device with explicit support for 'cuda', 'cpu', 'mps', and 'auto'."""
+    """Resolve runtime device with explicit support for 'cuda', 'cuda:<idx>', 'cpu', 'mps', and 'auto'."""
     req = requested.strip().lower()
-    if req not in {"auto", "cuda", "cpu", "mps"}:
-        raise ValueError(f"Unsupported device '{requested}'. Choose from: auto, cuda, cpu, mps.")
+    is_cuda_indexed = req.startswith("cuda:") and req[5:].isdigit()
+    if req not in {"auto", "cuda", "cpu", "mps"} and not is_cuda_indexed:
+        raise ValueError(
+            f"Unsupported device '{requested}'. Choose from: auto, cpu, mps, cuda, or cuda:<gpu_index> (e.g. cuda:0, cuda:1)."
+        )
 
-    if req == "cuda":
+    if req == "cuda" or is_cuda_indexed:
         if not torch.cuda.is_available():
             raise RuntimeError(
-                "Requested '--device cuda', but CUDA is not available on this machine. "
+                f"Requested '--device {requested}', but CUDA is not available on this machine. "
                 "Install a CUDA-enabled PyTorch build or run with '--device cpu'."
             )
-        device = torch.device("cuda")
-        gpu_name = torch.cuda.get_device_name(0)
+        gpu_idx = int(req.split(":")[1]) if is_cuda_indexed else 0
+        n_gpus = torch.cuda.device_count()
+        if gpu_idx < 0 or gpu_idx >= n_gpus:
+            raise RuntimeError(
+                f"Requested '--device {requested}', but only {n_gpus} CUDA GPU(s) available (valid: 0..{n_gpus - 1})."
+            )
+        torch.cuda.set_device(gpu_idx)
+        device = torch.device(f"cuda:{gpu_idx}")
+        gpu_name = torch.cuda.get_device_name(gpu_idx)
         amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        desc = f"CUDA ({gpu_name}, AMP={'ON' if use_amp else 'OFF'})"
+        desc = f"CUDA:{gpu_idx} ({gpu_name}, AMP={'ON' if use_amp else 'OFF'})"
         return RuntimeDevice(device=device, mode="cuda", use_amp=use_amp, amp_dtype=amp_dtype, description=desc)
 
     if req == "mps":
