@@ -16,10 +16,20 @@ from typing import Dict, List, Optional, Tuple
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_STOPWORDS = {
+    "a", "about", "an", "and", "are", "as", "at", "be", "by", "can", "could",
+    "did", "do", "does", "explain", "for", "from", "get", "give", "had", "has",
+    "have", "hello", "help", "hey", "hi", "how", "i", "if", "in", "into", "is",
+    "it", "its", "know", "like", "make", "me", "more", "my", "no", "not", "of",
+    "ok", "on", "or", "please", "say", "show", "so", "some", "tell", "than",
+    "that", "the", "their", "them", "then", "there", "these", "they", "this",
+    "to", "us", "was", "we", "were", "what", "when", "where", "which", "who",
+    "why", "will", "with", "would", "yes", "you", "your",
+}
 
 
 def _tokenize_query(text: str) -> List[str]:
-    return _TOKEN_RE.findall(text.lower())
+    return [t for t in _TOKEN_RE.findall(text.lower()) if len(t) >= 2 and t not in _STOPWORDS]
 
 
 @dataclass
@@ -59,6 +69,7 @@ class MiniRAGTruthStore:
             TruthFact("physics", "coulomb", "electric force scales inversely with distance squared 1/r^2", "physics_rom"),
             TruthFact("math", "parabola", "quadratic parabola has form a*x^2 + b with symmetric u-shape", "math_rom"),
             TruthFact("math", "linear", "straight line has constant slope a and intercept b: a*x + b", "math_rom"),
+            TruthFact("math", "pythagorean", "Pythagorean theorem: in a right triangle, a^2 + b^2 = c^2 where c is the hypotenuse", "math_rom"),
             TruthFact("proof", "rfl", "definitional identities like a+0=a and a*0=0 close with rfl", "lean_rom"),
             TruthFact("proof", "ring", "polynomial commutativity/associativity/distributivity close with ring", "lean_rom"),
             TruthFact("proof", "omega", "linear integer/natural arithmetic goals close with omega", "lean_rom"),
@@ -106,7 +117,7 @@ class MiniRAGTruthStore:
                 continue
         return added
 
-    def index_from_real_hub(self, real_hub, max_per_dataset: int = 120) -> int:
+    def index_from_real_hub(self, real_hub, max_per_dataset: int = 1500) -> int:
         """Populate external ROM truth table directly from downloaded real datasets."""
         if real_hub is None:
             return 0
@@ -122,7 +133,7 @@ class MiniRAGTruthStore:
                 added += 1
         return added
 
-    def query(self, query_text: str, domain_hint: Optional[str] = None, max_chars: int = 34) -> Tuple[str, Optional[TruthFact]]:
+    def query(self, query_text: str, domain_hint: Optional[str] = None, max_chars: int = 96) -> Tuple[str, Optional[TruthFact]]:
         """Fast BM25 retrieval returning a compact ground-truth ROM hint for `<MEM>` injection."""
         q_toks = _tokenize_query(query_text)
         if not q_toks or not self.facts:
@@ -151,7 +162,7 @@ class MiniRAGTruthStore:
                 best_score = score
                 best_idx = idx
 
-        if best_idx < 0 or best_score < 0.6:
+        if best_idx < 0 or best_score < 2.0:
             return "", None
         chosen = self.facts[best_idx]
         return chosen.fact[:max_chars], chosen
