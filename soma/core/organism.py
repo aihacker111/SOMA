@@ -501,7 +501,7 @@ class EvoOrganism(nn.Module):
     def _apply_repetition_penalty(
         logits_1d: torch.Tensor,
         recent_tokens: List[int],
-        penalty: float = 1.25,
+        penalty: float = 1.12,
         block_tokens: Optional[set[int]] = None,
     ) -> torch.Tensor:
         """Apply frequency + repetition penalty and ban >2 consecutive identical tokens."""
@@ -523,7 +523,7 @@ class EvoOrganism(nn.Module):
                     adjusted[tok] = adjusted[tok] / (penalty ** min(cnt, 4))
                 else:
                     adjusted[tok] = adjusted[tok] * (penalty ** min(cnt, 4))
-                adjusted[tok] = adjusted[tok] - 0.45 * cnt
+                adjusted[tok] = adjusted[tok] - 0.15 * cnt
 
         # Hard ban emitting the same token 3+ times in a row (kills '|||||' and '<THINK><THINK>' loops)
         if len(recent_tokens) >= 2 and recent_tokens[-1] == recent_tokens[-2]:
@@ -579,7 +579,7 @@ class EvoOrganism(nn.Module):
         max_new_tokens: int = 96,
         loops: Optional[int] = None,
         forced_cell_idx: Optional[int] = None,
-        repetition_penalty: float = 1.25,
+        repetition_penalty: float = 1.12,
     ) -> Dict[str, object]:
         """Fast autoregressive generation with cached visual tokens, repetition penalty & Neural Broca translation."""
         self.eval()

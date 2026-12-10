@@ -222,7 +222,8 @@ class LoopedCell(nn.Module):
         p = self.halt_prior_p
         prior_vals = [(1.0 - p) ** k * p for k in range(n_steps - 1)]
         prior_vals.append(max(1.0 - sum(prior_vals), 1e-4))
-        prior = torch.tensor(prior_vals, device=halt_dist.device, dtype=halt_dist.dtype).view(1, n_steps)
+        view_shape = (1,) * (halt_dist.ndim - 1) + (n_steps,)
+        prior = torch.tensor(prior_vals, device=halt_dist.device, dtype=halt_dist.dtype).view(*view_shape)
         q = torch.clamp(halt_dist, min=1e-5)
         prior = torch.clamp(prior, min=1e-5)
         return (q * (q.log() - prior.log())).sum(dim=-1).mean()
@@ -251,8 +252,8 @@ class LoopedCell(nn.Module):
         mid_idx = max(0, (n_loops // 2) - 1)
         mid_h = h
 
-        remaining = torch.ones(bsz, 1, 1, device=x_in.device, dtype=x_in.dtype)
-        expected_steps = torch.zeros(bsz, device=x_in.device, dtype=x_in.dtype)
+        remaining = torch.ones(bsz, seqlen, 1, device=x_in.device, dtype=x_in.dtype)
+        expected_steps = torch.zeros(bsz, seqlen, device=x_in.device, dtype=x_in.dtype)
 
         for step in range(n_loops):
             h_prev = h
@@ -271,15 +272,14 @@ class LoopedCell(nn.Module):
             if step == mid_idx:
                 mid_h = h
 
-            pooled = h.mean(dim=1)
-            # Clamp halting probability slightly away from 0/1 for clean gradient flow
-            p_halt = 0.05 + 0.90 * torch.sigmoid(self.halting_head(pooled))  # (B, 1)
+            # Strictly causal per-token halting: token t NEVER peeks at future tokens or trailing <PAD>s!
+            p_halt = 0.05 + 0.90 * torch.sigmoid(self.halting_head(h))  # (B, L, 1)
 
-            weight = remaining if step == n_loops - 1 else (remaining * p_halt.unsqueeze(-1))
-            step_weights.append(weight.squeeze(-1))  # (B, 1)
+            weight = remaining if step == n_loops - 1 else (remaining * p_halt)
+            step_weights.append(weight)  # (B, L, 1)
             acc_h = acc_h + weight * h
-            expected_steps = expected_steps + remaining.squeeze(-1).squeeze(-1)
-            remaining = remaining * (1.0 - p_halt.unsqueeze(-1))
+            expected_steps = expected_steps + remaining.squeeze(-1)
+            remaining = remaining * (1.0 - p_halt)
 
             if record_trace:
                 with torch.no_grad():
@@ -287,12 +287,12 @@ class LoopedCell(nn.Module):
                     trace.append(
                         LoopStepTrace(
                             loop_idx=step + 1,
-                            halt_prob=round(float(p_halt[0, 0].item()), 3),
+                            halt_prob=round(float(p_halt[0, -1, 0].item()), 3),
                             state_delta=round(delta, 3),
                         )
                     )
 
-        halt_dist = torch.cat(step_weights, dim=-1)  # (B, n_loops), sums to 1
+        halt_dist = torch.cat(step_weights, dim=-1)  # (B, L, n_loops), sums to 1
         halt_kl = self._pondernet_kl(halt_dist)
 
         gate = self.out_gate.view(1, 1, -1)
@@ -301,7 +301,8 @@ class LoopedCell(nn.Module):
 
         vis_summary = out_hidden[:, :num_visual_tokens, :].mean(dim=1)
         jepa_pred = self.jepa_predictor(vis_summary)
-        cell_summary = self.bus_out_proj(out_hidden.mean(dim=1))
+        # Strictly causal prefix summary (visual/prompt tokens ONLY -> zero future leakage & zero <PAD> mismatch!)
+        cell_summary = self.bus_out_proj(vis_summary)
 
         return CellOutput(
             hidden=out_hidden,
