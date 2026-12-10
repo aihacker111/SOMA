@@ -883,7 +883,10 @@ class CellularEvolutionEngine:
                     for i, c in enumerate(self.organism.cells)
                 ],
                 "parameter_breakdown": self.organism.parameter_breakdown(),
-                "state_dict": self.organism.state_dict(),
+                "state_dict": {
+                    k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                    for k, v in self.organism.state_dict().items()
+                },
             },
             ckpt_path,
         )

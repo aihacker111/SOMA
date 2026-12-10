@@ -102,7 +102,12 @@ def load_organism_checkpoint(
         organism.cells[0].specialty = meta[0]["specialty"]
         organism.cells[0].default_loops = meta[0]["default_loops"]
 
-    organism.load_state_dict(ckpt["state_dict"])
+    # Strip torch.compile `._orig_mod.` wrapper prefixes so compiled checkpoints load cleanly anywhere
+    clean_sd = {
+        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+        for k, v in ckpt["state_dict"].items()
+    }
+    organism.load_state_dict(clean_sd)
     organism.to(device)
     specs = {i: cell.specialty for i, cell in enumerate(organism.cells)}
 

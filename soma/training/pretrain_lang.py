@@ -150,7 +150,10 @@ class LanguagePretrainer:
                 ],
                 "pretrain_stats": {"step": step, "val_loss": round(val_loss, 4), "val_ppl": round(val_ppl, 2)},
                 "parameter_breakdown": self.organism.parameter_breakdown(),
-                "state_dict": self.organism.state_dict(),
+                "state_dict": {
+                    k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                    for k, v in self.organism.state_dict().items()
+                },
             },
             ckpt_path,
         )
