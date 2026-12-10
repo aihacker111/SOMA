@@ -272,7 +272,11 @@ class InteractiveTerminalMind:
             surprise = float(F.smooth_l1_loss(self.last_jepa_pred, cur_jepa).item())
             self.state.curiosity = round(min(1.0, max(0.1, 0.5 * self.state.curiosity + 0.5 * min(surprise * 4.0, 1.0))), 2)
 
-        mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa)
+        mem_hint, mem_obj = self.hippocampus.retrieve_hint(
+            cur_jepa,
+            query_text=(None if self.current_image is not None else active_text),
+            min_score=0.75,
+        )
         mem_via_self_fix = False
         if not mem_hint and self.rag_enabled:
             rag_fact_text, _ = self.rom_rag.query(active_text)

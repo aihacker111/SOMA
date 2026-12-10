@@ -55,6 +55,12 @@ _CHAT_BLOCKLIST = (
     "|}",
     "http://",
     "https://",
+    "i'm sorry, but i can't",
+    "i am sorry, but i can't",
+    "i cannot assist",
+    "i can't assist",
+    "i cannot fulfill",
+    "i'm sorry, i can't",
 )
 
 # Curated high-signal conversational & self-identity dialogues so SOMA greets naturally and knows who it is
@@ -789,19 +795,20 @@ class RealDatasetHub:
             self._rom_drill_facts = [(f.key.replace("_", " "), f.fact[:110]) for f in store.facts]
 
         lvl = max(0.0, min(1.0, float(getattr(self, "typo_curriculum_level", 0.35))))
-        typo_prob = 0.25 + 0.30 * lvl  # Scales from ~31% (early) -> ~50% (mature cell fitness)
+        # Keep ~75-85% of prompts clean so clean inputs like "hi" NEVER get over-corrected with `fix:`!
+        typo_prob = 0.12 + 0.16 * lvl  # Scales smoothly from ~15% (early) -> ~25% (mature cell fitness)
 
         def _maybe_mutate(clean_q: str, base_think: str, extra_prob: float = 0.0) -> Tuple[str, str]:
-            q_out, was_mut = mutate_human_typos(clean_q, rng, prob=min(0.65, typo_prob + extra_prob), intensity=lvl)
+            q_out, was_mut = mutate_human_typos(clean_q, rng, prob=min(0.35, typo_prob + extra_prob), intensity=lvl)
             if was_mut:
                 return q_out, f"fix: {clean_q} | {base_think}"
             return q_out, base_think
 
         r = rng.random()
-        # 14% SOMA Identity & Greeting Core with Neural Self-Correction (`fix: ...`) on noisy greetings
+        # 14% SOMA Identity & Greeting Core (keep ~80% clean so "hi"/"hello" always respond naturally!)
         if r < 0.14:
             u, think, ans = rng.choice(SOMA_IDENTITY_DIALOGUES)
-            u_in, think_out = _maybe_mutate(u, think, extra_prob=0.10)
+            u_in, think_out = _maybe_mutate(u, think, extra_prob=0.0)
             img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
             nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
             return ScientificSample(

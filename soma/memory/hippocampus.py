@@ -107,10 +107,12 @@ class SharedHippocampus:
         query_jepa: torch.Tensor,
         query_fsq: Optional[Sequence[int]] = None,
         prefer_other_cell: Optional[int] = None,
+        query_text: Optional[str] = None,
+        min_score: float = 0.65,
     ) -> Tuple[str, Optional[ThoughtMemory]]:
         """
         Retrieve the most relevant verified <THINK> memory from surrounding cells (or self)
-        using cosine similarity on JEPA visual intuition + FSQ symbol overlap.
+        using cosine similarity on JEPA visual intuition + FSQ symbol overlap (+ lexical check for text chat).
         """
         if not self.memories:
             return "", None
@@ -118,11 +120,24 @@ class SharedHippocampus:
         q = query_jepa.detach().cpu().float()
         q_norm = F.normalize(q.unsqueeze(0), dim=-1)
         q_set = set(int(s) for s in query_fsq) if query_fsq else set()
+        q_words = (
+            {w.strip("?!.,|").lower() for w in query_text.split() if len(w.strip("?!.,|")) >= 2}
+            if query_text
+            else set()
+        )
 
         best_mem: Optional[ThoughtMemory] = None
         best_score = -1e9
 
         for mem in self.memories:
+            # For text-only chat queries, require genuine lexical relevance so unrelated SciQ/math memories
+            # never pollute simple greetings like "hi" just because sparse 32x32 text images have similar norms.
+            if q_words:
+                mem_clean = mem.prompt.replace("<LANG>", " ").replace("|", " ").lower()
+                mem_words = {w.strip("?!.,").lower() for w in mem_clean.split() if len(w.strip("?!.,")) >= 2}
+                if not (q_words & mem_words):
+                    continue
+
             m_vec = torch.tensor(mem.jepa_vec, dtype=torch.float32).unsqueeze(0)
             cos_sim = float(F.cosine_similarity(q_norm, F.normalize(m_vec, dim=-1)).item())
 
@@ -134,12 +149,12 @@ class SharedHippocampus:
 
             # Small bonus for cross-cell knowledge transfer (horizontal thought sharing)
             cross_bonus = 0.05 if (prefer_other_cell is not None and mem.source_cell != prefer_other_cell) else 0.0
-            score = 0.70 * cos_sim + 0.30 * jaccard + cross_bonus
+            score = (0.70 * cos_sim + 0.30 * jaccard + cross_bonus) if q_set else (cos_sim + cross_bonus)
             if score > best_score:
                 best_score = score
                 best_mem = mem
 
-        if best_mem is None or best_score < 0.15:
+        if best_mem is None or best_score < min_score:
             return "", None
         best_mem.times_reused += 1
         return best_mem.compact_hint(), best_mem
