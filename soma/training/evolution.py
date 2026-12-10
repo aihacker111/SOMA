@@ -408,6 +408,12 @@ class CellularEvolutionEngine:
         candidates: List[LoopedCell] = []
         scores: List[float] = []
 
+        # Darwinian selection pressure: during language mitosis, stress-test daughters on noisy typos + ROM grounding!
+        prev_typo_lvl = None
+        if target_epoch == "language" and self.universe.real_hub is not None:
+            prev_typo_lvl = getattr(self.universe.real_hub, "typo_curriculum_level", 0.35)
+            self.universe.real_hub.typo_curriculum_level = 0.85
+
         eval_batch = self.universe.sample_batch(
             epoch=target_epoch,
             batch_size=max(4, min(batch_size, 16)),
@@ -415,6 +421,8 @@ class CellularEvolutionEngine:
             max_seq_len=self.organism.max_seq_len,
             rng=self.rng,
         )
+        if prev_typo_lvl is not None and self.universe.real_hub is not None:
+            self.universe.real_hub.typo_curriculum_level = prev_typo_lvl
         ev_img = eval_batch["images"].to(self.runtime.device)
         ev_nxt = eval_batch["next_images"].to(self.runtime.device)
         ev_inp = eval_batch["input_ids"].to(self.runtime.device)
@@ -777,6 +785,11 @@ class CellularEvolutionEngine:
 
             for step in range(1, steps_per_epoch + 1):
                 self._apply_cosine_lr(step, steps_per_epoch)
+                # Adaptive Typo Curriculum: as Broca cell fitness rises, escalate typo difficulty (0.20 -> 0.85)
+                if epoch == "language" and self.universe.real_hub is not None:
+                    prog = step / max(steps_per_epoch, 1)
+                    fit0 = float(self.organism.cells[0].fitness_ema.item())
+                    self.universe.real_hub.typo_curriculum_level = round(min(0.85, 0.20 + 0.45 * prog + 0.25 * fit0), 3)
                 metrics = self.train_step(epoch=epoch, batch_size=batch_size, loops=loops)
                 recent_losses.append(float(metrics["total_loss"]))
 

@@ -22,9 +22,9 @@ from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
 from soma.core.surgeon import apply_redo_neuron_surgery, measure_dormant_swiglu_ratio
 from soma.core.tokenizer import SymbolTokenizer
+from soma.memory.evolving_lexicon import HebbianEvolvingLexicon
 from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
-from soma.memory.query_normalizer import QueryNormalizer
 from soma.memory.translator import CellularLanguageTranslator
 from soma.modalities.io import (
     capture_screen_tensor,
@@ -77,15 +77,7 @@ class InteractiveTerminalMind:
 
         self.hippocampus = SharedHippocampus.load(run_dir / "hippocampus_memories.json")
         self.rom_rag = MiniRAGTruthStore(rom_path=run_dir / "truth_rom.jsonl")
-        extra_words = set(self.rom_rag.vocabulary())
-        # Dynamically harvest clean alphabetic words from loaded BPE tokenizer vocab (if available)
-        hf_tok = getattr(self.tokenizer, "_hf_tok", None)
-        if hf_tok is not None and hasattr(hf_tok, "get_vocab"):
-            for raw_tok in hf_tok.get_vocab().keys():
-                cleaned = raw_tok.lstrip("Ġ ").strip()
-                if len(cleaned) >= 4 and cleaned.isalpha():
-                    extra_words.add(cleaned.lower())
-        self.normalizer = QueryNormalizer(extra_vocab=extra_words)
+        self.lexicon = HebbianEvolvingLexicon(path=run_dir / "learned_lexicon.json")
         self.rag_enabled = True
 
         dict_p = run_dir / "cellular_dictionary.json"
@@ -117,7 +109,7 @@ class InteractiveTerminalMind:
         print("=====================================================================")
         print(f"  Device      : {self.runtime.description}")
         print(f"  Brain       : {stats['num_cells']} cell(s) | {stats['organism_total']:,} params (Engram RAM={stats['engram_ram']:,}) | loops={self.loops}")
-        print(f"  Memory      : Hippocampus={len(self.hippocampus)} | Mini-RAG ROM={len(self.rom_rag)} truth facts | Neural Voice={'ON' if self.voice_enabled else 'OFF'}")
+        print(f"  Memory      : Hippocampus={len(self.hippocampus)} | Mini-RAG ROM={len(self.rom_rag)} truth facts | Learned Lexicon={len(self.lexicon)} | Neural Voice={'ON' if self.voice_enabled else 'OFF'}")
         print(f"  Checkpoint  : {self.run_dir.resolve()}")
         print("---------------------------------------------------------------------")
         print("  Commands:")
@@ -207,10 +199,11 @@ class InteractiveTerminalMind:
                 self.optimizer.step()
                 done += 1
 
+        pruned_lex = self.lexicon.sleep_prune()
         self.state.energy = 1.0
         self.state.comfort = min(1.0, self.state.comfort + 0.15)
         self.save_state()
-        print(f"  [Sleep] Consolidated {done} replay step(s), restored energy=1.00, saved checkpoint to {self.run_dir}")
+        print(f"  [Sleep] Consolidated {done} replay step(s), pruned {pruned_lex} weak lexicon synapse(s), restored energy=1.00, saved checkpoint to {self.run_dir}")
 
     def save_state(self) -> None:
         ckpt_path = self.run_dir / "organism.pt"
@@ -253,11 +246,24 @@ class InteractiveTerminalMind:
         )
         self.hippocampus.save(self.run_dir / "hippocampus_memories.json")
         self.rom_rag.save(self.run_dir / "truth_rom.jsonl")
+        self.lexicon.save(self.run_dir / "learned_lexicon.json")
         self.translator.save(self.run_dir / "cellular_dictionary.json")
 
+    @staticmethod
+    def _extract_neural_fix(thinking: str) -> str:
+        """Extract SOMA's own neural self-correction from `<THINK>fix: <rewritten> | ...</THINK>`."""
+        t = thinking.strip()
+        if not t.lower().startswith("fix:"):
+            return ""
+        body = t[4:].strip()
+        if "|" in body:
+            body = body.split("|", 1)[0].strip()
+        return body[:120] if len(body) >= 2 else ""
+
     def handle_user_turn(self, user_text: str) -> None:
-        clean_text, was_normalized = self.normalizer.normalize(user_text)
-        active_text = clean_text or user_text
+        # Pure evolutionary pipeline (ZERO static rule-based spellchecker!):
+        # Only recall Hebbian synapses already earned through verified experience.
+        active_text, hebbian_hits = self.lexicon.recall_hint(user_text)
         img = self.current_image if self.current_image is not None else default_text_vision_tensor(active_text, self.organism.image_size)
         prompt = f"<LANG>{active_text[:120]}|"
 
@@ -267,20 +273,43 @@ class InteractiveTerminalMind:
             self.state.curiosity = round(min(1.0, max(0.1, 0.5 * self.state.curiosity + 0.5 * min(surprise * 4.0, 1.0))), 2)
 
         mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa)
+        mem_via_self_fix = False
         if not mem_hint and self.rag_enabled:
             rag_fact_text, _ = self.rom_rag.query(active_text)
-            if not rag_fact_text and was_normalized:
-                rag_fact_text, _ = self.rom_rag.query(user_text)
             if rag_fact_text:
                 mem_hint = f"ROM:{rag_fact_text}"
         full_prompt = f"<MEM>{mem_hint}</MEM>{prompt}" if mem_hint else prompt
 
+        # Pass 1: Raw neural perception & self-denoising inside SOMA's Looped Cells
         gen = self.organism.generate_with_reasoning(
             image=img,
             prompt=full_prompt,
             tokenizer=self.tokenizer,
             loops=self.loops,
         )
+
+        # Pass 2 (Neural Self-RAG): if SOMA's own brain emitted `<THINK>fix: <clean></THINK>`,
+        # re-query Mini-RAG ROM using SOMA's OWN neural rewrite and reinforce Hebbian lexicon if grounded!
+        neural_fix = self._extract_neural_fix(str(gen.get("thinking") or ""))
+        if neural_fix and neural_fix.lower() != active_text.lower():
+            if not mem_hint and self.rag_enabled:
+                rag_fact_2, _ = self.rom_rag.query(neural_fix)
+                if rag_fact_2:
+                    mem_hint = f"ROM:{rag_fact_2}"
+                    mem_via_self_fix = True
+                    img_2 = self.current_image if self.current_image is not None else default_text_vision_tensor(neural_fix, self.organism.image_size)
+                    prompt_2 = f"<MEM>{mem_hint}</MEM><LANG>{neural_fix[:120]}|"
+                    gen = self.organism.generate_with_reasoning(
+                        image=img_2,
+                        prompt=prompt_2,
+                        tokenizer=self.tokenizer,
+                        loops=self.loops,
+                    )
+                    self.lexicon.observe_pair(user_text, neural_fix, reward=1.0)
+                    self.lexicon.save()
+            else:
+                # Mild Hebbian trace when neural rewrite stayed consistent with existing memory
+                self.lexicon.observe_pair(user_text, neural_fix, reward=0.65)
 
         with torch.no_grad():
             inp_1 = torch.tensor(
@@ -306,10 +335,16 @@ class InteractiveTerminalMind:
             f"Energy={self.state.energy:.2f}, Curiosity={self.state.curiosity:.2f}, Comfort={self.state.comfort:.2f}]"
         )
         print(f"│  Vision Input        : {self.current_image_desc}")
-        if was_normalized:
-            print(f"│  Query Normalized    : \"{user_text}\" -> \"{active_text}\"")
+        if hebbian_hits:
+            print(f"│  Hebbian Recall      : {', '.join(hebbian_hits)} (earned from experience)")
+        if neural_fix and neural_fix.lower() != active_text.lower():
+            print(f"│  Neural Self-Fix     : \"{active_text}\" -> \"{neural_fix}\" (by SOMA brain, 0 rules!)")
         if mem_hint:
-            src_info = f"from Cell {mem_obj.source_cell}" if mem_obj is not None else "from Mini-RAG ROM"
+            src_info = (
+                f"from Cell {mem_obj.source_cell}"
+                if mem_obj is not None
+                else ("from Mini-RAG ROM via Neural Self-Fix" if mem_via_self_fix else "from Mini-RAG ROM")
+            )
             print(f"│  Memory <MEM>        : '{mem_hint}' ({src_info})")
         traces = gen.get("loop_traces", {})
         for c_idx, steps in traces.items():  # type: ignore[union-attr]
@@ -423,6 +458,10 @@ class InteractiveTerminalMind:
                 think_str, ans_str = f"learned from human: {arg[:32]}", arg.strip()
 
             loss = self._online_learn_episode(self.last_image, self.last_prompt, think_str, ans_str, steps=4)
+            taught_fix = self._extract_neural_fix(think_str)
+            if taught_fix:
+                self.lexicon.observe_pair(self.last_user_text, taught_fix, reward=1.0)
+                self.lexicon.save()
             jepa_vec = self.organism.encode_visual_latent(self.last_image)
             syms = self.last_gen.get("fsq_symbols") if self.last_gen else None
             src_c = int(self.last_gen["active_cells"][0]) if (self.last_gen and self.last_gen.get("active_cells")) else 0  # type: ignore[index]
@@ -453,7 +492,6 @@ class InteractiveTerminalMind:
                 return True
             key = arg.split()[0][:16]
             self.rom_rag.add_fact("user", key, arg, source="human_rom", persist=True)
-            self.normalizer.add_vocabulary(self.rom_rag.vocabulary())
             print(f"  [Mini-RAG ROM] Saved permanent truth fact (total={len(self.rom_rag)} facts in truth_rom.jsonl)")
             return True
 
