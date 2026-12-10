@@ -462,7 +462,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_dl = sub.add_parser("download-data", help="Download real open datasets (SciQ, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA)")
+    p_dl = sub.add_parser("download-data", help="Download real open datasets (Smol-SmolTalk, Dolly-15k, SciQ, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA)")
     p_dl.add_argument("--data-dir", default="data")
     p_dl.add_argument("--datasets", default="all", help=f"Comma-separated list from: all,{','.join(DATASET_URLS.keys())}")
     p_dl.set_defaults(func=cmd_download_data)
@@ -542,7 +542,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat = sub.add_parser("chat", help="Interactive Terminal Mind (Language + Reasoning + Vision + Voice + /teach)")
     p_chat.add_argument("--run-dir", default="runs/live_demo", help="Checkpoint directory to load/save mind state")
     p_chat.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
-    p_chat.add_argument("--loops", type=int, default=4, help="Thinking loops per turn")
+    p_chat.add_argument("--loops", type=int, default=6, help="Thinking loops per turn")
     p_chat.add_argument("--max-cells", type=int, default=10)
     p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")
     p_chat.add_argument("--seed", type=int, default=42)

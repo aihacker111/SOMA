@@ -166,17 +166,28 @@ def verify_in_sandbox(
         mdl = max(0.0, (1.0 if ok else 0.0) - 0.003 * len(expr))
         return VerificationResult(valid_syntax=valid, ood_mae=0.0 if ok else 1.0, mdl_score=mdl, passed=ok, note=note)
 
-    # 3. Exact structured label verification (ARC-AGI output signature / E. coli DNA promoter)
+    # 3. Exact / conversational-F1 structured label verification (ARC-AGI / DNA / SciQ / Chat SFT)
     if sample.exact_label_target is not None:
         pred_clean = expr.strip().lower()
         tgt_clean = sample.exact_label_target.strip().lower()
         ok = pred_clean == tgt_clean
+        score = 1.0 if ok else 0.0
+        if not ok and sample.epoch == "language":
+            p_words = set(w.strip(".,!?;:\"'()") for w in pred_clean.split() if w.strip(".,!?;:\"'()"))
+            t_words = set(w.strip(".,!?;:\"'()") for w in tgt_clean.split() if w.strip(".,!?;:\"'()"))
+            if len(t_words) >= 3 and p_words:
+                overlap = len(p_words & t_words)
+                prec = overlap / len(p_words)
+                rec = overlap / len(t_words)
+                f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+                score = round(f1, 3)
+                ok = f1 >= 0.45
         return VerificationResult(
             valid_syntax=bool(pred_clean),
-            ood_mae=0.0 if ok else 1.0,
-            mdl_score=1.0 if ok else 0.0,
+            ood_mae=round(1.0 - score, 3),
+            mdl_score=score,
             passed=ok,
-            note=f"exact match ({sample.source_dataset})" if ok else f"expected '{tgt_clean}'",
+            note=f"verified ({sample.source_dataset}, score={score:.2f})" if ok else f"expected '{tgt_clean[:48]}'",
         )
 
     # 4. Numerical OOD Extrapolation (AI Feynman physics slices / parametric math/physics/bio/CS)

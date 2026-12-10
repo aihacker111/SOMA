@@ -21,16 +21,20 @@ DEVICE="${DEVICE:-cuda:1}"
 
 echo "=== Training on device: ${DEVICE} | FINEWEB_MB=${FINEWEB_MB} ==="
 
-echo "=== [Phase 0A] Downloading all 6 real scientific datasets (SciQ, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA) ==="
+echo "=== [Phase 0A] Downloading real Chat SFT & scientific datasets (Smol-SmolTalk, Dolly-15k, SciQ, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA) ==="
 python main.py download-data
 
 echo "=== [Phase 0B] Streaming full pretraining corpora & training BPE tokenizer (vocab=2,048 -> 10-cell cap <= 5M) ==="
-# Stream TinyStories + Simple Wikipedia + FineWeb-Edu (capped at FINEWEB_MB MB per source; set --max-mb 0 for FULL TinyStories/Wiki)
-python main.py prepare-corpus \
-  --sources tinystories,simple_wiki,fineweb_edu \
-  --max-mb "${FINEWEB_MB}" \
-  --vocab-size 2048 \
-  --corpus-dir data/corpus
+# Skip re-packing if train.bin already exists (set FORCE_CORPUS=1 to rebuild)
+if [[ "${FORCE_CORPUS:-0}" == "1" || ! -f "data/corpus/train.bin" ]]; then
+  python main.py prepare-corpus \
+    --sources tinystories,simple_wiki,fineweb_edu \
+    --max-mb "${FINEWEB_MB}" \
+    --vocab-size 2048 \
+    --corpus-dir data/corpus
+else
+  echo "  [Skip] Found existing data/corpus/train.bin — reusing packed BPE corpus (set FORCE_CORPUS=1 to rebuild)."
+fi
 
 echo "=== [Phase 1] Full-Scale Language Pretraining (Chinchilla Over-trained: ~490M tokens, CUDA AMP + compile) ==="
 # 15,000 steps x 64 batch x 2 grad-accum x 256 seq_len = ~491,520,000 tokens (~100x Chinchilla for 5M model!)
@@ -49,13 +53,13 @@ python main.py pretrain-lang \
   --save-every 2500 \
   --run-dir runs/full_s1_pretrain
 
-echo "=== [Phase 2] Full Scientific SFT + Mini-RAG ROM Grounding (SciQ 11,679 samples) ==="
+echo "=== [Phase 2] Full Conversational & Scientific SFT + Mini-RAG ROM (Smol-SmolTalk + Dolly-15k + SciQ + SOMA Identity) ==="
 python main.py evolve \
   --device "${DEVICE}" --amp \
   --resume runs/full_s1_pretrain \
   --data-mode real \
   --epochs language \
-  --steps-per-epoch 1200 \
+  --steps-per-epoch 3000 \
   --batch-size 64 \
   --loops 6 \
   --run-dir runs/full_s2_sft

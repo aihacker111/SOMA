@@ -576,7 +576,7 @@ class EvoOrganism(nn.Module):
         image: torch.Tensor,
         prompt: str,
         tokenizer: SymbolTokenizer,
-        max_new_tokens: int = 64,
+        max_new_tokens: int = 96,
         loops: Optional[int] = None,
         forced_cell_idx: Optional[int] = None,
         repetition_penalty: float = 1.25,

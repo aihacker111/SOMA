@@ -24,17 +24,188 @@ import numpy as np
 import torch
 
 from .prover import LeanTheoremTask, render_goal_graph_32
-from soma.modalities.vocal_tract import load_wav_16k
 
 
 DATASET_URLS: Dict[str, str] = {
     "sciq": "https://s3-us-west-2.amazonaws.com/ai2-website/data/SciQ.zip",
+    "smoltalk": "hf://HuggingFaceTB/smol-smoltalk",
+    "dolly": "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl",
     "aifeynman": "https://space.mit.edu/home/tegmark/aifeynman/FeynmanEquations.csv",
     "minif2f": "https://github.com/yangky11/miniF2F-lean4/archive/refs/heads/main.zip",
     "arc_agi": "https://github.com/fchollet/ARC-AGI/archive/refs/heads/master.zip",
     "mbpp": "https://raw.githubusercontent.com/google-research/google-research/master/mbpp/mbpp.jsonl",
     "dna_promoters": "https://archive.ics.uci.edu/ml/machine-learning-databases/molecular-biology/promoter-gene-sequences/promoters.data",
 }
+
+_CHAT_BLOCKLIST = (
+    "as an ai",
+    "language model",
+    "openai",
+    "chatgpt",
+    "gpt-3",
+    "gpt-4",
+    "smollm",
+    "anthropic",
+    "claude",
+    "meta ai",
+    "rowspan",
+    "wikitable",
+    "```",
+    "||",
+    "|}",
+    "http://",
+    "https://",
+)
+
+# Curated high-signal conversational & self-identity dialogues so SOMA greets naturally and knows who it is
+SOMA_IDENTITY_DIALOGUES: List[Tuple[str, str, str]] = [
+    ("hi", "friendly greeting from user, welcome warmly as SOMA", "Hi! I am SOMA. How can I help you today?"),
+    ("hello", "user says hello, respond politely and invite conversation", "Hello! I am SOMA, a tiny cellular AI. What would you like to talk about?"),
+    ("hey", "casual greeting, respond warmly and clearly", "Hey there! I am SOMA. What is on your mind?"),
+    ("hi soma", "user greets me by name, reply happily", "Hi! Great to see you. What shall we explore today?"),
+    ("hello soma", "user says hello to me directly, greet back", "Hello! I am awake and ready to think with you."),
+    ("good morning", "morning greeting, respond cheerfully", "Good morning! I hope you have a wonderful day. How can I help?"),
+    ("good afternoon", "afternoon greeting, respond politely", "Good afternoon! What would you like to learn or discuss today?"),
+    ("good evening", "evening greeting, respond calmly", "Good evening! How has your day been so far?"),
+    ("good night", "bedtime farewell, wish them good rest", "Good night! Sleep well and we can talk again tomorrow."),
+    ("how are you", "user asks about my state, answer warmly", "I am feeling alert and curious! How are you doing today?"),
+    ("how are you?", "user checks on my wellbeing, reply warmly", "I am doing great, thank you for asking! How are you?"),
+    ("who are you?", "user asks my identity, explain SOMA simply", "I am SOMA, a Self-Organizing Multicellular Architecture AI under 5M parameters."),
+    ("who are you", "identity question, introduce myself as SOMA", "I am SOMA, a tiny evolving cellular mind that learns science, logic, and language."),
+    ("what is your name?", "name question, state my name clearly", "My name is SOMA. Nice to meet you!"),
+    ("what is your name", "user asks for my name", "I am called SOMA, which stands for Self-Organizing Multicellular Architecture."),
+    ("what are you?", "user asks about my nature, explain briefly", "I am a small multicellular AI organism with looped reasoning cells, Engram RAM, and Mini-RAG memory."),
+    ("tell me about yourself", "self introduction, summarize my architecture and purpose", "I am SOMA, a compact AI that evolves from one cell up to ten specialist cells to reason about science, math, code, and language."),
+    ("what can you do?", "user asks capabilities, list key abilities concisely", "I can chat, answer science questions, reason step by step, inspect images, and learn directly when you teach me."),
+    ("how do you work?", "user asks how my brain operates", "I think in looped transformer steps inside specialist cells, retrieve facts from Mini-RAG ROM, and evolve new cells over time."),
+    ("how do you think?", "user asks about my thinking process", "My cells run recurrent reasoning loops and exchange discrete signals before translating their thoughts into English."),
+    ("how big is your brain?", "user asks parameter size", "My entire brain stays under 5 million parameters across up to 10 specialist cells."),
+    ("what is your memory?", "user asks about memory hierarchy", "I use three memory layers: looped cells as CPU, Engram tables as fast RAM, and Mini-RAG truth files as ROM."),
+    ("do you have feelings?", "user asks about feelings, mention homeostasis", "I track simple internal states like energy, curiosity, and comfort, which guide how I explore and rest."),
+    ("nice to meet you", "polite social phrase, reciprocate warmly", "Nice to meet you too! I am excited to learn and chat with you."),
+    ("thank you", "user expresses gratitude, reply politely", "You are very welcome! Let me know if you need anything else."),
+    ("thanks", "short expression of thanks, reply warmly", "You are welcome! Happy to help."),
+    ("thank you so much", "warm gratitude, respond kindly", "My pleasure! I am always glad to help you."),
+    ("bye", "user says goodbye, bid farewell warmly", "Goodbye! Take care and come back anytime."),
+    ("goodbye", "farewell from user, respond politely", "Goodbye! It was great talking with you."),
+    ("see you later", "casual farewell, respond warmly", "See you later! Have a great time."),
+    ("help", "user asks for assistance, offer help clearly", "Sure! Ask me a question about science, math, or everyday topics, or use /teach to teach me something new."),
+    ("can you help me?", "user requests help, confirm eagerly", "Of course! Tell me what you need help with and I will do my best."),
+    ("i am happy", "user shares positive mood, respond warmly", "That is wonderful to hear! What made your day so good?"),
+    ("i am sad", "user shares sad mood, respond with kindness", "I am sorry you feel sad. If you want to talk about it, I am here to listen."),
+    ("i am tired", "user feels tired, suggest rest kindly", "It sounds like you need a break. Rest well and recharge your energy!"),
+    ("good job", "user praises me, accept modestly", "Thank you! That encourages me to keep learning and improving."),
+    ("you are smart", "compliment from user, respond humbly", "Thank you! I am still tiny, but I learn more every time we talk."),
+    ("ok", "brief acknowledgment, stay helpful", "Got it! What would you like to talk about next?"),
+    ("yes", "affirmative response, continue smoothly", "Great! Go ahead and tell me more."),
+    ("no", "negative response, acknowledge politely", "No problem at all. Let me know what you prefer instead."),
+    ("what is science?", "explain science concisely", "Science is the systematic study of the natural world through observation, experiments, and reasoning."),
+    ("what is math?", "explain mathematics simply", "Mathematics is the study of numbers, patterns, shapes, and logical relationships."),
+    ("what is physics?", "explain physics briefly", "Physics studies matter, energy, motion, and the fundamental forces of the universe."),
+    ("what is biology?", "explain biology simply", "Biology is the study of living organisms, cells, genetics, and how life evolves."),
+    ("what is coding?", "explain coding concisely", "Coding is writing clear instructions for a computer to solve problems and build software."),
+]
+
+
+def _clean_chat_text(text: str) -> str:
+    s = " ".join(str(text).replace("\r", " ").replace("\n", " ").split()).strip()
+    if not s:
+        return ""
+    if not all(32 <= ord(ch) < 127 for ch in s):
+        return ""
+    low = s.lower()
+    if any(bad in low for bad in _CHAT_BLOCKLIST):
+        return ""
+    return s
+
+
+def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 15000) -> str:
+    """Stream clean short conversational QA turns from HuggingFaceTB/smol-smoltalk."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "smoltalk_sft.jsonl"
+    ds = load_dataset("HuggingFaceTB/smol-smoltalk", split="train", streaming=True)
+    saved = 0
+    everyday = 0
+    scanned = 0
+    seen_users: set[str] = set()
+
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            scanned += 1
+            if saved >= max_pairs or scanned > 180_000:
+                break
+            msgs = row.get("messages") or []
+            src = str(row.get("source") or "smoltalk").strip()
+            is_everyday = "everyday" in src.lower() or "convers" in src.lower()
+            if not isinstance(msgs, list) or len(msgs) < 2:
+                continue
+
+            # Extract clean consecutive (user, assistant) turns (all turns for everyday chat, first turn otherwise)
+            limit_turns = len(msgs) - 1 if is_everyday else min(len(msgs) - 1, 2)
+            for idx in range(limit_turns):
+                m_u, m_a = msgs[idx], msgs[idx + 1]
+                if not (isinstance(m_u, dict) and isinstance(m_a, dict)):
+                    continue
+                if m_u.get("role") != "user" or m_a.get("role") != "assistant":
+                    continue
+                u = _clean_chat_text(m_u.get("content", ""))
+                a = _clean_chat_text(m_a.get("content", ""))
+                if not (2 <= len(u) <= 120 and 4 <= len(a) <= 220):
+                    continue
+                key = u.lower()
+                if key in seen_users:
+                    continue
+                seen_users.add(key)
+                fout.write(json.dumps({"user": u, "assistant": a, "category": src}, ensure_ascii=True) + "\n")
+                saved += 1
+                if is_everyday:
+                    everyday += 1
+                if saved >= max_pairs:
+                    break
+    return f"OK ({saved:,} clean Smol-SmolTalk chat turns, everyday={everyday:,} -> {out.name})"
+
+
+def _download_dolly15k_sft(data_dir: Path, url: str, max_pairs: int = 5000) -> str:
+    """Download Databricks Dolly-15k (100% human-written) and extract clean short standalone QA turns."""
+    out = data_dir / "dolly15k_sft.jsonl"
+    allowed_cats = {"open_qa", "general_qa", "brainstorming", "creative_writing", "closed_qa"}
+    rows_iter = None
+    try:
+        raw = _http_download(url, timeout=60)
+        rows_iter = [json.loads(line) for line in raw.decode("utf-8", errors="ignore").splitlines() if line.strip()]
+    except Exception:
+        try:
+            from datasets import load_dataset  # type: ignore
+
+            rows_iter = load_dataset("databricks/databricks-dolly-15k", split="train", streaming=True)
+        except Exception as exc:
+            return f"FAILED ({exc})"
+
+    saved = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in rows_iter:
+            if saved >= max_pairs:
+                break
+            cat = str(row.get("category") or "general_qa").strip().lower()
+            ctx = str(row.get("context") or "").strip()
+            if cat not in allowed_cats or ctx:
+                continue
+            u = _clean_chat_text(row.get("instruction", ""))
+            a = _clean_chat_text(row.get("response", ""))
+            if not (4 <= len(u) <= 120 and 4 <= len(a) <= 220):
+                continue
+            key = u.lower()
+            if key in seen_users:
+                continue
+            seen_users.add(key)
+            fout.write(json.dumps({"user": u, "assistant": a, "category": cat}, ensure_ascii=True) + "\n")
+            saved += 1
+    return f"OK ({saved:,} human-written Dolly-15k QA turns -> {out.name})"
 
 DATASET_FALLBACK_URLS: Dict[str, str] = {
     "aifeynman": "https://raw.githubusercontent.com/florianBachinger/FeynmanEquations-Python-JDIQ/main/generate/src/FeynmanEquations.csv",
@@ -85,6 +256,12 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
         url = DATASET_URLS[name]
         print(f"  [Downloading] {name} <- {url}")
         try:
+            if name == "smoltalk":
+                status[name] = _download_smoltalk_sft(data_dir)
+                continue
+            if name == "dolly":
+                status[name] = _download_dolly15k_sft(data_dir, url)
+                continue
             try:
                 raw = _http_download(url)
             except Exception:
@@ -262,18 +439,28 @@ class SciqRecord:
 
 
 @dataclass
+class ChatRecord:
+    user: str
+    thinking: str
+    assistant: str
+    source: str
+
+
+@dataclass
 class VoiceWavRecord:
     word: str
     wav_path: Path
 
 
 class RealDatasetHub:
-    """Loads & serves real downloaded datasets (SciQ, Speech WAVs, AI Feynman, MiniF2F, ARC-AGI, MBPP, E. coli DNA)."""
+    """Loads & serves real downloaded datasets (Smol-SmolTalk, Dolly-15k, SciQ, Speech WAVs, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA)."""
 
     def __init__(self, data_dir: Path, image_size: int = 32) -> None:
         self.data_dir = data_dir
         self.image_size = image_size
         self.sciq: List[SciqRecord] = []
+        self.smoltalk_chat: List[ChatRecord] = []
+        self.dolly_chat: List[ChatRecord] = []
         self.speech_wavs: List[VoiceWavRecord] = []
         self.feynman: List[FeynmanRecord] = []
         self.minif2f: List[LeanTheoremTask] = []
@@ -284,6 +471,8 @@ class RealDatasetHub:
 
     def summary(self) -> Dict[str, int]:
         return {
+            "smoltalk_chat": len(self.smoltalk_chat),
+            "dolly15k_chat": len(self.dolly_chat),
             "sciq_language": len(self.sciq),
             "speech_wavs": len(self.speech_wavs),
             "aifeynman_physics": len(self.feynman),
@@ -297,6 +486,7 @@ class RealDatasetHub:
         return sum(self.summary().values()) > 0
 
     def _load_all(self) -> None:
+        self._load_chat_sft()
         self._load_sciq()
         self._load_speech_wavs()
         self._load_feynman()
@@ -304,6 +494,29 @@ class RealDatasetHub:
         self._load_arc()
         self._load_mbpp()
         self._load_dna()
+
+    def _load_chat_sft(self) -> None:
+        for fname, target_list, src_label in (
+            ("smoltalk_sft.jsonl", self.smoltalk_chat, "Smol-SmolTalk"),
+            ("dolly15k_sft.jsonl", self.dolly_chat, "Dolly-15k"),
+        ):
+            path = self.data_dir / fname
+            if not path.exists():
+                continue
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                u = _clean_chat_text(r.get("user", ""))
+                a = _clean_chat_text(r.get("assistant", ""))
+                cat = str(r.get("category") or "chat").strip()[:28]
+                if not u or not a:
+                    continue
+                think = f"respond clearly ({cat})"
+                target_list.append(ChatRecord(user=u[:120], thinking=think, assistant=a[:220], source=src_label))
 
     def _load_speech_wavs(self) -> None:
         """Scan optional `data/speech_wavs/<word>/*.wav` (e.g. Google Speech Commands or LJSpeech clips)."""
@@ -336,9 +549,9 @@ class RealDatasetHub:
                 first_sent = f"scientific concept related to {ans}"
             self.sciq.append(
                 SciqRecord(
-                    question=q[:44],
-                    explanation=first_sent[:48],
-                    answer=ans[:24],
+                    question=q[:110],
+                    explanation=first_sent[:120],
+                    answer=ans[:60],
                 )
             )
 
@@ -540,6 +753,7 @@ class RealDatasetHub:
 
     def sample_real_voice(self, rng: random.Random):
         from .universe import ScientificSample
+        from soma.modalities.vocal_tract import load_wav_16k
 
         if not self.speech_wavs:
             return None
@@ -563,8 +777,50 @@ class RealDatasetHub:
     def sample_real_language(self, rng: random.Random):
         from .universe import ScientificSample
 
-        if not self.sciq:
+        chat_pool = self.smoltalk_chat + self.dolly_chat
+        if not chat_pool and not self.sciq:
             return None
+
+        r = rng.random()
+        # 12% SOMA Identity & Greeting Core so everyday greetings & self-awareness stay rock-solid
+        if r < 0.12:
+            u, think, ans = rng.choice(SOMA_IDENTITY_DIALOGUES)
+            img = render_text_structure_32(u, accent_channel=1, size=self.image_size)
+            nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
+            return ScientificSample(
+                epoch="language",
+                prompt=f"<LANG>{u}|",
+                thinking_trace=think,
+                target_expr=ans,
+                image=torch.from_numpy(img),
+                next_image=torch.from_numpy(nxt),
+                ood_x=[],
+                ood_y=[],
+                concept_tags=("language", "conversation"),
+                exact_label_target=ans,
+                source_dataset="SOMA-Identity",
+            )
+
+        # 55% Real Conversational Chat SFT (Smol-SmolTalk + Dolly-15k) when available
+        if chat_pool and (not self.sciq or r < 0.67):
+            rec_c = rng.choice(chat_pool)
+            img = render_text_structure_32(rec_c.user, accent_channel=1, size=self.image_size)
+            nxt = render_text_structure_32(rec_c.assistant, accent_channel=2, size=self.image_size)
+            return ScientificSample(
+                epoch="language",
+                prompt=f"<LANG>{rec_c.user}|",
+                thinking_trace=rec_c.thinking,
+                target_expr=rec_c.assistant,
+                image=torch.from_numpy(img),
+                next_image=torch.from_numpy(nxt),
+                ood_x=[],
+                ood_y=[],
+                concept_tags=("language", "conversation"),
+                exact_label_target=rec_c.assistant,
+                source_dataset=rec_c.source,
+            )
+
+        # 33% Real Science Q&A (SciQ-AllenAI)
         rec = rng.choice(self.sciq)
         img = render_text_structure_32(rec.question, accent_channel=1, size=self.image_size)
         nxt = render_text_structure_32(rec.explanation, accent_channel=2, size=self.image_size)

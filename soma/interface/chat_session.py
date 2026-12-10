@@ -234,7 +234,10 @@ class InteractiveTerminalMind:
                     for i, c in enumerate(self.organism.cells)
                 ],
                 "parameter_breakdown": self.organism.parameter_breakdown(),
-                "state_dict": self.organism.state_dict(),
+                "state_dict": {
+                    k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
+                    for k, v in self.organism.state_dict().items()
+                },
             },
             ckpt_path,
         )
@@ -244,7 +247,7 @@ class InteractiveTerminalMind:
 
     def handle_user_turn(self, user_text: str) -> None:
         img = self.current_image if self.current_image is not None else default_text_vision_tensor(user_text, self.organism.image_size)
-        prompt = f"<LANG>{user_text[:48]}|"
+        prompt = f"<LANG>{user_text[:120]}|"
 
         cur_jepa = self.organism.encode_visual_latent(img).detach().cpu()
         if self.last_jepa_pred is not None:
