@@ -1,0 +1,702 @@
+"""Cellular Evolution Engine v0.3:
+  - 5-Epoch Parametric Curriculum (Math -> Mini-Mathlib Proof -> Physics -> Biology -> CS)
+  - Deep Supervision (mid-loop + final-loop) + PonderNet Halting KL + Switch-MoE Load-Balancing
+  - Shared Hippocampus (<MEM> cross-cell thought sharing) + 2-Pass Sandbox Reflection
+  - Sleep Consolidation: STaR / Horizontal Thought Replay across neighboring cells
+  - Mitosis, Darwinian Tournament, Apoptosis (500K -> <=5M) + metrics.jsonl logging
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import random
+import shutil
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from soma.core.cell import LoopedCell
+from soma.core.device import RuntimeDevice, autocast_context
+from soma.core.organism import EvoOrganism
+from soma.core.tokenizer import SymbolTokenizer
+from soma.env.sandbox import SymbolicLibrary, verify_in_sandbox
+from soma.env.universe import ScientificUniverse
+from soma.memory.hippocampus import SharedHippocampus
+from soma.memory.mini_rag import MiniRAGTruthStore
+from soma.memory.translator import CellularLanguageTranslator, format_reasoning_report
+from soma.modalities.vocal_tract import save_wav_16k
+
+
+@dataclass
+class EvolutionEvent:
+    step: int
+    epoch: str
+    event_type: str
+    mother_cell: int
+    child_cell: int
+    specialty: str
+    tournament_scores: List[float]
+    total_params: int
+
+
+class CellularEvolutionEngine:
+    """Orchestrates multi-epoch evolution of an EvoOrganism on CUDA, CPU, or MPS."""
+
+    def __init__(
+        self,
+        organism: EvoOrganism,
+        tokenizer: SymbolTokenizer,
+        universe: ScientificUniverse,
+        runtime: RuntimeDevice,
+        run_dir: Path,
+        lr: float = 1.5e-3,
+        mother_lr_scale: float = 0.15,
+        mutation_std: float = 0.015,
+        tournament_candidates: int = 3,
+        tournament_eval_steps: int = 6,
+        jepa_loss_weight: float = 0.35,
+        deep_supervision_weight: float = 0.25,
+        halt_kl_weight: float = 0.05,
+        load_balance_weight: float = 0.02,
+        broca_loss_weight: float = 0.25,
+        vocal_loss_weight: float = 0.0,
+        sleep_replay_steps: int = 4,
+        use_native_lean: bool = False,
+        resume_dir: Optional[Path] = None,
+        seed: int = 42,
+    ) -> None:
+        self.organism = organism.to(runtime.device)
+        self.tokenizer = tokenizer
+        self.universe = universe
+        self.runtime = runtime
+        self.run_dir = run_dir
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+
+        self.base_lr = lr
+        self.mother_lr_scale = mother_lr_scale
+        self.mutation_std = mutation_std
+        self.tournament_candidates = tournament_candidates
+        self.tournament_eval_steps = tournament_eval_steps
+        self.jepa_loss_weight = jepa_loss_weight
+        self.deep_supervision_weight = deep_supervision_weight
+        self.halt_kl_weight = halt_kl_weight
+        self.load_balance_weight = load_balance_weight
+        self.broca_loss_weight = broca_loss_weight
+        self.vocal_loss_weight = vocal_loss_weight
+        self.sleep_replay_steps = sleep_replay_steps
+        self.use_native_lean = use_native_lean
+        self.rng = random.Random(seed)
+
+        self.resume_dir = resume_dir
+        self.library = SymbolicLibrary.load(resume_dir / "symbolic_library.json") if (resume_dir is not None and resume_dir.exists()) else SymbolicLibrary()
+        self.rom_rag = MiniRAGTruthStore(rom_path=(resume_dir / "truth_rom.jsonl") if (resume_dir is not None and (resume_dir / "truth_rom.jsonl").exists()) else (self.run_dir / "truth_rom.jsonl"))
+        if self.universe.real_hub is not None and self.universe.real_hub.has_any():
+            self.rom_rag.index_from_real_hub(self.universe.real_hub, max_per_dataset=120)
+
+        if resume_dir is not None and resume_dir.exists():
+            self.hippocampus = SharedHippocampus.load(resume_dir / "hippocampus_memories.json")
+            dict_p = resume_dir / "cellular_dictionary.json"
+            self.translator = (
+                CellularLanguageTranslator.load(dict_p)
+                if dict_p.exists()
+                else CellularLanguageTranslator(vocab_size=self.organism.fsq_bus.vocab_size)
+            )
+            hist_p = resume_dir / "evolution_history.json"
+            if hist_p.exists():
+                self.history = [EvolutionEvent(**ev) for ev in json.loads(hist_p.read_text(encoding="utf-8"))]
+            else:
+                self.history = []
+            self.protected_cells = set(range(max(0, self.organism.num_cells - 1)))
+            self.global_step = self.history[-1].step if self.history else 0
+        else:
+            self.hippocampus = SharedHippocampus(max_memories=256)
+            self.translator = CellularLanguageTranslator(vocab_size=self.organism.fsq_bus.vocab_size)
+            self.history = []
+            self.protected_cells = set()
+            self.global_step = 0
+
+        self.lang_log_path = self.run_dir / "emergent_language.jsonl"
+        self.metrics_log_path = self.run_dir / "metrics.jsonl"
+        if resume_dir is None or resume_dir.resolve() != self.run_dir.resolve():
+            for p in (self.lang_log_path, self.metrics_log_path):
+                if p.exists():
+                    p.unlink()
+
+        self.scaler = torch.amp.GradScaler("cuda", enabled=(runtime.use_amp and runtime.mode == "cuda"))
+        self.optimizer = self._build_optimizer(lr_mult=1.0)
+
+    def _cell_specialties(self) -> Dict[int, str]:
+        return {i: c.specialty for i, c in enumerate(self.organism.cells)}
+
+    def _build_optimizer(self, lr_mult: float = 1.0) -> torch.optim.AdamW:
+        eff_lr = self.base_lr * lr_mult
+        shared_params = (
+            list(self.organism.vision_encoder.parameters())
+            + [self.organism.token_emb.weight]
+            + list(self.organism.engram_ram.parameters())
+            + list(self.organism.router.parameters())
+            + list(self.organism.fsq_bus.parameters())
+            + list(self.organism.vocal_tract.parameters())
+            + list(self.organism.final_norm.parameters())
+        )
+        param_groups = [{"params": shared_params, "lr": eff_lr}]
+        for idx, cell in enumerate(self.organism.cells):
+            scale = self.mother_lr_scale if idx in self.protected_cells else 1.0
+            param_groups.append({"params": list(cell.parameters()), "lr": eff_lr * scale})
+        return torch.optim.AdamW(param_groups, weight_decay=1e-4)
+
+    def _apply_cosine_lr(self, step_in_epoch: int, total_steps: int) -> None:
+        progress = min(1.0, max(0.0, step_in_epoch / max(total_steps, 1)))
+        mult = 0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * progress))
+        self.optimizer.param_groups[0]["lr"] = self.base_lr * mult
+        for idx in range(self.organism.num_cells):
+            scale = self.mother_lr_scale if idx in self.protected_cells else 1.0
+            self.optimizer.param_groups[idx + 1]["lr"] = self.base_lr * mult * scale
+
+    def _compute_losses(self, out, target_ids: torch.Tensor) -> Dict[str, torch.Tensor]:
+        lm_loss = F.cross_entropy(
+            out.logits.reshape(-1, out.logits.size(-1)),
+            target_ids.reshape(-1),
+            ignore_index=-100,
+        )
+        # Deep Supervision: supervise intermediate loop state so every loop refines reasoning
+        mid_lm_loss = F.cross_entropy(
+            out.mid_logits.reshape(-1, out.mid_logits.size(-1)),
+            target_ids.reshape(-1),
+            ignore_index=-100,
+        )
+        if out.jepa_target is not None:
+            jepa_loss = F.smooth_l1_loss(out.jepa_pred, out.jepa_target)
+        else:
+            jepa_loss = torch.zeros_like(lm_loss)
+
+        total = (
+            lm_loss
+            + self.deep_supervision_weight * mid_lm_loss
+            + self.jepa_loss_weight * jepa_loss
+            + self.halt_kl_weight * out.halt_kl_loss
+            + self.load_balance_weight * out.load_balance_loss
+        )
+        return {
+            "total": total,
+            "lm": lm_loss,
+            "mid_lm": mid_lm_loss,
+            "jepa": jepa_loss,
+            "halt_kl": out.halt_kl_loss,
+            "lb": out.load_balance_loss,
+        }
+
+    def train_step(self, epoch: str, batch_size: int, loops: Optional[int] = None) -> Dict[str, object]:
+        self.organism.train()
+        batch = self.universe.sample_batch(
+            epoch=epoch,
+            batch_size=batch_size,
+            tokenizer=self.tokenizer,
+            max_seq_len=self.organism.max_seq_len,
+            rng=self.rng,
+        )
+        images = batch["images"].to(self.runtime.device)
+        next_images = batch["next_images"].to(self.runtime.device)
+        input_ids = batch["input_ids"].to(self.runtime.device)
+        target_ids = batch["target_ids"].to(self.runtime.device)
+        samples = batch["samples"]
+
+        self.optimizer.zero_grad(set_to_none=True)
+        broca_loss_val = 0.0
+        vocal_loss_val = 0.0
+        with autocast_context(self.runtime):
+            out = self.organism(images, input_ids, next_images=next_images, loops=loops)
+            losses = self._compute_losses(out, target_ids)
+            total_loss = losses["total"]
+
+            if out.bus_tokens is not None and self.broca_loss_weight > 0.0:
+                tr_inp_list, tr_tgt_list = [], []
+                for s in samples:
+                    en_target = f"{s.epoch}: {s.thinking_trace}"
+                    full_tr = self.tokenizer.encode("<TRANS>" + en_target, max_len=64, add_bos=True, add_eos=True)
+                    tr_inp_list.append(full_tr[:-1])
+                    tr_tgt_list.append([-100 if (pos == 0 or tok == self.tokenizer.PAD_ID) else tok for pos, tok in enumerate(full_tr[1:])])
+                tr_inp = torch.tensor(tr_inp_list, dtype=torch.long, device=self.runtime.device)
+                tr_tgt = torch.tensor(tr_tgt_list, dtype=torch.long, device=self.runtime.device)
+                broca_logits = self.organism.forward_broca_translate(out.bus_tokens.detach(), tr_inp, loops=min(3, loops or self.organism.default_loops))
+                broca_loss = F.cross_entropy(broca_logits.reshape(-1, broca_logits.size(-1)), tr_tgt.reshape(-1), ignore_index=-100)
+                total_loss = total_loss + self.broca_loss_weight * broca_loss
+                broca_loss_val = float(broca_loss.item())
+
+            # Self-Evolving Neural Voice training (active in `voice` & `language` epochs via Differentiable STFT)
+            if epoch in {"voice", "language"} and self.vocal_loss_weight > 0.0:
+                vocal_texts = [s.target_expr for s in samples[: min(4, len(samples))]]
+                real_waves = [getattr(s, "target_wav", None) for s in samples[: min(4, len(samples))]]
+                v_loss = self.organism.compute_vocal_evolution_loss(
+                    vocal_texts,
+                    self.tokenizer,
+                    real_target_waves=real_waves,
+                    loops=min(3, loops or self.organism.default_loops),
+                )
+                w_v = 1.0 if epoch == "voice" else self.vocal_loss_weight
+                total_loss = total_loss + w_v * v_loss
+                vocal_loss_val = float(v_loss.item())
+
+        self.scaler.scale(total_loss).backward()
+        self.scaler.unscale_(self.optimizer)
+        nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=1.0)
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+
+        self.organism.update_jepa_target(momentum=0.98)
+        self.global_step += 1
+
+        step_fitness = float(torch.exp(-losses["lm"].detach()).clamp(0.0, 1.0).item())
+        with torch.no_grad():
+            for idx in out.active_cell_indices:
+                c = self.organism.cells[idx]
+                c.fitness_ema.mul_(0.95).add_(0.05 * step_fitness)
+
+        jepa_val = float(losses["jepa"].item())
+        if out.emergent_symbols is not None:
+            sym_rows = out.emergent_symbols.detach().cpu().tolist()
+            for row_syms, sample in zip(sym_rows, samples):
+                self.translator.observe(
+                    fsq_symbols=row_syms,
+                    epoch=epoch,
+                    concept_tags=sample.concept_tags,
+                    jepa_surprise=jepa_val,
+                )
+
+            if self.global_step % 5 == 0:
+                first_syms = sym_rows[0]
+                en_gloss = self.translator.translate_message(first_syms, out.active_cell_indices, self._cell_specialties())
+                with self.lang_log_path.open("a", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps(
+                            {
+                                "step": self.global_step,
+                                "epoch": epoch,
+                                "active_cells": out.active_cell_indices,
+                                "fsq_message": first_syms,
+                                "english_translation": en_gloss,
+                                "jepa_surprise": round(jepa_val, 4),
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+
+        row_metrics = {
+            "step": self.global_step,
+            "epoch": epoch,
+            "total_loss": round(float(total_loss.item()), 4),
+            "lm_loss": round(float(losses["lm"].item()), 4),
+            "mid_lm_loss": round(float(losses["mid_lm"].item()), 4),
+            "broca_loss": round(broca_loss_val, 4),
+            "vocal_loss": round(vocal_loss_val, 4),
+            "jepa_loss": round(jepa_val, 4),
+            "halt_kl": round(float(losses["halt_kl"].item()), 4),
+            "eff_loops": round(out.effective_loops, 2),
+            "num_cells": self.organism.num_cells,
+            "active_cells": out.active_cell_indices,
+            "hippocampus_size": len(self.hippocampus),
+        }
+        with self.metrics_log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row_metrics) + "\n")
+
+        return row_metrics
+
+    def run_sleep_thought_replay(self, batch_size: int, loops: Optional[int] = None) -> int:
+        """
+        Sleep Consolidation (STaR + Horizontal Thought Transfer):
+        Replays sandbox-verified <THINK> memories from Shared Hippocampus across ALL cells
+        so neighboring cells absorb verified reasoning traces without adding parameters.
+        """
+        if len(self.hippocampus) == 0 or self.sleep_replay_steps <= 0:
+            return 0
+
+        self.organism.train()
+        completed = 0
+        for _ in range(self.sleep_replay_steps):
+            batch = self.hippocampus.sample_replay_batch(
+                batch_size=min(batch_size, 8),
+                tokenizer=self.tokenizer,
+                max_seq_len=self.organism.max_seq_len,
+                rng=self.rng,
+            )
+            if batch is None:
+                break
+            images = batch["images"].to(self.runtime.device)
+            next_images = batch["next_images"].to(self.runtime.device)
+            input_ids = batch["input_ids"].to(self.runtime.device)
+            target_ids = batch["target_ids"].to(self.runtime.device)
+
+            # Rotate replay across cells to transfer verified thoughts horizontally
+            target_cell = completed % self.organism.num_cells
+            self.optimizer.zero_grad(set_to_none=True)
+            with autocast_context(self.runtime):
+                out = self.organism(images, input_ids, next_images=next_images, loops=loops, forced_cell_idx=target_cell)
+                losses = self._compute_losses(out, target_ids)
+            self.scaler.scale(losses["total"]).backward()
+            self.scaler.unscale_(self.optimizer)
+            nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=1.0)
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            completed += 1
+        return completed
+
+    def _spawn_mutated_daughter(self, mother_idx: int, specialty: str, loop_delta: int = 0) -> LoopedCell:
+        mother = self.organism.cells[mother_idx]
+        daughter = copy.deepcopy(mother)
+        daughter.specialty = specialty
+        daughter.generation = mother.generation + 1
+        daughter.default_loops = max(2, min(self.organism.max_loops, mother.default_loops + loop_delta))
+        with torch.no_grad():
+            for name, p in daughter.named_parameters():
+                if name == "out_gate":
+                    p.fill_(0.02)
+                else:
+                    p.add_(torch.randn_like(p) * self.mutation_std)
+            daughter.fitness_ema.zero_()
+            daughter.usage_ema.zero_()
+        return daughter.to(self.runtime.device)
+
+    def _select_mother_cell(self) -> int:
+        best_idx = 0
+        best_score = -1.0
+        for idx, cell in enumerate(self.organism.cells):
+            score = float(cell.fitness_ema.item())
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        return best_idx
+
+    def _select_apoptosis_victim(self) -> int:
+        worst_idx = 1 if self.organism.num_cells > 1 else 0
+        worst_score = float("inf")
+        for idx in range(1, self.organism.num_cells):
+            cell = self.organism.cells[idx]
+            score = float(cell.fitness_ema.item()) * 0.7 + float(cell.usage_ema.item()) * 0.3
+            if score < worst_score:
+                worst_score = score
+                worst_idx = idx
+        return worst_idx
+
+    def run_mitosis_tournament(self, target_epoch: str, batch_size: int) -> EvolutionEvent:
+        mother_idx = self._select_mother_cell()
+        candidates: List[LoopedCell] = []
+        scores: List[float] = []
+
+        eval_batch = self.universe.sample_batch(
+            epoch=target_epoch,
+            batch_size=max(4, min(batch_size, 16)),
+            tokenizer=self.tokenizer,
+            max_seq_len=self.organism.max_seq_len,
+            rng=self.rng,
+        )
+        ev_img = eval_batch["images"].to(self.runtime.device)
+        ev_nxt = eval_batch["next_images"].to(self.runtime.device)
+        ev_inp = eval_batch["input_ids"].to(self.runtime.device)
+        ev_tgt = eval_batch["target_ids"].to(self.runtime.device)
+
+        for c_idx in range(self.tournament_candidates):
+            loop_delta = [-1, 0, 1][c_idx % 3]
+            cand = self._spawn_mutated_daughter(
+                mother_idx, specialty=f"{target_epoch}_gen{self.organism.num_cells}", loop_delta=loop_delta
+            )
+
+            self.organism.cells.append(cand)
+            temp_idx = self.organism.num_cells - 1
+            cand_opt = torch.optim.AdamW(cand.parameters(), lr=self.base_lr)
+            self.organism.train()
+            for _ in range(self.tournament_eval_steps):
+                cand_opt.zero_grad(set_to_none=True)
+                with autocast_context(self.runtime):
+                    out = self.organism(ev_img, ev_inp, next_images=ev_nxt, forced_cell_idx=temp_idx)
+                    losses = self._compute_losses(out, ev_tgt)
+                losses["total"].backward()
+                cand_opt.step()
+
+            self.organism.eval()
+            with torch.no_grad():
+                out_eval = self.organism(ev_img, ev_inp, next_images=ev_nxt, forced_cell_idx=temp_idx)
+                val_loss = float(self._compute_losses(out_eval, ev_tgt)["lm"].item())
+            scores.append(round(float(torch.exp(torch.tensor(-val_loss)).item()), 4))
+
+            self.organism.cells.pop(temp_idx)
+            candidates.append(cand)
+
+        best_cand_idx = max(range(len(scores)), key=lambda i: scores[i])
+        winner = candidates[best_cand_idx]
+        self.protected_cells.add(mother_idx)
+
+        if self.organism.num_cells < self.organism.max_cells:
+            self.organism.cells.append(winner)
+            child_idx = self.organism.num_cells - 1
+            event_type = "mitosis"
+        else:
+            victim_idx = self._select_apoptosis_victim()
+            self.organism.cells[victim_idx] = winner
+            self.protected_cells.discard(victim_idx)
+            child_idx = victim_idx
+            event_type = "apoptosis_replace"
+
+        self.optimizer = self._build_optimizer(lr_mult=1.0)
+        total_params = self.organism.parameter_breakdown()["organism_total"]
+
+        event = EvolutionEvent(
+            step=self.global_step,
+            epoch=target_epoch,
+            event_type=event_type,
+            mother_cell=mother_idx,
+            child_cell=child_idx,
+            specialty=winner.specialty,
+            tournament_scores=scores,
+            total_params=total_params,
+        )
+        self.history.append(event)
+        return event
+
+    def evaluate_sandbox(
+        self,
+        epoch: str,
+        num_trials: int = 4,
+        loops: Optional[int] = None,
+        use_reflection: bool = True,
+    ) -> Dict[str, object]:
+        passed = 0
+        reflected_fixes = 0
+        new_discoveries = 0
+        new_memories = 0
+        reports: List[str] = []
+        specs = self._cell_specialties()
+
+        for trial_i in range(num_trials):
+            sample = self.universe.sample_one(epoch, self.rng)
+            # Retrieve cross-cell <THINK> memory from Shared Hippocampus via JEPA latent similarity
+            query_jepa = self.organism.encode_visual_latent(sample.image)
+            mem_hint, _ = self.hippocampus.retrieve_hint(query_jepa)
+            if not mem_hint:
+                rag_hint, _ = self.rom_rag.query(sample.prompt + " " + " ".join(sample.concept_tags), domain_hint=epoch)
+                if rag_hint:
+                    mem_hint = f"ROM:{rag_hint}"
+
+            def _verify(ans: str):
+                vr = verify_in_sandbox(ans, sample, use_native_lean=self.use_native_lean)
+                return vr.passed, vr.note
+
+            if use_reflection:
+                ref_out = self.organism.generate_with_reflection(
+                    image=sample.image,
+                    base_prompt=sample.prompt,
+                    tokenizer=self.tokenizer,
+                    verify_fn=_verify,
+                    memory_hint=mem_hint,
+                    loops=loops,
+                )
+                gen = ref_out["final"]  # type: ignore[assignment]
+                was_passed = bool(ref_out["passed"])
+                was_reflected = bool(ref_out["reflected"])
+                note = str(ref_out["note"])
+                if was_passed and was_reflected:
+                    reflected_fixes += 1
+            else:
+                gen = self.organism.generate_with_reasoning(
+                    image=sample.image,
+                    prompt=(f"<MEM>{mem_hint}</MEM>{sample.prompt}" if mem_hint else sample.prompt),
+                    tokenizer=self.tokenizer,
+                    loops=loops,
+                )
+                was_passed, note = _verify(str(gen["answer"]))
+                was_reflected = False
+
+            res = verify_in_sandbox(str(gen["answer"]), sample, use_native_lean=self.use_native_lean)
+            if was_passed:
+                passed += 1
+                ctx = sample.lean_task.name if sample.lean_task is not None else ""
+                if self.library.record(epoch, str(gen["answer"]), res, context_label=ctx):
+                    new_discoveries += 1
+                # Store verified <THINK> in Shared Hippocampus for neighboring cells & Sleep STaR Replay!
+                src_cell = int(gen["active_cells"][0]) if gen["active_cells"] else 0  # type: ignore[index]
+                if self.hippocampus.add_verified_thought(
+                    epoch=epoch,
+                    source_cell=src_cell,
+                    prompt=sample.prompt,
+                    thinking_trace=str(gen["thinking"]),
+                    answer=str(gen["answer"]),
+                    fsq_symbols=gen["fsq_symbols"],  # type: ignore[arg-type]
+                    jepa_vec=gen["jepa_vec"],  # type: ignore[arg-type]
+                    concept_tags=sample.concept_tags,
+                    image=sample.image,
+                    next_image=sample.next_image,
+                ):
+                    new_memories += 1
+
+            if trial_i == 0:
+                en_msg = self.translator.translate_message(
+                    gen["fsq_symbols"], gen["active_cells"], specs  # type: ignore[arg-type]
+                )
+                reports.append(
+                    format_reasoning_report(
+                        epoch=epoch,
+                        prompt=sample.prompt,
+                        target_expr=sample.target_expr,
+                        gen=gen,
+                        translated_en=en_msg,
+                        verification_passed=was_passed,
+                        verification_note=note,
+                        cell_specialties=specs,
+                        memory_hint=mem_hint,
+                        reflected=was_reflected,
+                    )
+                )
+
+        return {
+            "epoch": epoch,
+            "pass_rate": passed / max(num_trials, 1),
+            "reflected_fixes": reflected_fixes,
+            "new_discoveries": new_discoveries,
+            "new_memories": new_memories,
+            "reports": reports,
+        }
+
+    def evolve_curriculum(
+        self,
+        epochs: Sequence[str],
+        steps_per_epoch: int,
+        batch_size: int,
+        loops: Optional[int] = None,
+    ) -> None:
+        print(f"\n[SOMA v0.4] Starting evolution on {self.runtime.description} | data_mode={self.universe.data_mode.upper()}")
+        if self.universe.real_hub is not None and self.universe.real_hub.has_any():
+            print(f"[SOMA v0.4] Real datasets loaded: {self.universe.real_hub.summary()}")
+        stats = self.organism.parameter_breakdown()
+        print(
+            f"[SOMA v0.7] Start state: {stats['num_cells']} cell(s) | "
+            f"{stats['organism_total']:,} params (hard cap: 5,000,000) | "
+            f"Engram RAM={stats['engram_ram']:,} | Mini-RAG ROM={len(self.rom_rag)} facts | "
+            f"Hippocampus={len(self.hippocampus)}\n"
+        )
+
+        for ep_idx, epoch in enumerate(epochs):
+            if ep_idx > 0:
+                ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size)
+                print(
+                    f"  >>> [{ev.event_type.upper()}] Mother Cell {ev.mother_cell} -> "
+                    f"Child Cell {ev.child_cell} ({ev.specialty}) | "
+                    f"Tournament scores={ev.tournament_scores} | "
+                    f"Total Params={ev.total_params:,}"
+                )
+
+            print(f"=== Epoch {ep_idx + 1}/{len(epochs)}: {epoch.upper()} ({steps_per_epoch} steps) ===")
+            recent_losses: List[float] = []
+            plateau_triggered = False
+
+            for step in range(1, steps_per_epoch + 1):
+                self._apply_cosine_lr(step, steps_per_epoch)
+                metrics = self.train_step(epoch=epoch, batch_size=batch_size, loops=loops)
+                recent_losses.append(float(metrics["total_loss"]))
+
+                if (
+                    not plateau_triggered
+                    and step >= max(20, steps_per_epoch // 2)
+                    and len(recent_losses) >= 12
+                    and self.organism.num_cells < self.organism.max_cells
+                ):
+                    prev_avg = sum(recent_losses[-12:-6]) / 6.0
+                    curr_avg = sum(recent_losses[-6:]) / 6.0
+                    if curr_avg > prev_avg * 0.99 and curr_avg > 0.6:
+                        ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size)
+                        plateau_triggered = True
+                        print(
+                            f"  >>> [ADAPTIVE {ev.event_type.upper()}] Loss plateau ({curr_avg:.3f}) -> "
+                            f"Spawned Cell {ev.child_cell} | Total Params={ev.total_params:,}"
+                        )
+
+                if step == 1 or step % max(1, steps_per_epoch // 4) == 0 or step == steps_per_epoch:
+                    print(
+                        f"  step {step:4d}/{steps_per_epoch} | "
+                        f"loss={metrics['total_loss']:.4f} (lm={metrics['lm_loss']:.4f}, mid={metrics['mid_lm_loss']:.4f}, jepa={metrics['jepa_loss']:.4f}) | "
+                        f"loops={metrics['eff_loops']:.1f} | cells={metrics['active_cells']}"
+                    )
+
+            sb = self.evaluate_sandbox(epoch=epoch, num_trials=4, loops=loops, use_reflection=True)
+            print(
+                f"  [Sandbox {epoch.upper()}] pass_rate={sb['pass_rate']*100:.1f}% | "
+                f"reflect_fixes={sb['reflected_fixes']} | new_laws={sb['new_discoveries']} | "
+                f"hippocampus={len(self.hippocampus)} (+{sb['new_memories']})"
+            )
+            for rep in sb["reports"]:
+                print(rep)
+
+            # Save an audio sample of the organism's self-evolved voice after `voice` or `language` epoch
+            if self.vocal_loss_weight > 0.0 and epoch in {"voice", "language"}:
+                demo_wav = self.organism.synthesize_own_voice("hello gravity science", self.tokenizer, loops=loops)
+                w_out = save_wav_16k(demo_wav, self.run_dir / "voices" / f"epoch_{epoch}_voice.wav")
+                print(f"  [Self-Evolved Voice] Exported organism's own neural voice sample -> {w_out}")
+
+            # Sleep Consolidation: Horizontal STaR replay of verified <THINK> memories across cells
+            replayed = self.run_sleep_thought_replay(batch_size=batch_size, loops=loops)
+            if replayed > 0:
+                print(f"  [Sleep STaR Replay] Distilled verified <THINK> memories across cells ({replayed} steps)")
+            print()
+
+        self.save_artifacts()
+
+    def save_artifacts(self) -> None:
+        # Preserve bundled BPE tokenizer across --resume stages!
+        if self.resume_dir is not None and self.resume_dir.resolve() != self.run_dir.resolve():
+            for fname in ("bpe_tokenizer.json", "bpe_tokenizer.hf.json"):
+                src = self.resume_dir / fname
+                if src.exists():
+                    shutil.copy2(src, self.run_dir / fname)
+
+        ckpt_path = self.run_dir / "organism.pt"
+        has_bpe = (self.run_dir / "bpe_tokenizer.json").exists()
+        torch.save(
+            {
+                "config": {
+                    "d_model": self.organism.d_model,
+                    "n_heads": self.organism.n_heads,
+                    "mlp_hidden": self.organism.mlp_hidden,
+                    "n_blocks_per_cell": self.organism.n_blocks_per_cell,
+                    "jepa_hidden": self.organism.jepa_hidden,
+                    "vocab_size": self.organism.vocab_size,
+                    "max_seq_len": self.organism.max_seq_len,
+                    "image_size": self.organism.image_size,
+                    "image_channels": self.organism.image_channels,
+                    "default_loops": self.organism.default_loops,
+                    "max_loops": self.organism.max_loops,
+                    "max_cells": self.organism.max_cells,
+                    "top_k_cells": self.organism.top_k_cells,
+                    "num_cells": self.organism.num_cells,
+                    "tokenizer_file": "bpe_tokenizer.json" if has_bpe else None,
+                },
+                "cell_metadata": [
+                    {
+                        "index": i,
+                        "specialty": c.specialty,
+                        "generation": c.generation,
+                        "default_loops": c.default_loops,
+                        "fitness_ema": round(float(c.fitness_ema.item()), 4),
+                        "usage_ema": round(float(c.usage_ema.item()), 4),
+                    }
+                    for i, c in enumerate(self.organism.cells)
+                ],
+                "parameter_breakdown": self.organism.parameter_breakdown(),
+                "state_dict": self.organism.state_dict(),
+            },
+            ckpt_path,
+        )
+        self.library.save(self.run_dir / "symbolic_library.json")
+        self.hippocampus.save(self.run_dir / "hippocampus_memories.json")
+        self.rom_rag.save(self.run_dir / "truth_rom.jsonl")
+        self.translator.save(self.run_dir / "cellular_dictionary.json")
+        hist_path = self.run_dir / "evolution_history.json"
+        hist_path.write_text(
+            json.dumps([asdict(e) for e in self.history], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        print(f"[SOMA v0.3] Saved artifacts to: {self.run_dir.resolve()}")

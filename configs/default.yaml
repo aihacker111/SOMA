@@ -1,0 +1,39 @@
+# SOMA v0.3 Default Configuration
+model:
+  d_model: 128
+  n_heads: 4
+  mlp_hidden: 192
+  n_blocks_per_cell: 2
+  jepa_hidden: 160
+  vocab_size: 128
+  max_seq_len: 128         # Room for <MEM>/<ERR> + <THINK>...</THINK><ANS>...</ANS>
+  image_size: 32
+  image_channels: 3
+  default_loops: 6
+  max_loops: 16
+  max_cells: 10            # Hard cap: 10 cells (~4.32M <= 5M params)
+  top_k_cells: 2
+  fsq_levels: [4, 4, 4]    # 64 emergent inter-cellular symbols
+  msg_len: 4
+
+evolution:
+  epochs: ["language", "math", "proof", "physics", "biology", "cs"]
+  steps_per_epoch: 60
+  batch_size: 32
+  lr: 0.0015
+  mother_lr_scale: 0.15
+  mutation_std: 0.015
+  tournament_candidates: 3
+  tournament_eval_steps: 6
+  jepa_loss_weight: 0.35
+  deep_supervision_weight: 0.25
+  halt_kl_weight: 0.05
+  load_balance_weight: 0.02
+  sleep_replay_steps: 4
+  use_native_lean: false
+
+runtime:
+  device: "auto"           # "cuda", "cpu", "mps", or "auto"
+  amp: false
+  seed: 42
+  run_dir: "runs/default"

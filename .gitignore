@@ -1,0 +1,32 @@
+# Downloaded datasets & packed binary pretraining corpora (re-download via `python main.py download-data`)
+data/
+
+# Training runs, checkpoints, logs & generated voice demos
+runs/
+voices_demo/
+*.pt
+*.pth
+*.bin
+*.wav
+
+# Python bytecode, virtualenvs & caches
+__pycache__/
+*.py[cod]
+*$py.class
+/.venv/
+/venv/
+/env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for SOMA v0.4 (Real Datasets | --resume | CUDA & CPU | Hippocampus | Reflection)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+from pathlib import Path
+from typing import Any, Dict
+
+import torch
+
+from soma.core import EvoBPETokenizer, EvoOrganism, SymbolTokenizer, load_any_tokenizer, resolve_device, set_seed
+from soma.env import (
+    DATASET_URLS,
+    RealDatasetHub,
+    ScientificUniverse,
+    download_real_datasets,
+    prepare_pretraining_corpus,
+    verify_in_sandbox,
+)
+from soma.interface import InteractiveTerminalMind
+from soma.memory import CellularLanguageTranslator, SharedHippocampus, format_reasoning_report
+from soma.training import CellularEvolutionEngine, LanguagePretrainer
+
+
+def load_yaml_config(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        import yaml  # type: ignore
+
+        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except ImportError:
+        return {}
+
+
+def build_organism_from_cfg(
+    cfg: Dict[str, Any],
+    loops: int | None,
+    max_cells: int | None,
+    vocab_size: int | None = None,
+    max_seq_len: int | None = None,
+) -> EvoOrganism:
+    m = cfg.get("model", {})
+    return EvoOrganism(
+        d_model=int(m.get("d_model", 128)),
+        n_heads=int(m.get("n_heads", 4)),
+        mlp_hidden=int(m.get("mlp_hidden", 192)),
+        n_blocks_per_cell=int(m.get("n_blocks_per_cell", 2)),
+        jepa_hidden=int(m.get("jepa_hidden", 160)),
+        vocab_size=vocab_size if vocab_size is not None else int(m.get("vocab_size", 128)),
+        max_seq_len=max_seq_len if max_seq_len is not None else int(m.get("max_seq_len", 128)),
+        image_size=int(m.get("image_size", 32)),
+        image_channels=int(m.get("image_channels", 3)),
+        default_loops=loops if loops is not None else int(m.get("default_loops", 6)),
+        max_loops=int(m.get("max_loops", 16)),
+        max_cells=max_cells if max_cells is not None else int(m.get("max_cells", 10)),
+        top_k_cells=int(m.get("top_k_cells", 2)),
+        fsq_levels=tuple(m.get("fsq_levels", [4, 4, 4])),
+        msg_len=int(m.get("msg_len", 4)),
+    )
+
+
+def load_organism_checkpoint(
+    run_dir: Path,
+    device: torch.device,
+    override_max_cells: int | None = None,
+) -> tuple[EvoOrganism, Dict[int, str], Any]:
+    ckpt_path = run_dir / "organism.pt"
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"No checkpoint found at {ckpt_path}. Run 'python main.py evolve' or 'pretrain-lang' first.")
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    c = ckpt["config"]
+    saved_max_cells = int(c["max_cells"])
+    if override_max_cells is not None and override_max_cells != saved_max_cells:
+        print(f"  [Resume] Preserving router max_cells={saved_max_cells} from checkpoint.")
+
+    organism = EvoOrganism(
+        d_model=c["d_model"],
+        n_heads=c["n_heads"],
+        mlp_hidden=c["mlp_hidden"],
+        n_blocks_per_cell=c["n_blocks_per_cell"],
+        jepa_hidden=c["jepa_hidden"],
+        vocab_size=c["vocab_size"],
+        max_seq_len=c["max_seq_len"],
+        image_size=c["image_size"],
+        image_channels=c["image_channels"],
+        default_loops=c["default_loops"],
+        max_loops=c["max_loops"],
+        max_cells=saved_max_cells,
+        top_k_cells=c["top_k_cells"],
+    )
+    meta = ckpt.get("cell_metadata", [])
+    for i in range(1, int(c["num_cells"])):
+        spec = meta[i]["specialty"] if i < len(meta) else f"cell_{i}"
+        gen = meta[i]["generation"] if i < len(meta) else i
+        dloops = meta[i]["default_loops"] if i < len(meta) else c["default_loops"]
+        organism.cells.append(organism._make_cell(specialty=spec, generation=gen, default_loops=dloops))
+    if meta:
+        organism.cells[0].specialty = meta[0]["specialty"]
+        organism.cells[0].default_loops = meta[0]["default_loops"]
+
+    organism.load_state_dict(ckpt["state_dict"])
+    organism.to(device)
+    specs = {i: cell.specialty for i, cell in enumerate(organism.cells)}
+
+    tok_file = c.get("tokenizer_file")
+    tok_path = (run_dir / tok_file) if tok_file else (run_dir / "bpe_tokenizer.json")
+    tokenizer = load_any_tokenizer(tok_path if tok_path.exists() else None, vocab_size=int(c["vocab_size"]))
+    return organism, specs, tokenizer
+
+
+def cmd_prepare_corpus(args: argparse.Namespace) -> None:
+    sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+    print(f"\n[SOMA v0.8] Preparing full-scale pretraining corpus -> {Path(args.corpus_dir).resolve()}")
+    prepare_pretraining_corpus(
+        corpus_dir=Path(args.corpus_dir),
+        data_dir=Path(args.data_dir),
+        sources=sources,
+        max_mb_per_source=args.max_mb,
+        vocab_size=args.vocab_size,
+    )
+
+
+def cmd_pretrain_lang(args: argparse.Namespace) -> None:
+    cfg = load_yaml_config(Path(args.config))
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+
+    corpus_dir = Path(args.corpus_dir)
+    tok_path = corpus_dir / "bpe_tokenizer.json"
+    if not tok_path.exists():
+        raise FileNotFoundError(f"Tokenizer not found at {tok_path}. Run `python main.py prepare-corpus` first!")
+    tokenizer = EvoBPETokenizer.load(tok_path)
+
+    organism = build_organism_from_cfg(
+        cfg,
+        loops=args.loops,
+        max_cells=args.max_cells,
+        vocab_size=tokenizer.vocab_size,
+        max_seq_len=args.seq_len,
+    )
+    if args.compile and runtime.mode == "cuda":
+        try:
+            organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
+            print("[SOMA v0.8] Enabled torch.compile (Triton/Inductor kernels on CUDA)")
+        except Exception as exc:
+            print(f"[SOMA v0.8] torch.compile skipped: {exc}")
+
+    trainer = LanguagePretrainer(
+        organism=organism,
+        tokenizer=tokenizer,
+        corpus_dir=corpus_dir,
+        runtime=runtime,
+        run_dir=Path(args.run_dir),
+        seq_len=args.seq_len,
+        lr=args.lr,
+        warmup_steps=args.warmup_steps,
+        seed=args.seed,
+    )
+    trainer.train(
+        total_steps=args.steps,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        loops=args.loops,
+        eval_every=args.eval_every,
+        save_every=args.save_every,
+    )
+
+
+def cmd_download_data(args: argparse.Namespace) -> None:
+    data_dir = Path(args.data_dir)
+    which = [x.strip() for x in args.datasets.split(",") if x.strip()]
+    print(f"\n[SOMA v0.4] Downloading real open scientific datasets into: {data_dir.resolve()}")
+    results = download_real_datasets(data_dir, which=which)
+    print("\n--- Download Summary ---")
+    for name, msg in results.items():
+        print(f"  {name:<15}: {msg}")
+
+    hub = RealDatasetHub(data_dir)
+    print("\n--- Parsed Real Records Ready for Evolution ---")
+    for k, v in hub.summary().items():
+        print(f"  {k:<20}: {v:>5} records")
+    print()
+
+
+def cmd_inspect(args: argparse.Namespace) -> None:
+    cfg = load_yaml_config(Path(args.config))
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+
+    organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells).to(runtime.device)
+    stats = organism.parameter_breakdown()
+    hub = RealDatasetHub(Path(args.data_dir))
+
+    print("\n============== SOMA v0.7 Inspection ==============")
+    print(f"Runtime Device        : {runtime.description}")
+    print("Memory Hierarchy      : CPU (Looped Cell) | RAM (Engram O(1)) | ROM (Mini-RAG BM25)")
+    print(f"Shared Vision Encoder : {stats['vision_encoder']:>10,} params")
+    print(f"Symbol Embeddings     : {stats['symbol_embeddings']:>10,} params (tied with LM head)")
+    print(f"Engram RAM Table      : {stats['engram_ram']:>10,} params (O(1) hashed 2-gram+3-gram, ~0 FLOPs)")
+    print(f"Sparse Router         : {stats['sparse_router']:>10,} params (Switch-MoE load balancing)")
+    print(f"FSQ Language Bus      : {stats['fsq_language_bus']:>10,} params (vocab={organism.fsq_bus.vocab_size})")
+    print(f"Neural Vocal Tract    : {stats['neural_vocal_tract']:>10,} params (warm glottal, 0 external TTS)")
+    print(f"Per LoopedCell (CPU)  : {stats['per_cell']:>10,} params")
+    print("---------------------------------------------------------")
+    print(f"1-Cell (Unicellular)  : {stats['organism_total']:>10,} params (Brain={stats['organism_total']-stats['engram_ram']:,} + RAM={stats['engram_ram']:,})")
+    print(f"{organism.max_cells}-Cell (Hard Cap)     : {stats['max_cells_projected_total']:>10,} params (<= 5,000,000 cap)")
+    print(f"Local Real Datasets   : {hub.summary()}")
+    print("=========================================================\n")
+
+    tokenizer = SymbolTokenizer(organism.vocab_size)
+    mode = "real" if (args.data_mode == "real" and hub.has_any()) else ("hybrid" if hub.has_any() else "synthetic")
+    universe = ScientificUniverse(organism.image_size, data_mode=mode, data_dir=Path(args.data_dir))
+    batch = universe.sample_batch("proof", batch_size=4, tokenizer=tokenizer, max_seq_len=organism.max_seq_len, rng=random.Random(args.seed))
+    out = organism(
+        batch["images"].to(runtime.device),
+        batch["input_ids"].to(runtime.device),
+        next_images=batch["next_images"].to(runtime.device),
+        record_trace=True,
+    )
+    print(
+        f"[OK] Forward pass succeeded on {runtime.mode.upper()} (data_mode={mode}) | "
+        f"logits={tuple(out.logits.shape)} | mid_logits={tuple(out.mid_logits.shape)} | "
+        f"halt_kl={out.halt_kl_loss.item():.4f} | effective_loops={out.effective_loops:.2f}"
+    )
+
+
+def cmd_evolve(args: argparse.Namespace) -> None:
+    cfg = load_yaml_config(Path(args.config))
+    evo_cfg = cfg.get("evolution", {})
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+
+    resume_dir = Path(args.resume) if args.resume else None
+    if resume_dir is not None:
+        organism, _, tokenizer = load_organism_checkpoint(resume_dir, runtime.device, override_max_cells=args.max_cells)
+        print(f"[SOMA v0.8] Resumed organism from: {resume_dir.resolve()} ({organism.num_cells} cells, vocab={tokenizer.vocab_size})")
+    else:
+        organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
+        tokenizer = SymbolTokenizer(organism.vocab_size)
+
+    if args.compile and runtime.mode == "cuda":
+        try:
+            organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
+            print("[SOMA v0.8] Enabled torch.compile (Triton/Inductor fused kernels on CUDA)")
+        except Exception as exc:
+            print(f"[SOMA v0.8] torch.compile skipped: {exc}")
+
+    universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
+
+    engine = CellularEvolutionEngine(
+        organism=organism,
+        tokenizer=tokenizer,
+        universe=universe,
+        runtime=runtime,
+        run_dir=Path(args.run_dir),
+        lr=float(evo_cfg.get("lr", 1.5e-3)),
+        mother_lr_scale=float(evo_cfg.get("mother_lr_scale", 0.15)),
+        mutation_std=float(evo_cfg.get("mutation_std", 0.015)),
+        tournament_candidates=args.tournament_candidates,
+        tournament_eval_steps=int(evo_cfg.get("tournament_eval_steps", 6)),
+        jepa_loss_weight=float(evo_cfg.get("jepa_loss_weight", 0.35)),
+        deep_supervision_weight=float(evo_cfg.get("deep_supervision_weight", 0.25)),
+        halt_kl_weight=float(evo_cfg.get("halt_kl_weight", 0.05)),
+        load_balance_weight=float(evo_cfg.get("load_balance_weight", 0.02)),
+        sleep_replay_steps=int(evo_cfg.get("sleep_replay_steps", 4)),
+        use_native_lean=args.native_lean,
+        resume_dir=resume_dir,
+        seed=args.seed,
+    )
+
+    epochs = [e.strip() for e in args.epochs.split(",") if e.strip()]
+    engine.evolve_curriculum(
+        epochs=epochs,
+        steps_per_epoch=args.steps_per_epoch,
+        batch_size=args.batch_size,
+        loops=args.loops,
+    )
+
+
+def cmd_reason(args: argparse.Namespace) -> None:
+    runtime = resolve_device(args.device, use_amp=False)
+    set_seed(args.seed)
+    run_dir = Path(args.run_dir)
+    organism, specs, tokenizer = load_organism_checkpoint(run_dir, runtime.device)
+    organism.eval()
+
+    dict_path = run_dir / "cellular_dictionary.json"
+    translator = CellularLanguageTranslator.load(dict_path) if dict_path.exists() else CellularLanguageTranslator()
+    hippocampus = SharedHippocampus.load(run_dir / "hippocampus_memories.json")
+
+    universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
+    rng = random.Random(args.seed)
+
+    print(
+        f"\n[SOMA v0.4 Reasoner] Device={runtime.description} | Cells={organism.num_cells} | "
+        f"Data={args.data_mode.upper()} | Hippocampus={len(hippocampus)} | Reflection={'ON' if args.reflect else 'OFF'} | Epoch={args.epoch.upper()}\n"
+    )
+    for _ in range(args.samples):
+        sample = universe.sample_one(args.epoch, rng)
+        query_jepa = organism.encode_visual_latent(sample.image)
+        mem_hint, _ = hippocampus.retrieve_hint(query_jepa)
+
+        def _verify(ans: str):
+            vr = verify_in_sandbox(ans, sample, use_native_lean=args.native_lean)
+            return vr.passed, vr.note
+
+        if args.reflect:
+            ref = organism.generate_with_reflection(
+                image=sample.image,
+                base_prompt=sample.prompt,
+                tokenizer=tokenizer,
+                verify_fn=_verify,
+                memory_hint=mem_hint,
+                loops=args.loops,
+            )
+            gen = ref["final"]  # type: ignore[assignment]
+            ok, note, reflected = bool(ref["passed"]), str(ref["note"]), bool(ref["reflected"])
+        else:
+            p = f"<MEM>{mem_hint}</MEM>{sample.prompt}" if mem_hint else sample.prompt
+            gen = organism.generate_with_reasoning(sample.image, p, tokenizer, loops=args.loops)
+            ok, note = _verify(str(gen["answer"]))
+            reflected = False
+
+        en = translator.translate_message(gen["fsq_symbols"], gen["active_cells"], specs)  # type: ignore[arg-type]
+        print(
+            format_reasoning_report(
+                epoch=f"{args.epoch}:{sample.source_dataset}",
+                prompt=sample.prompt,
+                target_expr=sample.target_expr,
+                gen=gen,
+                translated_en=en,
+                verification_passed=ok,
+                verification_note=note,
+                cell_specialties=specs,
+                memory_hint=mem_hint,
+                reflected=reflected,
+            )
+        )
+        print()
+
+
+def cmd_chat(args: argparse.Namespace) -> None:
+    """Launch live interactive Terminal session (Language + Reasoning + Vision + Voice + /teach + /sleep)."""
+    cfg = load_yaml_config(Path(args.config))
+    runtime = resolve_device(args.device, use_amp=False)
+    set_seed(args.seed)
+
+    run_dir = Path(args.run_dir)
+    ckpt_path = run_dir / "organism.pt"
+    if ckpt_path.exists():
+        organism, _, tokenizer = load_organism_checkpoint(run_dir, runtime.device)
+    else:
+        print(f"[SOMA] No checkpoint at {ckpt_path} — hatching a newborn Day-0 mind!")
+        organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
+        tokenizer = SymbolTokenizer(organism.vocab_size)
+
+    mind = InteractiveTerminalMind(
+        organism=organism,
+        tokenizer=tokenizer,
+        runtime=runtime,
+        run_dir=run_dir,
+        loops=args.loops,
+        voice_enabled=args.voice,
+    )
+    mind.run_repl()
+
+
+def cmd_analyze(args: argparse.Namespace) -> None:
+    run_dir = Path(args.run_dir)
+    ckpt_path = run_dir / "organism.pt"
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"No checkpoint found at {ckpt_path}. Run 'python main.py evolve' first.")
+
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    stats = ckpt["parameter_breakdown"]
+    print(f"\n================ Analysis: {run_dir} ================")
+    print(f"Total Cells : {stats['num_cells']} | Total Params : {stats['organism_total']:,}")
+
+    print("\n--- Specialized Cells ---")
+    for c in ckpt.get("cell_metadata", []):
+        print(
+            f"  Cell {c['index']}: specialty={c['specialty']:<16} gen={c['generation']} "
+            f"loops={c['default_loops']} fitness={c['fitness_ema']:.4f} usage={c['usage_ema']:.4f}"
+        )
+
+    hist_path = run_dir / "evolution_history.json"
+    if hist_path.exists():
+        hist = json.loads(hist_path.read_text(encoding="utf-8"))
+        print(f"\n--- Evolution Events ({len(hist)}) ---")
+        for ev in hist:
+            print(
+                f"  step={ev['step']:4d} [{ev['event_type']}] {ev['epoch']}: "
+                f"Cell {ev['mother_cell']} -> Cell {ev['child_cell']} | params={ev['total_params']:,}"
+            )
+
+    lib_path = run_dir / "symbolic_library.json"
+    if lib_path.exists():
+        lib = json.loads(lib_path.read_text(encoding="utf-8"))
+        print(f"\n--- Symbolic Library ({len(lib)} verified laws, proofs & functions) ---")
+        for item in lib[:12]:
+            print(f"  [{item['epoch']}] {item['expression']} (ood_mae={item['best_ood_mae']}, seen={item['discoveries']}x)")
+
+    hippo_path = run_dir / "hippocampus_memories.json"
+    if hippo_path.exists():
+        mems = json.loads(hippo_path.read_text(encoding="utf-8"))
+        print(f"\n--- Shared Hippocampus Verified <THINK> Memories ({len(mems)}) ---")
+        for m in mems[:8]:
+            print(
+                f"  [{m['epoch']:<7}] Cell {m['source_cell']} | <THINK> {m['thinking_trace'][:32]} "
+                f"=> <ANS> {m['answer']} (reused={m['times_reused']}x)"
+            )
+
+    dict_path = run_dir / "cellular_dictionary.json"
+    if dict_path.exists():
+        d = json.loads(dict_path.read_text(encoding="utf-8"))
+        print(f"\n--- Compiled Cellular-to-English Dictionary ({d['active_symbols']}/{d['vocab_size']} active symbols) ---")
+        for ent in d.get("entries", [])[:10]:
+            print(
+                f"  FSQ#{ent['symbol_id']:02d} ({ent['dominant_epoch']:<7}) -> "
+                f"\"{ent['english_gloss']}\" [concept={ent['grounded_concept']}, conf={ent['confidence']:.2f}, seen={ent['count']}x]"
+            )
+
+    metrics_path = run_dir / "metrics.jsonl"
+    if metrics_path.exists():
+        rows = [json.loads(ln) for ln in metrics_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if rows:
+            first, last = rows[0], rows[-1]
+            print(
+                f"\n--- Metrics Trajectory ({len(rows)} steps logged in metrics.jsonl) ---\n"
+                f"  Start (step {first['step']}): loss={first['total_loss']:.4f}, jepa={first['jepa_loss']:.4f}, loops={first['eff_loops']}\n"
+                f"  End   (step {last['step']}): loss={last['total_loss']:.4f}, jepa={last['jepa_loss']:.4f}, loops={last['eff_loops']}"
+            )
+    print("=====================================================\n")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="soma",
+        description="SOMA v0.4: Self-Evolving Cellular VLM (500K->5M) on Real Scientific Datasets",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_dl = sub.add_parser("download-data", help="Download real open datasets (SciQ, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA)")
+    p_dl.add_argument("--data-dir", default="data")
+    p_dl.add_argument("--datasets", default="all", help=f"Comma-separated list from: all,{','.join(DATASET_URLS.keys())}")
+    p_dl.set_defaults(func=cmd_download_data)
+
+    p_prep = sub.add_parser("prepare-corpus", help="Stream full pretraining corpora, train BPE tokenizer & pack train.bin/val.bin")
+    p_prep.add_argument("--sources", default="tinystories,fineweb_edu,simple_wiki", help="Sources: tinystories,fineweb_edu,simple_wiki,local_sciq")
+    p_prep.add_argument("--max-mb", type=float, default=0.0, help="MB cap per source (0 = FULL dataset!)")
+    p_prep.add_argument("--vocab-size", type=int, default=2048, help="BPE vocabulary size (2048 keeps 10-cell cap <= 5M)")
+    p_prep.add_argument("--corpus-dir", default="data/corpus")
+    p_prep.add_argument("--data-dir", default="data")
+    p_prep.set_defaults(func=cmd_prepare_corpus)
+
+    p_pre = sub.add_parser("pretrain-lang", help="Stage 1: High-throughput Language Pretraining on packed BPE memmaps")
+    p_pre.add_argument("--corpus-dir", default="data/corpus")
+    p_pre.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_pre.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
+    p_pre.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
+    p_pre.add_argument("--steps", type=int, default=10000)
+    p_pre.add_argument("--batch-size", type=int, default=64)
+    p_pre.add_argument("--grad-accum", type=int, default=2)
+    p_pre.add_argument("--seq-len", type=int, default=256)
+    p_pre.add_argument("--loops", type=int, default=6)
+    p_pre.add_argument("--max-cells", type=int, default=10)
+    p_pre.add_argument("--lr", type=float, default=2.5e-3)
+    p_pre.add_argument("--warmup-steps", type=int, default=300)
+    p_pre.add_argument("--eval-every", type=int, default=250)
+    p_pre.add_argument("--save-every", type=int, default=1000)
+    p_pre.add_argument("--seed", type=int, default=42)
+    p_pre.add_argument("--run-dir", default="runs/full_s1_pretrain")
+    p_pre.add_argument("--config", default="configs/default.yaml")
+    p_pre.set_defaults(func=cmd_pretrain_lang)
+
+    p_inspect = sub.add_parser("inspect", help="Inspect v0.4 parameter budget (500K->5M), device, and loaded real datasets")
+    p_inspect.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_inspect.add_argument("--amp", action="store_true")
+    p_inspect.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
+    p_inspect.add_argument("--data-dir", default="data")
+    p_inspect.add_argument("--loops", type=int, default=6)
+    p_inspect.add_argument("--max-cells", type=int, default=10)
+    p_inspect.add_argument("--seed", type=int, default=42)
+    p_inspect.add_argument("--config", default="configs/default.yaml")
+    p_inspect.set_defaults(func=cmd_inspect)
+
+    p_evolve = sub.add_parser("evolve", help="Run 5-epoch evolution on Real / Hybrid / Synthetic scientific datasets")
+    p_evolve.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_evolve.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
+    p_evolve.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
+    p_evolve.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
+    p_evolve.add_argument("--data-dir", default="data")
+    p_evolve.add_argument("--resume", default=None, help="Resume evolution from an existing run directory (e.g. runs/stage1)")
+    p_evolve.add_argument("--loops", type=int, default=6)
+    p_evolve.add_argument("--max-cells", type=int, default=10)
+    p_evolve.add_argument("--steps-per-epoch", type=int, default=60)
+    p_evolve.add_argument("--batch-size", type=int, default=32)
+    p_evolve.add_argument("--tournament-candidates", type=int, default=3)
+    p_evolve.add_argument("--epochs", default="language,math,proof,physics,biology,cs")
+    p_evolve.add_argument("--native-lean", action="store_true")
+    p_evolve.add_argument("--seed", type=int, default=42)
+    p_evolve.add_argument("--run-dir", default="runs/default")
+    p_evolve.add_argument("--config", default="configs/default.yaml")
+    p_evolve.set_defaults(func=cmd_evolve)
+
+    p_reason = sub.add_parser("reason", help="Show step-by-step reasoning + Hippocampus <MEM> + English FSQ translation")
+    p_reason.add_argument("--run-dir", required=True)
+    p_reason.add_argument("--epoch", default="proof", choices=["language", "voice", "math", "proof", "physics", "biology", "cs"])
+    p_reason.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
+    p_reason.add_argument("--data-dir", default="data")
+    p_reason.add_argument("--samples", type=int, default=3)
+    p_reason.add_argument("--loops", type=int, default=6)
+    p_reason.add_argument("--reflect", action="store_true", help="Enable 2-Pass Sandbox Self-Reflection")
+    p_reason.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_reason.add_argument("--native-lean", action="store_true")
+    p_reason.add_argument("--seed", type=int, default=42)
+    p_reason.set_defaults(func=cmd_reason)
+
+    p_chat = sub.add_parser("chat", help="Interactive Terminal Mind (Language + Reasoning + Vision + Voice + /teach)")
+    p_chat.add_argument("--run-dir", default="runs/live_demo", help="Checkpoint directory to load/save mind state")
+    p_chat.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    p_chat.add_argument("--loops", type=int, default=4, help="Thinking loops per turn")
+    p_chat.add_argument("--max-cells", type=int, default=10)
+    p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")
+    p_chat.add_argument("--seed", type=int, default=42)
+    p_chat.add_argument("--config", default="configs/default.yaml")
+    p_chat.set_defaults(func=cmd_chat)
+
+    p_analyze = sub.add_parser("analyze", help="Analyze cells, Hippocampus memories, dictionary & metrics")
+    p_analyze.add_argument("--run-dir", required=True)
+    p_analyze.set_defaults(func=cmd_analyze)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

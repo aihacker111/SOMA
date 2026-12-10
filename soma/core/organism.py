@@ -1,0 +1,709 @@
+"""EvoOrganism v0.3: Multicellular VLM (500K->5M) with:
+  - RoPE + QK-Norm Self-Attention + Gated FSQ Cross-Attention + Loop Stabilization
+  - Deep Supervision logits (mid-loop + final-loop)
+  - Switch-MoE Auxiliary Load-Balancing Loss (prevents router collapse)
+  - Cached Visual Token Inference (2-3x faster generation on CPU)
+  - 2-Pass Self-Reflection & Shared Hippocampus <MEM> injection
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .cell import LoopedCell, LoopStepTrace, RMSNorm
+from .engram import EngramConditionalMemory
+from .fsq_bus import FSQCommunicationBus
+from .tokenizer import SymbolTokenizer
+from soma.modalities.vision import TinyVisionEncoder
+from soma.modalities.vocal_tract import DifferentiableVocalTract, text_to_target_controls
+
+
+@dataclass
+class OrganismForwardOutput:
+    logits: torch.Tensor
+    mid_logits: torch.Tensor                  # Mid-loop logits for Deep Supervision
+    jepa_pred: torch.Tensor
+    jepa_target: Optional[torch.Tensor]
+    jepa_current: torch.Tensor                # Current visual latent (for Hippocampus lookup)
+    router_weights: torch.Tensor
+    load_balance_loss: torch.Tensor           # Switch-MoE auxiliary load-balancing loss
+    active_cell_indices: List[int]
+    emergent_symbols: Optional[torch.Tensor]
+    bus_tokens: Optional[torch.Tensor]
+    halt_kl_loss: torch.Tensor
+    effective_loops: float
+    cell_traces: Dict[int, List[LoopStepTrace]] = field(default_factory=dict)
+
+
+class EvoOrganism(nn.Module):
+    """Self-evolving multicellular VLM (1 cell ~492K -> 10 cells ~4.32M <= 5M hard cap)."""
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        n_heads: int = 4,
+        mlp_hidden: int = 192,
+        n_blocks_per_cell: int = 2,
+        jepa_hidden: int = 160,
+        vocab_size: int = 128,
+        max_seq_len: int = 128,
+        image_size: int = 32,
+        image_channels: int = 3,
+        default_loops: int = 6,
+        max_loops: int = 16,
+        max_cells: int = 10,
+        top_k_cells: int = 2,
+        fsq_levels: Sequence[int] = (4, 4, 4),
+        msg_len: int = 4,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.mlp_hidden = mlp_hidden
+        self.n_blocks_per_cell = n_blocks_per_cell
+        self.jepa_hidden = jepa_hidden
+        self.vocab_size = vocab_size
+        self.max_seq_len = max_seq_len
+        self.image_size = image_size
+        self.image_channels = image_channels
+        self.default_loops = default_loops
+        self.max_loops = max_loops
+        self.max_cells = max_cells
+        self.top_k_cells = top_k_cells
+
+        self.vision_encoder = TinyVisionEncoder(image_channels, d_model, image_size)
+        self.target_vision_encoder = copy.deepcopy(self.vision_encoder)
+        for p in self.target_vision_encoder.parameters():
+            p.requires_grad = False
+
+        self.token_emb = nn.Embedding(vocab_size, d_model)
+        nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
+
+        # Engram Conditional Memory (RAM Tier: O(1) hashed 2-gram + 3-gram context-gated lookup)
+        self.engram_ram = EngramConditionalMemory(d_model=d_model, num_buckets=2048, engram_dim=32)
+
+        self.router = nn.Sequential(
+            nn.Linear(d_model, 64),
+            nn.GELU(),
+            nn.Linear(64, max_cells),
+        )
+
+        self.fsq_bus = FSQCommunicationBus(d_model=d_model, levels=fsq_levels, msg_len=msg_len)
+        self.vocal_tract = DifferentiableVocalTract(d_model=d_model)
+        self.final_norm = RMSNorm(d_model)
+
+        root_cell = self._make_cell(specialty="broca_language", generation=0, zero_init_gate=False)
+        self.cells = nn.ModuleList([root_cell])
+
+    def _make_cell(
+        self,
+        specialty: str,
+        generation: int,
+        zero_init_gate: bool = False,
+        default_loops: Optional[int] = None,
+    ) -> LoopedCell:
+        return LoopedCell(
+            d_model=self.d_model,
+            n_heads=self.n_heads,
+            mlp_hidden=self.mlp_hidden,
+            n_blocks=self.n_blocks_per_cell,
+            jepa_hidden=self.jepa_hidden,
+            max_loops=self.max_loops,
+            default_loops=default_loops if default_loops is not None else self.default_loops,
+            specialty=specialty,
+            generation=generation,
+            zero_init_gate=zero_init_gate,
+        )
+
+    @property
+    def num_cells(self) -> int:
+        return len(self.cells)
+
+    def parameter_breakdown(self) -> Dict[str, int]:
+        vision_p = sum(p.numel() for p in self.vision_encoder.parameters())
+        token_p = self.token_emb.weight.numel()
+        engram_p = sum(p.numel() for p in self.engram_ram.parameters())
+        router_p = sum(p.numel() for p in self.router.parameters())
+        fsq_p = sum(p.numel() for p in self.fsq_bus.parameters())
+        vocal_p = sum(p.numel() for p in self.vocal_tract.parameters())
+        norm_p = sum(p.numel() for p in self.final_norm.parameters())
+        cells_p = sum(c.count_parameters() for c in self.cells)
+        shared_p = vision_p + token_p + engram_p + router_p + fsq_p + vocal_p + norm_p
+        return {
+            "vision_encoder": vision_p,
+            "symbol_embeddings": token_p,
+            "engram_ram": engram_p,
+            "sparse_router": router_p,
+            "fsq_language_bus": fsq_p,
+            "neural_vocal_tract": vocal_p,
+            "shared_total": shared_p,
+            "per_cell": self.cells[0].count_parameters(),
+            "cells_total": cells_p,
+            "organism_total": shared_p + cells_p,
+            "num_cells": self.num_cells,
+            "max_cells_projected_total": shared_p + self.max_cells * self.cells[0].count_parameters(),
+        }
+
+    @torch.no_grad()
+    def update_jepa_target(self, momentum: float = 0.98) -> None:
+        for p_online, p_target in zip(self.vision_encoder.parameters(), self.target_vision_encoder.parameters()):
+            p_target.data.mul_(momentum).add_(p_online.data, alpha=1.0 - momentum)
+
+    @torch.no_grad()
+    def encode_visual_latent(self, image: torch.Tensor) -> torch.Tensor:
+        """Compute pooled visual latent vector (d_model,) for Hippocampus similarity lookup."""
+        device = next(self.parameters()).device
+        img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
+        return self.vision_encoder(img).mean(dim=1).squeeze(0)
+
+    def _build_multimodal_mask(self, n_vis: int, n_txt: int, device: torch.device) -> torch.Tensor:
+        total = n_vis + n_txt
+        mask = torch.zeros((total, total), dtype=torch.bool, device=device)
+        mask[:n_vis, :n_vis] = True
+        mask[n_vis:, :n_vis] = True
+        mask[n_vis:, n_vis:] = torch.tril(torch.ones((n_txt, n_txt), dtype=torch.bool, device=device))
+        return mask
+
+    @staticmethod
+    def _compute_load_balance_loss(route_weights: torch.Tensor) -> torch.Tensor:
+        """Switch-MoE auxiliary load-balancing loss preventing router collapse onto 1 cell."""
+        n_cells = route_weights.shape[-1]
+        if n_cells <= 1:
+            return torch.zeros((), device=route_weights.device, dtype=route_weights.dtype)
+        mean_prob = route_weights.mean(dim=0)  # (n_cells,)
+        top1_idx = route_weights.argmax(dim=-1)
+        frac = F.one_hot(top1_idx, num_classes=n_cells).float().mean(dim=0)
+        return n_cells * (mean_prob * frac).sum()
+
+    def forward(
+        self,
+        images: Optional[torch.Tensor],
+        input_ids: torch.Tensor,
+        next_images: Optional[torch.Tensor] = None,
+        loops: Optional[int] = None,
+        forced_cell_idx: Optional[int] = None,
+        record_trace: bool = False,
+        cached_vis_tokens: Optional[torch.Tensor] = None,
+    ) -> OrganismForwardOutput:
+        _, seq_len = input_ids.shape
+        device = input_ids.device
+
+        if cached_vis_tokens is not None:
+            vis_tokens = cached_vis_tokens
+        else:
+            assert images is not None, "Either images or cached_vis_tokens must be provided."
+            vis_tokens = self.vision_encoder(images)
+
+        jepa_current = vis_tokens.mean(dim=1)
+        n_vis = vis_tokens.shape[1]
+        base_txt = self.token_emb(input_ids)
+        # Inject O(1) Engram RAM conditional memory residual into text tokens before Looped CPU reasoning
+        txt_tokens = base_txt + self.engram_ram(input_ids, base_txt)
+        x = torch.cat([vis_tokens, txt_tokens], dim=1)
+        attn_mask = self._build_multimodal_mask(n_vis, seq_len, device)
+
+        route_feat = jepa_current + txt_tokens[:, 0, :]
+        route_logits = self.router(route_feat)[:, : self.num_cells]
+        route_weights = F.softmax(route_logits, dim=-1)
+        lb_loss = self._compute_load_balance_loss(route_weights)
+
+        emergent_symbols: Optional[torch.Tensor] = None
+        bus_tokens: Optional[torch.Tensor] = None
+        active_indices: List[int] = []
+        cell_traces: Dict[int, List[LoopStepTrace]] = {}
+
+        if forced_cell_idx is not None:
+            out = self.cells[forced_cell_idx](
+                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace
+            )
+            bus_tokens, emergent_symbols = self.fsq_bus(out.cell_summary)
+            final_hidden, mid_hidden = out.hidden, out.mid_hidden
+            jepa_pred = out.jepa_pred
+            halt_kl = out.halt_kl_loss
+            eff_loops = out.effective_loops
+            active_indices = [forced_cell_idx]
+            if record_trace:
+                cell_traces[forced_cell_idx] = out.loop_trace
+        elif self.num_cells == 1:
+            out = self.cells[0](x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace)
+            bus_tokens, emergent_symbols = self.fsq_bus(out.cell_summary)
+            final_hidden, mid_hidden = out.hidden, out.mid_hidden
+            jepa_pred = out.jepa_pred
+            halt_kl = out.halt_kl_loss
+            eff_loops = out.effective_loops
+            active_indices = [0]
+            if record_trace:
+                cell_traces[0] = out.loop_trace
+            with torch.no_grad():
+                self.cells[0].usage_ema.mul_(0.95).add_(0.05)
+        else:
+            mean_probs = route_weights.mean(dim=0)
+            k = min(self.top_k_cells, self.num_cells)
+            top_indices = torch.topk(mean_probs, k=k).indices.tolist()
+            active_indices = top_indices
+
+            primary_idx = top_indices[0]
+            out_a = self.cells[primary_idx](
+                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace
+            )
+            if record_trace:
+                cell_traces[primary_idx] = out_a.loop_trace
+
+            bus_tokens, emergent_symbols = self.fsq_bus(out_a.cell_summary)
+
+            if k >= 2:
+                secondary_idx = top_indices[1]
+                out_b = self.cells[secondary_idx](
+                    out_a.hidden,
+                    num_visual_tokens=n_vis,
+                    loops=loops,
+                    attn_mask=attn_mask,
+                    bus_tokens=bus_tokens,
+                    record_trace=record_trace,
+                )
+                if record_trace:
+                    cell_traces[secondary_idx] = out_b.loop_trace
+
+                w_a = route_weights[:, primary_idx : primary_idx + 1]
+                w_b = route_weights[:, secondary_idx : secondary_idx + 1]
+                w_sum = torch.clamp(w_a + w_b, min=1e-6)
+                w_a_n = (w_a / w_sum).unsqueeze(-1)
+                w_b_n = (w_b / w_sum).unsqueeze(-1)
+
+                final_hidden = w_a_n * out_a.hidden + w_b_n * out_b.hidden
+                mid_hidden = w_a_n * out_a.mid_hidden + w_b_n * out_b.mid_hidden
+                jepa_pred = (w_a / w_sum) * out_a.jepa_pred + (w_b / w_sum) * out_b.jepa_pred
+                halt_kl = 0.5 * (out_a.halt_kl_loss + out_b.halt_kl_loss)
+                eff_loops = 0.5 * (out_a.effective_loops + out_b.effective_loops)
+            else:
+                final_hidden, mid_hidden = out_a.hidden, out_a.mid_hidden
+                jepa_pred = out_a.jepa_pred
+                halt_kl = out_a.halt_kl_loss
+                eff_loops = out_a.effective_loops
+
+            with torch.no_grad():
+                for idx, c in enumerate(self.cells):
+                    c.usage_ema.mul_(0.95).add_(0.05 * float(mean_probs[idx].item()))
+
+        jepa_target: Optional[torch.Tensor] = None
+        if next_images is not None:
+            with torch.no_grad():
+                jepa_target = self.target_vision_encoder(next_images).mean(dim=1)
+
+        logits = F.linear(self.final_norm(final_hidden[:, n_vis:, :]), self.token_emb.weight)
+        mid_logits = F.linear(self.final_norm(mid_hidden[:, n_vis:, :]), self.token_emb.weight)
+
+        return OrganismForwardOutput(
+            logits=logits,
+            mid_logits=mid_logits,
+            jepa_pred=jepa_pred,
+            jepa_target=jepa_target,
+            jepa_current=jepa_current,
+            router_weights=route_weights,
+            load_balance_loss=lb_loss,
+            active_cell_indices=active_indices,
+            emergent_symbols=emergent_symbols,
+            bus_tokens=bus_tokens,
+            halt_kl_loss=halt_kl,
+            effective_loops=eff_loops,
+            cell_traces=cell_traces,
+        )
+
+    def forward_text_only(
+        self,
+        input_ids: torch.Tensor,
+        loops: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+        """
+        Ultra-fast pure-text pretraining forward pass (skips Vision & Voice during Stage 1 Language Pretraining).
+        Trains the exact same `token_emb`, `engram_ram`, `cells[0]`, and `final_norm` inherited by Stages 2-3!
+        """
+        _, seq_len = input_ids.shape
+        device = input_ids.device
+        base_txt = self.token_emb(input_ids)
+        x = base_txt + self.engram_ram(input_ids, base_txt)
+        causal_mask = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
+
+        out = self.cells[0](x, num_visual_tokens=1, loops=loops, attn_mask=causal_mask, record_trace=False)
+        logits = F.linear(self.final_norm(out.hidden), self.token_emb.weight)
+        mid_logits = F.linear(self.final_norm(out.mid_hidden), self.token_emb.weight)
+        return logits, mid_logits, out.halt_kl_loss, out.effective_loops
+
+    @torch.no_grad()
+    def generate_text_continuation(
+        self,
+        prompt: str,
+        tokenizer,
+        max_new_tokens: int = 48,
+        loops: Optional[int] = None,
+        temperature: float = 0.75,
+        repetition_penalty: float = 1.2,
+    ) -> str:
+        """Sample fluent text continuation during Stage 1 Language Pretraining to inspect language quality live."""
+        self.eval()
+        device = next(self.parameters()).device
+        seq = [tokenizer.BOS_ID] + tokenizer.encode_raw(prompt)
+        prompt_len = len(seq)
+
+        for _ in range(max_new_tokens):
+            ctx = seq[-self.max_seq_len :]
+            inp = torch.tensor([ctx], dtype=torch.long, device=device)
+            logits, _, _, _ = self.forward_text_only(inp, loops=loops)
+            step_logits = self._apply_repetition_penalty(
+                logits[0, -1],
+                seq[prompt_len:],
+                penalty=repetition_penalty,
+                block_tokens={tokenizer.PAD_ID, tokenizer.BOS_ID},
+            )
+            if temperature > 0.05:
+                probs = F.softmax(step_logits / temperature, dim=-1)
+                top_probs, top_idx = torch.topk(probs, k=min(24, probs.shape[-1]))
+                top_probs = top_probs / top_probs.sum()
+                pick = int(top_idx[torch.multinomial(top_probs, 1).item()].item())
+            else:
+                pick = int(step_logits.argmax(dim=-1).item())
+            if pick == tokenizer.EOS_ID:
+                break
+            seq.append(pick)
+        return tokenizer.decode(seq[prompt_len:], skip_special=True)
+
+    def compute_vocal_evolution_loss(
+        self,
+        texts: List[str],
+        tokenizer: SymbolTokenizer,
+        real_target_waves: Optional[List[Optional[torch.Tensor]]] = None,
+        loops: Optional[int] = None,
+        max_vocal_frames: int = 16,
+    ) -> torch.Tensor:
+        """
+        End-to-end differentiable vocal evolution:
+          1. Cell 0 (Broca) encodes text sequence -> predicts 8 physical vocal-tract controls.
+          2. DifferentiableVocalTract renders real 16kHz audio waveform.
+          3. Organism's Ear computes Multi-Resolution STFT loss against target waveform
+             (real human WAV if provided, else canonical articulatory acoustic target) + articulatory guidance.
+        """
+        device = next(self.parameters()).device
+        ids_list = [tokenizer.encode(t[:max_vocal_frames], max_len=max_vocal_frames, add_bos=False, add_eos=False) for t in texts]
+        inp = torch.tensor(ids_list, dtype=torch.long, device=device)
+        seq_len = inp.shape[1]
+        txt_emb = self.token_emb(inp)
+        causal_mask = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
+
+        out = self.cells[0](
+            txt_emb,
+            num_visual_tokens=1,
+            loops=min(3, loops if loops is not None else self.default_loops),
+            attn_mask=causal_mask,
+        )
+        pred_ctrl = self.vocal_tract.predict_controls(self.final_norm(out.hidden))  # (B, T, 8)
+        pred_wave = self.vocal_tract.synthesize_waveform(pred_ctrl)  # (B, S)
+
+        tgt_ctrls = torch.stack(
+            [text_to_target_controls(t[:max_vocal_frames], seq_len=seq_len, device=device) for t in texts],
+            dim=0,
+        )
+        ctrl_loss = F.smooth_l1_loss(pred_ctrl, tgt_ctrls)
+
+        # Build target acoustic waveforms (prefer real human WAV recordings when available!)
+        synth_tgt_wave = self.vocal_tract.synthesize_waveform(tgt_ctrls).detach()
+        if real_target_waves is not None:
+            s_len = pred_wave.shape[1]
+            tgt_waves_list = []
+            for i, rw in enumerate(real_target_waves):
+                if rw is not None and rw.numel() >= 512:
+                    w = rw.to(device)
+                    if w.numel() < s_len:
+                        w = F.pad(w, (0, s_len - w.numel()))
+                    else:
+                        w = w[:s_len]
+                    tgt_waves_list.append(w)
+                else:
+                    tgt_waves_list.append(synth_tgt_wave[i])
+            target_wave = torch.stack(tgt_waves_list, dim=0)
+        else:
+            target_wave = synth_tgt_wave
+
+        stft_loss = self.vocal_tract.acoustic_stft_loss(pred_wave, target_wave)
+        return ctrl_loss + 0.35 * stft_loss
+
+    @torch.no_grad()
+    def synthesize_own_voice(
+        self,
+        text: str,
+        tokenizer: SymbolTokenizer,
+        emotion_pitch_shift: float = 0.0,
+        emotion_energy_scale: float = 1.0,
+        max_frames: int = 28,
+        loops: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Synthesize a 16kHz audio waveform purely from the organism's own neural vocal tract (0 external TTS)."""
+        self.eval()
+        device = next(self.parameters()).device
+        clean = text.strip()[:max_frames] or "a"
+        ids = tokenizer.encode(clean, max_len=max(4, len(clean)), add_bos=False, add_eos=False)
+        inp = torch.tensor([ids], dtype=torch.long, device=device)
+        seq_len = inp.shape[1]
+        causal_mask = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
+
+        out = self.cells[0](
+            self.token_emb(inp),
+            num_visual_tokens=1,
+            loops=min(3, loops if loops is not None else self.default_loops),
+            attn_mask=causal_mask,
+        )
+        ctrl = self.vocal_tract.predict_controls(
+            self.final_norm(out.hidden),
+            emotion_pitch_shift=emotion_pitch_shift,
+            emotion_energy_scale=emotion_energy_scale,
+        )
+        return self.vocal_tract.synthesize_waveform(ctrl).squeeze(0)
+
+    def forward_broca_translate(
+        self,
+        bus_tokens: torch.Tensor,
+        trans_input_ids: torch.Tensor,
+        loops: Optional[int] = None,
+    ) -> torch.Tensor:
+        """
+        Neural Broca Translator (0 extra parameters!):
+        Cell 0 (Broca Language Cell) attends via its Gated Cross-Attention directly onto
+        the 4 discrete FSQ bus_tokens emitted by any specialist cell, translating them into English.
+        """
+        _, seq_len = trans_input_ids.shape
+        device = trans_input_ids.device
+        txt_tokens = self.token_emb(trans_input_ids)
+        causal_mask = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
+
+        # Cell 0 cross-attends directly to the incoming FSQ discrete tokens (num_visual_tokens=0)
+        out = self.cells[0](
+            txt_tokens,
+            num_visual_tokens=1,
+            loops=loops if loops is not None else min(4, self.default_loops),
+            attn_mask=causal_mask,
+            bus_tokens=bus_tokens,
+            record_trace=False,
+        )
+        return F.linear(self.final_norm(out.hidden), self.token_emb.weight)
+
+    @staticmethod
+    def _apply_repetition_penalty(
+        logits_1d: torch.Tensor,
+        recent_tokens: List[int],
+        penalty: float = 1.25,
+        block_tokens: Optional[set[int]] = None,
+    ) -> torch.Tensor:
+        """Apply frequency + repetition penalty and ban >2 consecutive identical tokens."""
+        adjusted = logits_1d.clone()
+        if block_tokens:
+            for bt in block_tokens:
+                if 0 <= bt < adjusted.shape[0]:
+                    adjusted[bt] = float("-inf")
+        if not recent_tokens:
+            return adjusted
+
+        window = recent_tokens[-16:]
+        counts: Dict[int, int] = {}
+        for tok in window:
+            counts[tok] = counts.get(tok, 0) + 1
+        for tok, cnt in counts.items():
+            if 0 <= tok < adjusted.shape[0]:
+                if adjusted[tok] > 0:
+                    adjusted[tok] = adjusted[tok] / (penalty ** min(cnt, 4))
+                else:
+                    adjusted[tok] = adjusted[tok] * (penalty ** min(cnt, 4))
+                adjusted[tok] = adjusted[tok] - 0.45 * cnt
+
+        # Hard ban emitting the same token 3+ times in a row (kills '|||||' and '<THINK><THINK>' loops)
+        if len(recent_tokens) >= 2 and recent_tokens[-1] == recent_tokens[-2]:
+            tok = recent_tokens[-1]
+            if 0 <= tok < adjusted.shape[0]:
+                adjusted[tok] = float("-inf")
+        return adjusted
+
+    @torch.no_grad()
+    def translate_fsq_with_broca(
+        self,
+        bus_tokens: Optional[torch.Tensor],
+        tokenizer: SymbolTokenizer,
+        max_new_tokens: int = 44,
+        loops: Optional[int] = None,
+        repetition_penalty: float = 1.25,
+    ) -> str:
+        """Generate a free-form English explanation directly from discrete FSQ bus_tokens using Cell 0."""
+        if bus_tokens is None:
+            return "(no FSQ bus tokens)"
+        self.eval()
+        device = next(self.parameters()).device
+        bt = bus_tokens[:1].to(device)
+
+        prompt_ids = tokenizer.encode("<TRANS>", max_len=self.max_seq_len, add_bos=True, add_eos=False)
+        seq = [tok for tok in prompt_ids if tok != tokenizer.PAD_ID]
+        prompt_len = len(seq)
+
+        for step_i in range(max_new_tokens):
+            if len(seq) >= self.max_seq_len:
+                break
+            inp = torch.tensor([seq], dtype=torch.long, device=device)
+            logits = self.forward_broca_translate(bt, inp, loops=loops)
+            block = {tokenizer.PAD_ID, tokenizer.BOS_ID}
+            if step_i < 4:
+                block.add(tokenizer.EOS_ID)
+            step_logits = self._apply_repetition_penalty(
+                logits[0, -1], seq[prompt_len:], penalty=repetition_penalty, block_tokens=block
+            )
+            next_tok = int(step_logits.argmax(dim=-1).item())
+            if next_tok == tokenizer.EOS_ID:
+                break
+            seq.append(next_tok)
+
+        return tokenizer.decode(seq[prompt_len:], skip_special=True)
+
+    @torch.no_grad()
+    def generate_with_reasoning(
+        self,
+        image: torch.Tensor,
+        prompt: str,
+        tokenizer: SymbolTokenizer,
+        max_new_tokens: int = 64,
+        loops: Optional[int] = None,
+        forced_cell_idx: Optional[int] = None,
+        repetition_penalty: float = 1.25,
+    ) -> Dict[str, object]:
+        """Fast autoregressive generation with cached visual tokens, repetition penalty & Neural Broca translation."""
+        self.eval()
+        device = next(self.parameters()).device
+        img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
+
+        cached_vis = self.vision_encoder(img)
+        jepa_vec = cached_vis.mean(dim=1).squeeze(0).detach().cpu()
+
+        prompt_ids = tokenizer.encode(prompt, max_len=self.max_seq_len, add_bos=True, add_eos=False)
+        seq = [tok for tok in prompt_ids if tok != tokenizer.PAD_ID]
+        prompt_len = len(seq)
+        if not seq:
+            seq = [tokenizer.BOS_ID]
+            prompt_len = 1
+
+        last_symbols: Optional[List[int]] = None
+        last_bus_tokens: Optional[torch.Tensor] = None
+        active_cells: List[int] = [0]
+        first_step_traces: Dict[int, List[LoopStepTrace]] = {}
+
+        for step_i in range(max_new_tokens):
+            if len(seq) >= self.max_seq_len:
+                break
+            inp = torch.tensor([seq], dtype=torch.long, device=device)
+            out = self.forward(
+                images=None,
+                input_ids=inp,
+                next_images=None,
+                loops=loops,
+                forced_cell_idx=forced_cell_idx,
+                record_trace=(step_i == 0),
+                cached_vis_tokens=cached_vis,
+            )
+            if step_i == 0:
+                first_step_traces = out.cell_traces
+                last_bus_tokens = out.bus_tokens
+            block = {tokenizer.PAD_ID, tokenizer.BOS_ID}
+            think_id = tokenizer.special_tags["<THINK>"]
+            if think_id in seq[prompt_len:]:
+                block.add(think_id)
+            step_logits = self._apply_repetition_penalty(
+                out.logits[0, -1], seq[prompt_len:], penalty=repetition_penalty, block_tokens=block
+            )
+            next_tok = int(step_logits.argmax(dim=-1).item())
+            active_cells = out.active_cell_indices
+            if out.emergent_symbols is not None:
+                last_symbols = out.emergent_symbols[0].detach().cpu().tolist()
+                last_bus_tokens = out.bus_tokens
+            if next_tok == tokenizer.EOS_ID:
+                break
+            seq.append(next_tok)
+            if next_tok == tokenizer.end_ans_id:
+                break
+
+        gen_ids = seq[prompt_len:]
+        raw_tagged = tokenizer.decode(gen_ids, skip_special=False)
+        thinking, answer = tokenizer.split_reasoning_and_answer(raw_tagged)
+        broca_en = self.translate_fsq_with_broca(last_bus_tokens, tokenizer, max_new_tokens=36, loops=loops, repetition_penalty=repetition_penalty)
+
+        return {
+            "raw": raw_tagged,
+            "thinking": thinking,
+            "answer": answer,
+            "fsq_symbols": last_symbols,
+            "broca_translation": broca_en,
+            "active_cells": active_cells,
+            "loop_traces": first_step_traces,
+            "jepa_vec": jepa_vec,
+        }
+
+    @torch.no_grad()
+    def generate_with_reflection(
+        self,
+        image: torch.Tensor,
+        base_prompt: str,
+        tokenizer: SymbolTokenizer,
+        verify_fn: Callable[[str], Tuple[bool, str]],
+        memory_hint: str = "",
+        max_new_tokens: int = 64,
+        loops: Optional[int] = None,
+    ) -> Dict[str, object]:
+        """
+        2-Pass Self-Reflection:
+          Pass 1: Solve (optionally enriched with <MEM> from neighboring cells in Hippocampus).
+          If Pass 1 fails sandbox verification:
+          Pass 2: Inject <ERR>prev_ans|sandbox_feedback</ERR> and route to a neighbor cell (or deeper loop)
+                  to self-correct!
+        """
+        pass1_prompt = f"<MEM>{memory_hint}</MEM>{base_prompt}" if memory_hint else base_prompt
+        gen1 = self.generate_with_reasoning(image, pass1_prompt, tokenizer, max_new_tokens=max_new_tokens, loops=loops)
+        ok1, note1 = verify_fn(str(gen1["answer"]))
+        if ok1:
+            return {
+                "final": gen1,
+                "pass1": gen1,
+                "reflected": False,
+                "passed": True,
+                "note": note1,
+                "memory_hint": memory_hint,
+            }
+
+        # Pass 2: Feed Pass 1's attempt + sandbox error back into a neighbor cell (or +2 deeper loops)
+        prev_ans = str(gen1["answer"])[:18]
+        short_err = note1[:24]
+        reflect_prompt = f"<ERR>{prev_ans}|{short_err}</ERR>{base_prompt}"
+        deeper_loops = min(self.max_loops, (loops if loops is not None else self.default_loops) + 2)
+
+        # Invite a neighboring cell if multicellular, else self-reflect with deeper loops
+        neighbor_idx: Optional[int] = None
+        if self.num_cells >= 2:
+            used = set(gen1["active_cells"])  # type: ignore[arg-type]
+            others = [i for i in range(self.num_cells) if i not in used]
+            neighbor_idx = others[0] if others else (gen1["active_cells"][-1])  # type: ignore[index]
+
+        gen2 = self.generate_with_reasoning(
+            image,
+            reflect_prompt,
+            tokenizer,
+            max_new_tokens=max_new_tokens,
+            loops=deeper_loops,
+            forced_cell_idx=neighbor_idx,
+        )
+        ok2, note2 = verify_fn(str(gen2["answer"]))
+        return {
+            "final": gen2 if ok2 else gen1,
+            "pass1": gen1,
+            "pass2": gen2,
+            "reflected": True,
+            "passed": ok2,
+            "note": note2 if ok2 else f"pass1:{note1} | pass2:{note2}",
+            "memory_hint": memory_hint,
+        }

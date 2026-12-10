@@ -1,0 +1,11 @@
+# PyTorch: cài bản CPU hoặc CUDA theo hướng dẫn trong README.md
+torch>=2.2.0
+numpy>=1.26.0
+pyyaml>=6.0.1
+pillow>=10.0.0
+# Cần cho Full-Dataset Language Pretraining (TinyStories, FineWeb-Edu, Simple Wiki + Rust BPE):
+datasets>=2.20.0
+tokenizers>=0.19.0
+# Tùy chọn cho webcam & micro:
+# opencv-python>=4.9.0
+# SpeechRecognition>=3.10.0
