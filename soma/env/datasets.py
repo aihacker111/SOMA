@@ -776,20 +776,27 @@ class RealDatasetHub:
 
     def sample_real_language(self, rng: random.Random):
         from .universe import ScientificSample
+        from soma.memory.mini_rag import MiniRAGTruthStore
+        from soma.memory.query_normalizer import inject_synthetic_typos
 
         chat_pool = self.smoltalk_chat + self.dolly_chat
         if not chat_pool and not self.sciq:
             return None
 
+        if not hasattr(self, "_rom_drill_facts"):
+            store = MiniRAGTruthStore(rom_path=None)
+            self._rom_drill_facts = [(f.key.replace("_", " "), f.fact[:110]) for f in store.facts]
+
         r = rng.random()
-        # 12% SOMA Identity & Greeting Core so everyday greetings & self-awareness stay rock-solid
+        # 12% SOMA Identity & Greeting Core (+25% synthetic typos like 'hiii', 'helo', 'who r u')
         if r < 0.12:
             u, think, ans = rng.choice(SOMA_IDENTITY_DIALOGUES)
-            img = render_text_structure_32(u, accent_channel=1, size=self.image_size)
+            u_in = inject_synthetic_typos(u, rng, prob=0.25)
+            img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
             nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
             return ScientificSample(
                 epoch="language",
-                prompt=f"<LANG>{u}|",
+                prompt=f"<LANG>{u_in}|",
                 thinking_trace=think,
                 target_expr=ans,
                 image=torch.from_numpy(img),
@@ -801,14 +808,56 @@ class RealDatasetHub:
                 source_dataset="SOMA-Identity",
             )
 
-        # 55% Real Conversational Chat SFT (Smol-SmolTalk + Dolly-15k) when available
-        if chat_pool and (not self.sciq or r < 0.67):
+        # 14% Direct <MEM>ROM:... Grounding Drills: teaches SOMA to read & synthesize ANY retrieved ROM fact
+        # (including newly added `/addfact` user facts!) even when the user's prompt has typos
+        if r < 0.26 and (self._rom_drill_facts or self.sciq):
+            if self._rom_drill_facts and (not self.sciq or rng.random() < 0.60):
+                key_name, fact_txt = rng.choice(self._rom_drill_facts)
+                q_tmpl = rng.choice(
+                    [
+                        f"what is {key_name}?",
+                        f"can you tell me about {key_name}?",
+                        f"explain {key_name}",
+                        f"tell me about {key_name}",
+                    ]
+                )
+                q_in = inject_synthetic_typos(q_tmpl, rng, prob=0.25)
+                think = f"read verified ROM fact about {key_name}"
+                ans = fact_txt
+                src_name = "MiniRAG-ROM-Drill"
+            else:
+                rec_s = rng.choice(self.sciq)
+                q_in = inject_synthetic_typos(rec_s.question, rng, prob=0.20)
+                fact_txt = f"{rec_s.explanation} ({rec_s.answer})"[:110]
+                think = f"use ROM science truth to answer: {rec_s.explanation[:80]}"
+                ans = rec_s.answer
+                src_name = "SciQ-ROM-Drill"
+
+            img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
+            nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
+            return ScientificSample(
+                epoch="language",
+                prompt=f"<MEM>ROM:{fact_txt}</MEM><LANG>{q_in}|",
+                thinking_trace=think,
+                target_expr=ans,
+                image=torch.from_numpy(img),
+                next_image=torch.from_numpy(nxt),
+                ood_x=[],
+                ood_y=[],
+                concept_tags=("language", "science_explanation"),
+                exact_label_target=ans,
+                source_dataset=src_name,
+            )
+
+        # 44% Real Conversational Chat SFT (Smol-SmolTalk + Dolly-15k) with 20% synthetic typo augmentation
+        if chat_pool and (not self.sciq or r < 0.70):
             rec_c = rng.choice(chat_pool)
-            img = render_text_structure_32(rec_c.user, accent_channel=1, size=self.image_size)
+            u_in = inject_synthetic_typos(rec_c.user, rng, prob=0.20)
+            img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
             nxt = render_text_structure_32(rec_c.assistant, accent_channel=2, size=self.image_size)
             return ScientificSample(
                 epoch="language",
-                prompt=f"<LANG>{rec_c.user}|",
+                prompt=f"<LANG>{u_in}|",
                 thinking_trace=rec_c.thinking,
                 target_expr=rec_c.assistant,
                 image=torch.from_numpy(img),
@@ -820,13 +869,16 @@ class RealDatasetHub:
                 source_dataset=rec_c.source,
             )
 
-        # 33% Real Science Q&A (SciQ-AllenAI)
+        # 30% Real Science Q&A (SciQ-AllenAI) with 20% typo augmentation & 40% ROM-grounded prefix
         rec = rng.choice(self.sciq)
-        img = render_text_structure_32(rec.question, accent_channel=1, size=self.image_size)
+        q_in = inject_synthetic_typos(rec.question, rng, prob=0.20)
+        use_rom = rng.random() < 0.40
+        p_str = f"<MEM>ROM:{rec.explanation[:100]}</MEM><LANG>{q_in}|" if use_rom else f"<LANG>{q_in}|"
+        img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
         nxt = render_text_structure_32(rec.explanation, accent_channel=2, size=self.image_size)
         return ScientificSample(
             epoch="language",
-            prompt=f"<LANG>{rec.question}|",
+            prompt=p_str,
             thinking_trace=rec.explanation,
             target_expr=rec.answer,
             image=torch.from_numpy(img),

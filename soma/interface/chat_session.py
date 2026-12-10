@@ -24,6 +24,7 @@ from soma.core.surgeon import apply_redo_neuron_surgery, measure_dormant_swiglu_
 from soma.core.tokenizer import SymbolTokenizer
 from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
+from soma.memory.query_normalizer import QueryNormalizer
 from soma.memory.translator import CellularLanguageTranslator
 from soma.modalities.io import (
     capture_screen_tensor,
@@ -76,6 +77,7 @@ class InteractiveTerminalMind:
 
         self.hippocampus = SharedHippocampus.load(run_dir / "hippocampus_memories.json")
         self.rom_rag = MiniRAGTruthStore(rom_path=run_dir / "truth_rom.jsonl")
+        self.normalizer = QueryNormalizer(extra_vocab=self.rom_rag.vocabulary())
         self.rag_enabled = True
 
         dict_p = run_dir / "cellular_dictionary.json"
@@ -246,8 +248,10 @@ class InteractiveTerminalMind:
         self.translator.save(self.run_dir / "cellular_dictionary.json")
 
     def handle_user_turn(self, user_text: str) -> None:
-        img = self.current_image if self.current_image is not None else default_text_vision_tensor(user_text, self.organism.image_size)
-        prompt = f"<LANG>{user_text[:120]}|"
+        clean_text, was_normalized = self.normalizer.normalize(user_text)
+        active_text = clean_text or user_text
+        img = self.current_image if self.current_image is not None else default_text_vision_tensor(active_text, self.organism.image_size)
+        prompt = f"<LANG>{active_text[:120]}|"
 
         cur_jepa = self.organism.encode_visual_latent(img).detach().cpu()
         if self.last_jepa_pred is not None:
@@ -256,7 +260,9 @@ class InteractiveTerminalMind:
 
         mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa)
         if not mem_hint and self.rag_enabled:
-            rag_fact_text, _ = self.rom_rag.query(user_text)
+            rag_fact_text, _ = self.rom_rag.query(active_text)
+            if not rag_fact_text and was_normalized:
+                rag_fact_text, _ = self.rom_rag.query(user_text)
             if rag_fact_text:
                 mem_hint = f"ROM:{rag_fact_text}"
         full_prompt = f"<MEM>{mem_hint}</MEM>{prompt}" if mem_hint else prompt
@@ -292,6 +298,8 @@ class InteractiveTerminalMind:
             f"Energy={self.state.energy:.2f}, Curiosity={self.state.curiosity:.2f}, Comfort={self.state.comfort:.2f}]"
         )
         print(f"│  Vision Input        : {self.current_image_desc}")
+        if was_normalized:
+            print(f"│  Query Normalized    : \"{user_text}\" -> \"{active_text}\"")
         if mem_hint:
             src_info = f"from Cell {mem_obj.source_cell}" if mem_obj is not None else "from Mini-RAG ROM"
             print(f"│  Memory <MEM>        : '{mem_hint}' ({src_info})")
@@ -437,6 +445,7 @@ class InteractiveTerminalMind:
                 return True
             key = arg.split()[0][:16]
             self.rom_rag.add_fact("user", key, arg, source="human_rom", persist=True)
+            self.normalizer.add_vocabulary(self.rom_rag.vocabulary())
             print(f"  [Mini-RAG ROM] Saved permanent truth fact (total={len(self.rom_rag)} facts in truth_rom.jsonl)")
             return True
 
