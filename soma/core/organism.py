@@ -232,6 +232,7 @@ class EvoOrganism(nn.Module):
             halt_kl = out.halt_kl_loss
             eff_loops = out.effective_loops
             active_indices = [forced_cell_idx]
+            eff_loops = float(eff_loops.item()) if isinstance(eff_loops, torch.Tensor) else float(eff_loops)
             if record_trace:
                 cell_traces[forced_cell_idx] = out.loop_trace
         elif self.num_cells == 1:
@@ -242,6 +243,7 @@ class EvoOrganism(nn.Module):
             halt_kl = out.halt_kl_loss
             eff_loops = out.effective_loops
             active_indices = [0]
+            eff_loops = float(eff_loops.item()) if isinstance(eff_loops, torch.Tensor) else float(eff_loops)
             if record_trace:
                 cell_traces[0] = out.loop_trace
             with torch.no_grad():
@@ -284,12 +286,12 @@ class EvoOrganism(nn.Module):
                 mid_hidden = w_a_n * out_a.mid_hidden + w_b_n * out_b.mid_hidden
                 jepa_pred = (w_a / w_sum) * out_a.jepa_pred + (w_b / w_sum) * out_b.jepa_pred
                 halt_kl = 0.5 * (out_a.halt_kl_loss + out_b.halt_kl_loss)
-                eff_loops = 0.5 * (out_a.effective_loops + out_b.effective_loops)
+                eff_loops = 0.5 * (float(out_a.effective_loops.item()) + float(out_b.effective_loops.item()))
             else:
                 final_hidden, mid_hidden = out_a.hidden, out_a.mid_hidden
                 jepa_pred = out_a.jepa_pred
                 halt_kl = out_a.halt_kl_loss
-                eff_loops = out_a.effective_loops
+                eff_loops = float(out_a.effective_loops.item())
 
             with torch.no_grad():
                 for idx, c in enumerate(self.cells):

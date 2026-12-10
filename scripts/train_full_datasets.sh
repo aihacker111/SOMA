@@ -17,7 +17,7 @@ set -euo pipefail
 # Customize corpus cap per source if disk is limited (0 = FULL TinyStories + FULL Simple Wiki;
 # note FineWeb-Edu sample-10BT is huge, so we recommend 500-2000 MB for FineWeb-Edu!)
 FINEWEB_MB="${FINEWEB_MB:-500}"
-DEVICE="${DEVICE:-cuda:0}"
+DEVICE="${DEVICE:-cuda:1}"
 
 echo "=== Training on device: ${DEVICE} | FINEWEB_MB=${FINEWEB_MB} ==="
 

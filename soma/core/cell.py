@@ -143,7 +143,7 @@ class CellOutput:
     mid_hidden: torch.Tensor      # (B, L, d_model) mid-loop state for Deep Supervision
     jepa_pred: torch.Tensor       # (B, d_model)
     halt_kl_loss: torch.Tensor    # scalar PonderNet geometric KL regularization
-    effective_loops: float
+    effective_loops: torch.Tensor # 0-d detached tensor (avoids torch.compile .item() graph break!)
     cell_summary: torch.Tensor    # (B, d_model)
     loop_trace: List[LoopStepTrace]
 
@@ -308,7 +308,7 @@ class LoopedCell(nn.Module):
             mid_hidden=mid_out_hidden,
             jepa_pred=jepa_pred,
             halt_kl_loss=halt_kl,
-            effective_loops=float(expected_steps.mean().item()),
+            effective_loops=expected_steps.mean().detach(),
             cell_summary=cell_summary,
             loop_trace=trace,
         )

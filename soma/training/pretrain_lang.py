@@ -196,7 +196,7 @@ class LanguagePretrainer:
                 self.scaler.scale(loss).backward()
                 acc_lm += float(lm_loss.item()) / grad_accum
                 acc_mid += float(mid_loss.item()) / grad_accum
-                acc_loops += eff_l / grad_accum
+                acc_loops += (float(eff_l.item()) if isinstance(eff_l, torch.Tensor) else float(eff_l)) / grad_accum
 
             self.scaler.unscale_(self.optimizer)
             nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=1.0)
