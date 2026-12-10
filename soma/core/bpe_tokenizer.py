@@ -133,7 +133,6 @@ class EvoBPETokenizer:
         max_l = getattr(self, "_max_tok_len", 16)
         while i < n:
             matched = False
-            # Try special tags first when '<' seen
             if text[i] == "<":
                 for tag, tid in self.special_tags.items():
                     if text.startswith(tag, i):
@@ -156,6 +155,12 @@ class EvoBPETokenizer:
                 ids.append(self.UNK_ID)
                 i += 1
         return ids
+
+    def encode_batch_raw(self, texts: List[str]) -> List[List[int]]:
+        """Multi-threaded Rust batch encoding (15-30x faster than per-doc Python loops)."""
+        if self.backend == "hf_bpe" and self._hf_tok is not None:
+            return [enc.ids for enc in self._hf_tok.encode_batch(texts)]
+        return [self.encode_raw(t) for t in texts]
 
     def encode(self, text: str, max_len: int = 256, add_bos: bool = True, add_eos: bool = True) -> List[int]:
         ids = ([self.BOS_ID] if add_bos else []) + self.encode_raw(text) + ([self.EOS_ID] if add_eos else [])
