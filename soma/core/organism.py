@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from .cell import LoopedCell, LoopStepTrace, RMSNorm
 from .engram import EngramConditionalMemory
 from .fsq_bus import FSQCommunicationBus
+from .surgeon import MetaSurgeonPolicy
 from .tokenizer import SymbolTokenizer
 from soma.modalities.vision import TinyVisionEncoder
 from soma.modalities.vocal_tract import DifferentiableVocalTract, text_to_target_controls
@@ -96,6 +97,7 @@ class EvoOrganism(nn.Module):
 
         self.fsq_bus = FSQCommunicationBus(d_model=d_model, levels=fsq_levels, msg_len=msg_len)
         self.vocal_tract = DifferentiableVocalTract(d_model=d_model)
+        self.meta_surgeon = MetaSurgeonPolicy(hidden_dim=48)
         self.final_norm = RMSNorm(d_model)
 
         root_cell = self._make_cell(specialty="broca_language", generation=0, zero_init_gate=False)
@@ -132,9 +134,10 @@ class EvoOrganism(nn.Module):
         router_p = sum(p.numel() for p in self.router.parameters())
         fsq_p = sum(p.numel() for p in self.fsq_bus.parameters())
         vocal_p = sum(p.numel() for p in self.vocal_tract.parameters())
+        surgeon_p = sum(p.numel() for p in self.meta_surgeon.parameters())
         norm_p = sum(p.numel() for p in self.final_norm.parameters())
         cells_p = sum(c.count_parameters() for c in self.cells)
-        shared_p = vision_p + token_p + engram_p + router_p + fsq_p + vocal_p + norm_p
+        shared_p = vision_p + token_p + engram_p + router_p + fsq_p + vocal_p + surgeon_p + norm_p
         return {
             "vision_encoder": vision_p,
             "symbol_embeddings": token_p,
@@ -142,6 +145,7 @@ class EvoOrganism(nn.Module):
             "sparse_router": router_p,
             "fsq_language_bus": fsq_p,
             "neural_vocal_tract": vocal_p,
+            "meta_surgeon": surgeon_p,
             "shared_total": shared_p,
             "per_cell": self.cells[0].count_parameters(),
             "cells_total": cells_p,

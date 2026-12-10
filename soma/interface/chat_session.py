@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
+from soma.core.surgeon import apply_redo_neuron_surgery, measure_dormant_swiglu_ratio
 from soma.core.tokenizer import SymbolTokenizer
 from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
@@ -118,6 +119,7 @@ class InteractiveTerminalMind:
         print("    /listen                Speak to SOMA via microphone (STT)")
         print("    /teach <think> | <ans> Teach correct reasoning & answer live!")
         print("    /addfact <truth fact>  Add a permanent truth fact to Mini-RAG ROM")
+        print("    /surgery               Inspect dormant neurons & run Level-2 ReDo plasticity surgery")
         print("    /sleep                 Sleep Consolidation (STaR replay + save)")
         print("    /status                Inspect cells, feelings & memory")
         print("    /quit                  Save & exit")
@@ -433,6 +435,13 @@ class InteractiveTerminalMind:
             key = arg.split()[0][:16]
             self.rom_rag.add_fact("user", key, arg, source="human_rom", persist=True)
             print(f"  [Mini-RAG ROM] Saved permanent truth fact (total={len(self.rom_rag)} facts in truth_rom.jsonl)")
+            return True
+
+        if cmd == "/surgery":
+            dormant_before = measure_dormant_swiglu_ratio(self.organism)
+            msg = apply_redo_neuron_surgery(self.organism, frac=0.12)
+            self.save_state()
+            print(f"  [Self-Surgery] Dormant SwiGLU ratio={dormant_before*100:.1f}% -> {msg} (saved).")
             return True
 
         if cmd == "/sleep":

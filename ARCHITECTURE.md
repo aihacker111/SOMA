@@ -54,7 +54,8 @@ flowchart TD
 | **Sparse Router (Load-Balanced)** | `core/organism.py` | `8,906` |
 | **FSQ Language Bus (64 symbols)** | `core/fsq_bus.py` | `2,956` |
 | **Warm Neural Vocal Tract (0 TTS)** | `modalities/vocal_tract.py` | `8,784` |
+| **Meta-Surgeon Policy (Self-Surgery)** | `core/surgeon.py` | `3,415` |
 | **Mỗi `LoopedCell` (CPU)** | `core/cell.py` | **`425,697`** |
-| **1 Tế bào (Đơn bào + Engram RAM)** | — | **`649,031`** *(Brain `501K` + RAM `148K`)* |
-| **10 Tế bào (Trần cứng)** | — | **`4,480,304` (≤ 5,000,000)** |
+| **1 Tế bào (Đơn bào + Engram RAM)** | — | **`652,446`** *(Brain `505K` + RAM `148K`)* |
+| **10 Tế bào (Trần cứng)** | — | **`4,483,719` (≤ 5,000,000)** *(BPE 2K: `~4.73M ≤ 5M`)* |
 | **Mini-RAG Truth Store (ROM)** | `memory/mini_rag.py` | **`0`** *(lưu file ngoài `truth_rom.jsonl`)* |

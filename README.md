@@ -44,12 +44,14 @@ SOMA/
 ├── voices_demo/                  # File .wav mẫu giọng nói tự tiến hóa
 └── soma/
     ├── __init__.py
-    ├── core/                     # Lõi não (CPU Looped + RAM Engram + FSQ Bus)
+    ├── core/                     # Lõi não (CPU Looped + RAM Engram + FSQ Bus + Meta-Surgeon)
+    │   ├── bpe_tokenizer.py      # Subword BPE Tokenizer (2,048-4,096 vocab)
     │   ├── device.py             # CUDA (+AMP/+compile) / CPU / MPS
     │   ├── tokenizer.py          # 128-token Byte/Symbol (<THINK>/<ANS>/<MEM>/<ERR>/<TRANS>)
     │   ├── cell.py               # LoopedCell (RoPE + QK-Norm + Cross-Attn + PonderNet)
     │   ├── engram.py             # Engram O(1) Hashed N-gram RAM
     │   ├── fsq_bus.py            # Kênh giao tiếp rời rạc FSQ (64 ký hiệu)
+    │   ├── surgeon.py            # MetaSurgeonPolicy (Level 1+2 tự mổ não + Rollback an toàn)
     │   └── organism.py           # EvoOrganism (1→10 tế bào, Sparse Router, Reflection, Broca)
     ├── modalities/               # Giác quan & Phát âm
     │   ├── vision.py             # Tiny Visual Patch Encoder (~38K, cached)
@@ -197,6 +199,7 @@ Trong terminal chat, bạn có thể dùng các lệnh:
 * `/listen` — nói chuyện qua micro (nếu đã cài `SpeechRecognition`).
 * `/teach <suy luận> | <đáp án>` — **dạy trực tiếp** cho SOMA học ngay lập tức & ghi vào Shared Hippocampus!
 * `/addfact <sự thật chuẩn>` — ghi thêm **fact vĩnh viễn vào Mini-RAG ROM (`truth_rom.jsonl`)** mà không tốn tham số não!
+* `/surgery` — kiểm tra tỷ lệ neuron chết và chạy phẫu thuật tái sinh neuron SwiGLU (*Level-2 ReDo*).
 * `/sleep` — kích hoạt Chu kỳ Ngủ (Sleep STaR Replay) & lưu checkpoint.
 
 ### Bước 6: Phân tích Từ điển Ngôn ngữ Tế bào, Ký ức Hippocampus & Sổ tay Tri thức

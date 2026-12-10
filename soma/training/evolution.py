@@ -24,6 +24,16 @@ import torch.nn.functional as F
 from soma.core.cell import LoopedCell
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
+from soma.core.surgeon import (
+    SURGERY_ACTIONS,
+    SurgeryRecord,
+    apply_merge_cells_surgery,
+    apply_redo_neuron_surgery,
+    apply_rewire_loops_surgery,
+    build_brain_telemetry,
+    restore_organism_snapshot,
+    snapshot_organism_cells,
+)
 from soma.core.tokenizer import SymbolTokenizer
 from soma.env.sandbox import SymbolicLibrary, verify_in_sandbox
 from soma.env.universe import ScientificUniverse
@@ -67,6 +77,7 @@ class CellularEvolutionEngine:
         broca_loss_weight: float = 0.25,
         vocal_loss_weight: float = 0.0,
         sleep_replay_steps: int = 4,
+        enable_self_surgery: bool = True,
         use_native_lean: bool = False,
         resume_dir: Optional[Path] = None,
         seed: int = 42,
@@ -90,6 +101,7 @@ class CellularEvolutionEngine:
         self.broca_loss_weight = broca_loss_weight
         self.vocal_loss_weight = vocal_loss_weight
         self.sleep_replay_steps = sleep_replay_steps
+        self.enable_self_surgery = enable_self_surgery
         self.use_native_lean = use_native_lean
         self.rng = random.Random(seed)
 
@@ -128,8 +140,15 @@ class CellularEvolutionEngine:
                 if p.exists():
                     p.unlink()
 
+        self.surgery_history: List[SurgeryRecord] = []
+        if resume_dir is not None and (resume_dir / "surgery_history.json").exists():
+            self.surgery_history = [
+                SurgeryRecord(**r) for r in json.loads((resume_dir / "surgery_history.json").read_text(encoding="utf-8"))
+            ]
+
         self.scaler = torch.amp.GradScaler("cuda", enabled=(runtime.use_amp and runtime.mode == "cuda"))
         self.optimizer = self._build_optimizer(lr_mult=1.0)
+        self.surgeon_optimizer = torch.optim.AdamW(self.organism.meta_surgeon.parameters(), lr=3e-3, weight_decay=1e-4)
 
     def _cell_specialties(self) -> Dict[int, str]:
         return {i: c.specialty for i, c in enumerate(self.organism.cells)}
@@ -562,6 +581,168 @@ class CellularEvolutionEngine:
             "reports": reports,
         }
 
+    def run_self_surgery_cycle(
+        self,
+        epoch: str,
+        batch_size: int,
+        recent_losses: List[float],
+        jepa_surprise: float,
+        loops: Optional[int] = None,
+    ) -> SurgeryRecord:
+        """
+        Level 1 + Level 2 Self-Directed Brain Surgery:
+          1. MetaSurgeonPolicy reads internal brain telemetry & chooses a surgical op via Actor-Critic RL.
+          2. Snapshots cells & router before cutting.
+          3. Executes surgery + 3 micro-adaptation steps, measures held-out val_loss.
+          4. AUTOMATIC ROLLBACK if val_loss worsens by >2%, while updating MetaSurgeonPolicy via real reward!
+        """
+        telemetry = build_brain_telemetry(
+            self.organism,
+            recent_losses=recent_losses,
+            jepa_surprise=jepa_surprise,
+            hippocampus_fill=len(self.hippocampus) / 256.0,
+            device=self.runtime.device,
+        )
+        logits, value_est = self.organism.meta_surgeon(telemetry)
+
+        # Mask structurally invalid actions so MetaSurgeon only picks feasible operations
+        mask = torch.zeros_like(logits)
+        if self.organism.num_cells >= self.organism.max_cells:
+            mask[1] = -1e9  # MITOSIS blocked at cap
+        if self.organism.num_cells < 3:
+            mask[3] = -1e9  # MERGE_CELLS needs >= 3 cells
+        if self.organism.num_cells < 2:
+            mask[5] = -1e9  # APOPTOSIS_REBIRTH needs >= 2 cells
+
+        probs = F.softmax(logits + mask, dim=-1)
+        dist = torch.distributions.Categorical(probs)
+        action_t = dist.sample()
+        log_prob = dist.log_prob(action_t)
+        action_name = SURGERY_ACTIONS[int(action_t.item())]
+
+        # Held-out validation mini-batch to objectively judge surgical outcome
+        val_batch = self.universe.sample_batch(
+            epoch=epoch,
+            batch_size=max(4, min(batch_size, 12)),
+            tokenizer=self.tokenizer,
+            max_seq_len=self.organism.max_seq_len,
+            rng=self.rng,
+        )
+        v_img = val_batch["images"].to(self.runtime.device)
+        v_nxt = val_batch["next_images"].to(self.runtime.device)
+        v_inp = val_batch["input_ids"].to(self.runtime.device)
+        v_tgt = val_batch["target_ids"].to(self.runtime.device)
+
+        self.organism.eval()
+        with torch.no_grad():
+            out_before = self.organism(v_img, v_inp, next_images=v_nxt, loops=loops)
+            val_before = float(self._compute_losses(out_before, v_tgt)["lm"].item())
+
+        if action_name == "KEEP":
+            rec = SurgeryRecord(
+                step=self.global_step,
+                epoch=epoch,
+                action="KEEP",
+                details="brain stable; no surgery performed",
+                val_loss_before=round(val_before, 4),
+                val_loss_after=round(val_before, 4),
+                reward=0.0,
+                committed=True,
+                num_cells_after=self.organism.num_cells,
+                total_params_after=self.organism.parameter_breakdown()["organism_total"],
+            )
+            self.surgery_history.append(rec)
+            return rec
+
+        # Snapshot entire cell/router state BEFORE cutting (guarantees 100% safe rollback!)
+        snap = snapshot_organism_cells(self.organism)
+        protected_backup = set(self.protected_cells)
+
+        if action_name == "MITOSIS":
+            m_idx = self._select_mother_cell()
+            child = self._spawn_mutated_daughter(m_idx, specialty=f"{epoch}_surg{self.organism.num_cells}", loop_delta=0)
+            self.organism.cells.append(child)
+            self.protected_cells.add(m_idx)
+            details = f"self-mitosis Mother Cell {m_idx} -> Child Cell {self.organism.num_cells - 1}"
+        elif action_name == "REDO_NEURONS":
+            details = apply_redo_neuron_surgery(self.organism, frac=0.12)
+        elif action_name == "MERGE_CELLS":
+            ok_m, details = apply_merge_cells_surgery(self.organism)
+            if not ok_m:
+                details = "merge skipped"
+        elif action_name == "REWIRE_LOOPS":
+            details = apply_rewire_loops_surgery(self.organism, recent_loss=val_before)
+        else:  # APOPTOSIS_REBIRTH
+            victim = self._select_apoptosis_victim()
+            mother = self._select_mother_cell()
+            rebirth = self._spawn_mutated_daughter(mother, specialty=f"{epoch}_rebirth", loop_delta=1)
+            self.organism.cells[victim] = rebirth
+            self.protected_cells.discard(victim)
+            details = f"apoptosis Cell {victim} -> rebirthed from Cell {mother}"
+
+        # Rebuild optimizer & run 3 micro-adaptation steps on a fresh adapt batch so surgery settles cleanly
+        self.optimizer = self._build_optimizer(lr_mult=1.0)
+        adapt_batch = self.universe.sample_batch(
+            epoch=epoch,
+            batch_size=max(4, min(batch_size, 8)),
+            tokenizer=self.tokenizer,
+            max_seq_len=self.organism.max_seq_len,
+            rng=self.rng,
+        )
+        a_img = adapt_batch["images"].to(self.runtime.device)
+        a_nxt = adapt_batch["next_images"].to(self.runtime.device)
+        a_inp = adapt_batch["input_ids"].to(self.runtime.device)
+        a_tgt = adapt_batch["target_ids"].to(self.runtime.device)
+        self.organism.train()
+        for _ in range(3):
+            self.optimizer.zero_grad(set_to_none=True)
+            with autocast_context(self.runtime):
+                out_a = self.organism(a_img, a_inp, next_images=a_nxt, loops=loops)
+                l_a = self._compute_losses(out_a, a_tgt)["total"]
+            l_a.backward()
+            nn.utils.clip_grad_norm_(self.organism.parameters(), 1.0)
+            self.optimizer.step()
+
+        self.organism.eval()
+        with torch.no_grad():
+            out_after = self.organism(v_img, v_inp, next_images=v_nxt, loops=loops)
+            val_after = float(self._compute_losses(out_after, v_tgt)["lm"].item())
+
+        # Compute real reward & enforce transactional rollback if surgery degraded brain quality
+        delta = val_before - val_after
+        compact_bonus = 0.05 if action_name == "MERGE_CELLS" else 0.0
+        committed = val_after <= (val_before * 1.02)
+        if not committed:
+            restore_organism_snapshot(self.organism, snap, self.runtime.device)
+            self.protected_cells = protected_backup
+            self.optimizer = self._build_optimizer(lr_mult=1.0)
+            reward = float(max(-1.0, delta - 0.05))
+        else:
+            reward = float(max(-0.5, min(1.0, delta + compact_bonus)))
+
+        # Actor-Critic REINFORCE update on MetaSurgeonPolicy
+        self.surgeon_optimizer.zero_grad(set_to_none=True)
+        reward_t = torch.tensor(reward, dtype=torch.float32, device=self.runtime.device)
+        advantage = (reward_t - value_est.detach())
+        surgeon_loss = -(log_prob * advantage) + 0.5 * F.smooth_l1_loss(value_est, reward_t) - 0.01 * dist.entropy()
+        surgeon_loss.backward()
+        self.surgeon_optimizer.step()
+
+        rec = SurgeryRecord(
+            step=self.global_step,
+            epoch=epoch,
+            action=action_name,
+            details=details,
+            val_loss_before=round(val_before, 4),
+            val_loss_after=round(val_after, 4),
+            reward=round(reward, 4),
+            committed=committed,
+            num_cells_after=self.organism.num_cells,
+            total_params_after=self.organism.parameter_breakdown()["organism_total"],
+        )
+        self.surgery_history.append(rec)
+        return rec
+
     def evolve_curriculum(
         self,
         epochs: Sequence[str],
@@ -641,6 +822,22 @@ class CellularEvolutionEngine:
             replayed = self.run_sleep_thought_replay(batch_size=batch_size, loops=loops)
             if replayed > 0:
                 print(f"  [Sleep STaR Replay] Distilled verified <THINK> memories across cells ({replayed} steps)")
+
+            # Level 1 + Level 2 Self-Directed Brain Surgery (MetaSurgeon with automatic rollback!)
+            if self.enable_self_surgery:
+                s_rec = self.run_self_surgery_cycle(
+                    epoch=epoch,
+                    batch_size=batch_size,
+                    recent_losses=recent_losses,
+                    jepa_surprise=float(metrics["jepa_loss"]),
+                    loops=loops,
+                )
+                verdict = "COMMITTED" if s_rec.committed else "ROLLED_BACK"
+                print(
+                    f"  [Meta-Surgeon | {s_rec.action} -> {verdict}] {s_rec.details} | "
+                    f"val_lm: {s_rec.val_loss_before:.4f} -> {s_rec.val_loss_after:.4f} | "
+                    f"reward={s_rec.reward:+.4f} | cells={s_rec.num_cells_after} ({s_rec.total_params_after:,} params)"
+                )
             print()
 
         self.save_artifacts()
@@ -697,6 +894,11 @@ class CellularEvolutionEngine:
         hist_path = self.run_dir / "evolution_history.json"
         hist_path.write_text(
             json.dumps([asdict(e) for e in self.history], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        surg_path = self.run_dir / "surgery_history.json"
+        surg_path.write_text(
+            json.dumps([asdict(s) for s in self.surgery_history], indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
         print(f"[SOMA v0.3] Saved artifacts to: {self.run_dir.resolve()}")

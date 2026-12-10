@@ -204,6 +204,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     print(f"Sparse Router         : {stats['sparse_router']:>10,} params (Switch-MoE load balancing)")
     print(f"FSQ Language Bus      : {stats['fsq_language_bus']:>10,} params (vocab={organism.fsq_bus.vocab_size})")
     print(f"Neural Vocal Tract    : {stats['neural_vocal_tract']:>10,} params (warm glottal, 0 external TTS)")
+    print(f"Meta-Surgeon Policy   : {stats['meta_surgeon']:>10,} params (Level 1+2 self-surgery + rollback)")
     print(f"Per LoopedCell (CPU)  : {stats['per_cell']:>10,} params")
     print("---------------------------------------------------------")
     print(f"1-Cell (Unicellular)  : {stats['organism_total']:>10,} params (Brain={stats['organism_total']-stats['engram_ram']:,} + RAM={stats['engram_ram']:,})")
@@ -267,6 +268,7 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         halt_kl_weight=float(evo_cfg.get("halt_kl_weight", 0.05)),
         load_balance_weight=float(evo_cfg.get("load_balance_weight", 0.02)),
         sleep_replay_steps=int(evo_cfg.get("sleep_replay_steps", 4)),
+        enable_self_surgery=not args.no_self_surgery,
         use_native_lean=args.native_lean,
         resume_dir=resume_dir,
         seed=args.seed,
@@ -397,6 +399,17 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                 f"Cell {ev['mother_cell']} -> Cell {ev['child_cell']} | params={ev['total_params']:,}"
             )
 
+    surg_path = run_dir / "surgery_history.json"
+    if surg_path.exists():
+        surgs = json.loads(surg_path.read_text(encoding="utf-8"))
+        print(f"\n--- Self-Directed Brain Surgery Log ({len(surgs)} operations) ---")
+        for s in surgs:
+            verdict = "COMMITTED" if s["committed"] else "ROLLED_BACK"
+            print(
+                f"  step={s['step']:4d} [{s['action']:<17} -> {verdict:<11}] {s['epoch']}: {s['details']} "
+                f"(val {s['val_loss_before']:.3f}->{s['val_loss_after']:.3f}, r={s['reward']:+.3f})"
+            )
+
     lib_path = run_dir / "symbolic_library.json"
     if lib_path.exists():
         lib = json.loads(lib_path.read_text(encoding="utf-8"))
@@ -502,6 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--tournament-candidates", type=int, default=3)
     p_evolve.add_argument("--epochs", default="language,math,proof,physics,biology,cs")
     p_evolve.add_argument("--native-lean", action="store_true")
+    p_evolve.add_argument("--no-self-surgery", action="store_true", help="Disable Level 1+2 Meta-Surgeon self-surgery (for ablation)")
     p_evolve.add_argument("--seed", type=int, default=42)
     p_evolve.add_argument("--run-dir", default="runs/default")
     p_evolve.add_argument("--config", default="configs/default.yaml")

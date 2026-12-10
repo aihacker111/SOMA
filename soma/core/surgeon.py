@@ -1,0 +1,228 @@
+"""Level 1 + Level 2 Self-Directed Brain Surgery for SOMA:
+  - MetaSurgeonPolicy (~2.7K params): Actor-Critic RL policy reading live brain telemetry
+    and choosing among 6 surgical actions:
+      0: KEEP               (continue learning, no surgery)
+      1: MITOSIS            (clone & mutate fittest mother cell if below max_cells)
+      2: REDO_NEURONS       (Level-2 Continual Backprop / ReDo: reset dormant SwiGLU channels)
+      3: MERGE_CELLS        (fitness-weighted merge of two redundant cells to free a slot)
+      4: REWIRE_LOOPS       (dynamically adjust recurrent thinking depth of active cell)
+      5: APOPTOSIS_REBIRTH  (prune weakest non-root cell & rebirth from strongest mother)
+  - BrainSurgeryExecutor: Snapshots brain state before every cut, verifies on real validation
+    loss after micro-adaptation, and AUTOMATICALLY ROLLS BACK any harmful surgery!
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+SURGERY_ACTIONS: Tuple[str, ...] = (
+    "KEEP",
+    "MITOSIS",
+    "REDO_NEURONS",
+    "MERGE_CELLS",
+    "REWIRE_LOOPS",
+    "APOPTOSIS_REBIRTH",
+)
+
+
+@dataclass
+class SurgeryRecord:
+    step: int
+    epoch: str
+    action: str
+    details: str
+    val_loss_before: float
+    val_loss_after: float
+    reward: float
+    committed: bool
+    num_cells_after: int
+    total_params_after: int
+
+
+class MetaSurgeonPolicy(nn.Module):
+    """Tiny Actor-Critic RL Meta-Controller (~2.7K params) deciding when & how to operate on SOMA's brain."""
+
+    STATE_DIM = 12
+
+    def __init__(self, hidden_dim: int = 48) -> None:
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(self.STATE_DIM, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+        )
+        self.policy_head = nn.Linear(hidden_dim, len(SURGERY_ACTIONS))
+        self.value_head = nn.Linear(hidden_dim, 1)
+
+    def forward(self, telemetry: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        h = self.encoder(telemetry)
+        return self.policy_head(h), self.value_head(h).squeeze(-1)
+
+
+def _cell_flat_signature(cell: nn.Module) -> torch.Tensor:
+    """Compact parameter signature vector for measuring functional redundancy between two cells."""
+    parts = [p.detach().float().flatten()[:512] for p in cell.parameters() if p.numel() > 0]
+    return torch.cat(parts, dim=0)
+
+
+def measure_dormant_swiglu_ratio(organism: nn.Module, threshold_quantile: float = 0.12) -> float:
+    """Estimate fraction of low-magnitude dormant SwiGLU channels across all cells."""
+    dormant = 0
+    total = 0
+    with torch.no_grad():
+        for cell in organism.cells:  # type: ignore[attr-defined]
+            for blk in cell.blocks:
+                w_down = blk.ffn.w_down.weight  # (d_model, mlp_hidden)
+                col_norms = w_down.norm(dim=0)  # (mlp_hidden,)
+                mean_norm = col_norms.mean().clamp(min=1e-6)
+                dormant += int((col_norms < (mean_norm * 0.65)).sum().item())
+                total += int(col_norms.numel())
+    return dormant / max(total, 1)
+
+
+def find_most_redundant_cell_pair(organism: nn.Module) -> Tuple[int, int, float]:
+    """Return (idx_a, idx_b, cosine_similarity) of the two most similar non-root cells (or cell 0 if needed)."""
+    n = len(organism.cells)  # type: ignore[attr-defined]
+    if n < 2:
+        return (0, 0, 0.0)
+    sigs = [_cell_flat_signature(c) for c in organism.cells]  # type: ignore[attr-defined]
+    best_pair = (0, 1)
+    best_sim = -1.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            sim = float(F.cosine_similarity(sigs[i].unsqueeze(0), sigs[j].unsqueeze(0)).item())
+            if sim > best_sim:
+                best_sim = sim
+                best_pair = (i, j)
+    return (best_pair[0], best_pair[1], best_sim)
+
+
+def build_brain_telemetry(
+    organism: nn.Module,
+    recent_losses: List[float],
+    jepa_surprise: float,
+    hippocampus_fill: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build normalized 12-dim internal health/plasticity vector for MetaSurgeonPolicy."""
+    n_cells = len(organism.cells)  # type: ignore[attr-defined]
+    max_cells = max(1, int(organism.max_cells))  # type: ignore[attr-defined]
+    fits = [float(c.fitness_ema.item()) for c in organism.cells]  # type: ignore[attr-defined]
+    usages = [float(c.usage_ema.item()) for c in organism.cells]  # type: ignore[attr-defined]
+    loops_list = [float(c.default_loops) for c in organism.cells]  # type: ignore[attr-defined]
+
+    cur_loss = recent_losses[-1] if recent_losses else 5.0
+    if len(recent_losses) >= 6:
+        slope = (sum(recent_losses[-3:]) / 3.0) - (sum(recent_losses[-6:-3]) / 3.0)
+    else:
+        slope = -0.1
+
+    _, _, max_sim = find_most_redundant_cell_pair(organism)
+    dormant_ratio = measure_dormant_swiglu_ratio(organism)
+
+    vec = [
+        n_cells / float(max_cells),
+        min(cur_loss / 8.0, 1.5),
+        max(-1.0, min(1.0, slope)),
+        min(jepa_surprise * 2.0, 1.5),
+        min(hippocampus_fill, 1.0),
+        min(fits) if fits else 0.0,
+        max(fits) if fits else 0.0,
+        min(usages) if usages else 0.0,
+        max(usages) if usages else 0.0,
+        max(0.0, max_sim),
+        dormant_ratio,
+        (sum(loops_list) / max(len(loops_list), 1)) / max(float(organism.max_loops), 1.0),  # type: ignore[attr-defined]
+    ]
+    return torch.tensor(vec, dtype=torch.float32, device=device)
+
+
+@torch.no_grad()
+def apply_redo_neuron_surgery(organism: nn.Module, frac: float = 0.12) -> str:
+    """
+    Level-2 Micro-Surgery (Continual Backprop / ReDo):
+    Re-initializes the bottom `frac` dormant SwiGLU hidden channels inside each cell with
+    fresh incoming weights and zeroed outgoing weights (function-preserving plasticity restoration!).
+    """
+    reset_total = 0
+    for cell in organism.cells:  # type: ignore[attr-defined]
+        for blk in cell.blocks:
+            w_gate = blk.ffn.w_gate.weight   # (H, D)
+            w_up = blk.ffn.w_up.weight       # (H, D)
+            w_down = blk.ffn.w_down.weight   # (D, H)
+            h_dim = w_down.shape[1]
+            k = max(1, int(round(h_dim * frac)))
+            col_scores = w_down.norm(dim=0) * (w_gate.norm(dim=1) + w_up.norm(dim=1))
+            dormant_idx = torch.topk(col_scores, k=k, largest=False).indices
+
+            w_gate[dormant_idx] = torch.randn_like(w_gate[dormant_idx]) * 0.02
+            w_up[dormant_idx] = torch.randn_like(w_up[dormant_idx]) * 0.02
+            w_down[:, dormant_idx] = 0.0  # Function-preserving: zero output impact at moment of rebirth!
+            reset_total += k
+    return f"regenerated {reset_total} dormant SwiGLU channels across {len(organism.cells)} cell(s)"  # type: ignore[attr-defined]
+
+
+@torch.no_grad()
+def apply_merge_cells_surgery(organism: nn.Module) -> Tuple[bool, str]:
+    """
+    Fitness-weighted merge of the two most redundant cells (preserving Cell 0 Broca root).
+    Frees 1 cell slot while consolidating shared knowledge!
+    """
+    n = len(organism.cells)  # type: ignore[attr-defined]
+    if n < 3:
+        return False, "skipped merge (need >= 3 cells)"
+
+    i, j, sim = find_most_redundant_cell_pair(organism)
+    # Keep lower index (never delete Cell 0 root), merge higher index into it
+    keep_idx, drop_idx = (i, j) if i < j else (j, i)
+    cell_a = organism.cells[keep_idx]  # type: ignore[attr-defined]
+    cell_b = organism.cells[drop_idx]  # type: ignore[attr-defined]
+
+    fa = max(float(cell_a.fitness_ema.item()), 1e-3)
+    fb = max(float(cell_b.fitness_ema.item()), 1e-3)
+    wa = fa / (fa + fb)
+    wb = fb / (fa + fb)
+
+    for pa, pb in zip(cell_a.parameters(), cell_b.parameters()):
+        pa.data.mul_(wa).add_(pb.data, alpha=wb)
+    cell_a.specialty = f"{cell_a.specialty}+{cell_b.specialty[:6]}"
+    organism.cells.pop(drop_idx)  # type: ignore[attr-defined]
+    return True, f"merged Cell {drop_idx} -> Cell {keep_idx} (sim={sim:.2f}, weights={wa:.2f}/{wb:.2f})"
+
+
+def apply_rewire_loops_surgery(organism: nn.Module, recent_loss: float) -> str:
+    """Dynamically increase thinking depth for struggling cells or tighten loops when converged."""
+    # Pick most recently active or newest cell
+    target_idx = len(organism.cells) - 1  # type: ignore[attr-defined]
+    cell = organism.cells[target_idx]  # type: ignore[attr-defined]
+    old_loops = cell.default_loops
+    if recent_loss > 2.0 and old_loops < organism.max_loops:  # type: ignore[attr-defined]
+        cell.default_loops = min(int(organism.max_loops), old_loops + 1)  # type: ignore[attr-defined]
+    elif recent_loss < 0.8 and old_loops > 2:
+        cell.default_loops = max(2, old_loops - 1)
+    else:
+        cell.default_loops = min(int(organism.max_loops), old_loops + 1) if old_loops < 8 else max(2, old_loops - 1)  # type: ignore[attr-defined]
+    return f"rewired Cell {target_idx} loops: {old_loops} -> {cell.default_loops}"
+
+
+def snapshot_organism_cells(organism: nn.Module) -> Dict[str, object]:
+    """Lightweight in-memory backup of all cells & router state before attempting brain surgery."""
+    return {
+        "cells": copy.deepcopy(organism.cells),  # type: ignore[attr-defined]
+        "router_state": copy.deepcopy(organism.router.state_dict()),  # type: ignore[attr-defined]
+    }
+
+
+def restore_organism_snapshot(organism: nn.Module, snap: Dict[str, object], device: torch.device) -> None:
+    """Instant rollback if a self-surgery operation degrades validation performance."""
+    organism.cells = snap["cells"].to(device)  # type: ignore[attr-defined,assignment]
+    organism.router.load_state_dict(snap["router_state"])  # type: ignore[attr-defined]
