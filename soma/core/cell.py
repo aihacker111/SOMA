@@ -279,7 +279,7 @@ class LoopedCell(nn.Module):
             with torch.no_grad():
                 for step in range(grad_start):
                     h_prev = h
-                    step_vec = self.loop_step_emb.weight[step].view(1, 1, -1)
+                    step_vec = (0.22 * F.normalize(self.loop_step_emb.weight[step], dim=-1)).view(1, 1, -1)
                     h = h + 0.2 * anchor_ng + step_vec
                     if bus_ng is not None:
                         h = self.bus_cross_attn(h, bus_ng)
@@ -309,7 +309,8 @@ class LoopedCell(nn.Module):
 
         for step in range(grad_start, n_loops):
             h_prev = h
-            step_vec = self.loop_step_emb.weight[step].view(1, 1, -1)
+            # Unit-norm bounded step cue (norm=0.22 matching init): prevents L41..L50 gradient explosion under Truncated BPTT!
+            step_vec = (0.22 * F.normalize(self.loop_step_emb.weight[step], dim=-1)).view(1, 1, -1)
             h = h + 0.2 * anchor + step_vec
 
             if bus_tokens is not None:

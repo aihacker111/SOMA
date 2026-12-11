@@ -743,7 +743,7 @@ class RealDatasetHub:
                 r = json.loads(line)
                 q, st, a = str(r["question"]).strip(), str(r["steps"]).strip(), str(r["answer"]).strip()
                 if q and st and a:
-                    self.gsm8k.append(Gsm8kRecord(question=q[:180], steps=st[:220], answer=a[:32]))
+                    self.gsm8k.append(Gsm8kRecord(question=q[:260], steps=st[:220], answer=a[:32]))
             except Exception:
                 continue
 
