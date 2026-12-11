@@ -295,6 +295,7 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         steps_per_epoch=args.steps_per_epoch,
         batch_size=args.batch_size,
         loops=args.loops,
+        target_cells=args.target_cells,
     )
 
 
@@ -559,6 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--resume", default=None, help="Resume evolution from an existing run directory (e.g. runs/stage1)")
     p_evolve.add_argument("--loops", type=int, default=6)
     p_evolve.add_argument("--max-cells", type=int, default=10)
+    p_evolve.add_argument("--target-cells", type=int, default=0, help="Target cells to evolve up to in this run (e.g. 10 -> grows 1->10 via Mitosis Tournaments)")
     p_evolve.add_argument("--steps-per-epoch", type=int, default=60)
     p_evolve.add_argument("--batch-size", type=int, default=32)
     p_evolve.add_argument("--tournament-candidates", type=int, default=3)

@@ -69,6 +69,8 @@ python main.py evolve \
   --steps-per-epoch 1500 \
   --batch-size 32 \
   --loops "${LOOPS}" \
+  --max-cells 10 \
+  --target-cells 10 \
   --run-dir runs/mentor_final_v09
 
 echo "=== [Step 6] Official Qwen/DeepSeek/Codex Benchmark Suite + Test-Time Loop Scaling Sweep ==="

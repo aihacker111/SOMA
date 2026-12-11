@@ -776,20 +776,35 @@ class CellularEvolutionEngine:
         steps_per_epoch: int,
         batch_size: int,
         loops: Optional[int] = None,
+        target_cells: int = 0,
     ) -> None:
-        print(f"\n[SOMA v0.4] Starting evolution on {self.runtime.description} | data_mode={self.universe.data_mode.upper()}")
+        print(f"\n[SOMA v0.9] Starting evolution on {self.runtime.description} | data_mode={self.universe.data_mode.upper()}")
         if self.universe.real_hub is not None and self.universe.real_hub.has_any():
-            print(f"[SOMA v0.4] Real datasets loaded: {self.universe.real_hub.summary()}")
+            print(f"[SOMA v0.9] Real datasets loaded: {self.universe.real_hub.summary()}")
         stats = self.organism.parameter_breakdown()
+        goal_cells = min(max(int(target_cells), 0), self.organism.max_cells)
+        total_planned_steps = max(1, len(epochs) * steps_per_epoch)
+        # Schedule evenly spaced evolutionary Mitosis Tournaments so the organism reaches `goal_cells` cleanly
+        # while giving the final 10th cell ~18% of total steps to specialize and mature!
+        scheduled_mitosis_steps: List[int] = []
+        if goal_cells > self.organism.num_cells:
+            needed = goal_cells - self.organism.num_cells
+            usable = max(needed, int(total_planned_steps * 0.82))
+            stride = usable / needed
+            scheduled_mitosis_steps = [max(1, int(round((k + 0.5) * stride))) for k in range(needed)]
+
         print(
-            f"[SOMA v0.7] Start state: {stats['num_cells']} cell(s) | "
+            f"[SOMA v0.9] Start state: {stats['num_cells']} cell(s) -> target={goal_cells or self.organism.max_cells} cell(s) | "
             f"{stats['organism_total']:,} params (hard cap: 5,000,000) | "
             f"Engram RAM={stats['engram_ram']:,} | Mini-RAG ROM={len(self.rom_rag)} facts | "
             f"Hippocampus={len(self.hippocampus)}\n"
         )
 
+        cum_step = 0
+        next_sched_idx = 0
+
         for ep_idx, epoch in enumerate(epochs):
-            if ep_idx > 0:
+            if ep_idx > 0 and not scheduled_mitosis_steps:
                 ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size)
                 print(
                     f"  >>> [{ev.event_type.upper()}] Mother Cell {ev.mother_cell} -> "
@@ -803,6 +818,7 @@ class CellularEvolutionEngine:
             plateau_triggered = False
 
             for step in range(1, steps_per_epoch + 1):
+                cum_step += 1
                 self._apply_cosine_lr(step, steps_per_epoch)
                 # Adaptive Typo Curriculum: as Broca cell fitness rises, escalate typo difficulty (0.20 -> 0.85)
                 if epoch == "language" and self.universe.real_hub is not None:
@@ -812,8 +828,23 @@ class CellularEvolutionEngine:
                 metrics = self.train_step(epoch=epoch, batch_size=batch_size, loops=loops)
                 recent_losses.append(float(metrics["total_loss"]))
 
+                # Scheduled Darwinian Mitosis when `--target-cells` is set (grows smoothly 1 -> 10 specialist cells!)
+                while (
+                    next_sched_idx < len(scheduled_mitosis_steps)
+                    and cum_step >= scheduled_mitosis_steps[next_sched_idx]
+                    and self.organism.num_cells < goal_cells
+                ):
+                    next_sched_idx += 1
+                    ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size)
+                    print(
+                        f"  >>> [EVOLUTION {ev.event_type.upper()} {self.organism.num_cells}/{goal_cells}] "
+                        f"Mother Cell {ev.mother_cell} -> Child Cell {ev.child_cell} ({ev.specialty}) | "
+                        f"Tournament scores={ev.tournament_scores} | Total Params={ev.total_params:,}"
+                    )
+
                 if (
-                    not plateau_triggered
+                    not scheduled_mitosis_steps
+                    and not plateau_triggered
                     and step >= max(20, steps_per_epoch // 2)
                     and len(recent_losses) >= 12
                     and self.organism.num_cells < self.organism.max_cells
