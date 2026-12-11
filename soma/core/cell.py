@@ -180,6 +180,7 @@ class LoopedCell(nn.Module):
         self.max_loops = max_loops
         self.default_loops = default_loops
         self.bptt_loops = max(0, int(bptt_loops))
+        self.early_exit_tol: float = 0.0  # >0 enables dynamic inference early-exit when dH converges!
         self.halt_prior_p = halt_prior_p
         self.specialty = specialty
         self.generation = generation
@@ -248,8 +249,9 @@ class LoopedCell(nn.Module):
         n_loops = min(loops if loops is not None else self.default_loops, self.max_loops)
         cos, sin = _build_rope_cache(seqlen, self.head_dim, x_in.device, x_in.dtype)
 
-        # Residual damping scales inversely with sqrt(n_loops) to keep deep loops rock-solid
-        res_scale = 1.0 / math.sqrt(max(n_loops, 1))
+        # Anchor residual damping to the cell's trained `default_loops` so inference can safely run fewer loops
+        # (e.g. --loops 16 or early-exit on a 50-loop trained model) WITHOUT 2-3x scale shock!
+        res_scale = 1.0 / math.sqrt(max(self.default_loops, 1))
         anchor = self.inject_norm(self.input_inject(x_in))
         h = self.loop_norm(x_in)
 
@@ -343,6 +345,14 @@ class LoopedCell(nn.Module):
                             state_delta=round(delta, 3),
                         )
                     )
+
+            # Dynamic Inference Early-Exit: stop looping early as soon as hidden state converges (dH < tol)!
+            ee_tol = float(getattr(self, "early_exit_tol", 0.0))
+            if (not self.training) and ee_tol > 0.0 and (step + 1) >= 6:
+                with torch.no_grad():
+                    cur_delta = float((h - h_prev).norm(dim=-1).mean().item())
+                if cur_delta < ee_tol:
+                    break
 
         halt_dist = torch.cat(step_weights, dim=-1)  # (B, L, n_loops), sums to 1
         halt_kl = self._pondernet_kl(halt_dist)

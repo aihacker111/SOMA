@@ -134,6 +134,12 @@ class EvoOrganism(nn.Module):
         for cell in self.cells:
             cell.bptt_loops = self.bptt_loops
 
+    def set_early_exit(self, tol: float) -> None:
+        """Enable dynamic inference early-exit (stops looping once state_delta dH < tol, e.g. 2.0)."""
+        val = max(0.0, float(tol))
+        for cell in self.cells:
+            cell.early_exit_tol = val
+
     @property
     def num_cells(self) -> int:
         return len(self.cells)
@@ -576,11 +582,13 @@ class EvoOrganism(nn.Module):
         seq = [tok for tok in prompt_ids if tok != tokenizer.PAD_ID]
         prompt_len = len(seq)
 
+        # Broca is trained at <= 3 loops; running it at 50 loops wastes 16x compute and degrades gloss quality!
+        broca_loops = min(3, loops if loops is not None else self.default_loops)
         for step_i in range(max_new_tokens):
             if len(seq) >= self.max_seq_len:
                 break
             inp = torch.tensor([seq], dtype=torch.long, device=device)
-            logits = self.forward_broca_translate(bt, inp, loops=loops)
+            logits = self.forward_broca_translate(bt, inp, loops=broca_loops)
             block = {tokenizer.PAD_ID, tokenizer.BOS_ID}
             if step_i < 4:
                 block.add(tokenizer.EOS_ID)
@@ -644,6 +652,7 @@ class EvoOrganism(nn.Module):
 
         last_symbols: Optional[List[int]] = None
         last_bus_tokens: Optional[torch.Tensor] = None
+        first_jepa_pred: Optional[torch.Tensor] = None
         active_cells: List[int] = [0]
         first_step_traces: Dict[int, List[LoopStepTrace]] = {}
 
@@ -677,6 +686,7 @@ class EvoOrganism(nn.Module):
                 last_bus_tokens = out.bus_tokens
             if step_i == 0:
                 first_step_traces = out.cell_traces
+                first_jepa_pred = out.jepa_pred[0].detach().cpu()
                 if stream_callback is not None:
                     ut = self.fsq_bus.render_utterance(last_symbols or []) if hasattr(self.fsq_bus, "render_utterance") else {}
                     stream_callback(
@@ -749,6 +759,7 @@ class EvoOrganism(nn.Module):
             "active_cells": active_cells,
             "loop_traces": first_step_traces,
             "jepa_vec": jepa_vec,
+            "jepa_pred": first_jepa_pred,
         }
 
     @torch.no_grad()

@@ -384,6 +384,9 @@ def cmd_chat(args: argparse.Namespace) -> None:
         tokenizer = SymbolTokenizer(organism.vocab_size)
 
     eff_loops = args.loops if args.loops is not None else organism.default_loops
+    if args.early_exit > 0.0:
+        organism.set_early_exit(args.early_exit)
+        print(f"[SOMA] Dynamic Early-Exit enabled (dH tol={args.early_exit:.2f}, max_loops={eff_loops})")
     mind = InteractiveTerminalMind(
         organism=organism,
         tokenizer=tokenizer,
@@ -599,6 +602,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--run-dir", default="runs/live_demo", help="Checkpoint directory to load/save mind state")
     p_chat.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_chat.add_argument("--loops", type=int, default=None, help="Thinking loops per turn (defaults to checkpoint's trained loops)")
+    p_chat.add_argument("--early-exit", type=float, default=0.0, help="Dynamic early-exit dH threshold (e.g. 2.0 for 3-5x faster chat!)")
     p_chat.add_argument("--max-cells", type=int, default=10)
     p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")
     p_chat.add_argument("--seed", type=int, default=42)

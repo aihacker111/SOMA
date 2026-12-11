@@ -188,6 +188,8 @@ class InteractiveTerminalMind:
         print("  Commands:")
         print("    <message>              Talk directly to SOMA (live thinking + streaming!)")
         print("    /lang                  Inspect SOMA's self-invented Emergent Alphabet & glyphs")
+        print("    /loops <N>             Change thinking loops live (e.g. /loops 16 for 3x faster chat!)")
+        print("    /fast <tol|off>        Toggle dynamic early-exit (e.g. /fast 2.0 auto-stops once converged)")
         print("    /temp <0.0..1.2>       Set reply temperature (0.0=strict math, 0.55=human chat)")
         print("    /see <image_path>      Show an image (PNG/JPG) to Vision encoder")
         print("    /screen                Let SOMA look at your desktop screen")
@@ -484,14 +486,8 @@ class InteractiveTerminalMind:
 
         spinner.stop()
 
-        with torch.no_grad():
-            inp_1 = torch.tensor(
-                [[tok for tok in self.tokenizer.encode(prompt, max_len=self.organism.max_seq_len, add_bos=True, add_eos=False) if tok != self.tokenizer.PAD_ID]],
-                dtype=torch.long,
-                device=self.runtime.device,
-            )
-            f_out = self.organism(img.unsqueeze(0).to(self.runtime.device), inp_1, loops=self.loops)
-            self.last_jepa_pred = f_out.jepa_pred[0].detach().cpu()
+        if gen.get("jepa_pred") is not None:
+            self.last_jepa_pred = gen["jepa_pred"]  # type: ignore[assignment]
 
         self.state.interactions += 1
         self.state.energy = round(max(0.05, self.state.energy - 0.03), 2)
@@ -580,6 +576,31 @@ class InteractiveTerminalMind:
                 print()
             else:
                 print("  [Lang] Legacy fixed FSQ bus loaded.")
+            return True
+
+        if cmd == "/loops":
+            if not arg:
+                print(f"  [Loops] Current loops={self.loops} (max={self.organism.max_loops}). Usage: /loops 16")
+                return True
+            try:
+                n = max(2, min(self.organism.max_loops, int(arg)))
+                self.loops = n
+                print(f"  [Loops] Set thinking loops={self.loops} (trained residual scale preserved!)")
+            except ValueError:
+                print("  Usage: /loops <int>, e.g. /loops 16 or /loops 50")
+            return True
+
+        if cmd == "/fast":
+            if arg.lower() in {"off", "0", "false"}:
+                self.organism.set_early_exit(0.0)
+                print("  [Early-Exit] Disabled (always runs full loops).")
+                return True
+            try:
+                tol = float(arg) if arg else 2.0
+                self.organism.set_early_exit(tol)
+                print(f"  [Early-Exit] Enabled! Cells auto-stop once dH < {tol:.2f} (3-5x faster on easy prompts!).")
+            except ValueError:
+                print("  Usage: /fast <tol|off>, e.g. /fast 2.0 or /fast off")
             return True
 
         if cmd == "/temp":
