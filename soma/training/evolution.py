@@ -820,6 +820,9 @@ class CellularEvolutionEngine:
 
         cum_step = 0
         next_sched_idx = 0
+        seen_epochs: List[str] = []
+        if self.resume_dir is not None and epochs and epochs[0] != "language":
+            seen_epochs.append("language")
 
         for ep_idx, epoch in enumerate(epochs):
             if ep_idx > 0 and not scheduled_mitosis_steps:
@@ -838,12 +841,20 @@ class CellularEvolutionEngine:
             for step in range(1, steps_per_epoch + 1):
                 cum_step += 1
                 self._apply_cosine_lr(step, steps_per_epoch)
-                # Adaptive Typo Curriculum: as Broca cell fitness rises, escalate typo difficulty (0.20 -> 0.85)
-                if epoch == "language" and self.universe.real_hub is not None:
+                # Continual Interleaved Replay (33% on previous epochs):
+                # Prevents Catastrophic Forgetting of English chat during math/proof/cs epochs AND
+                # trains the Sparse Router to truly discriminate (<LANG> -> Cell 0/1 vs <MATH> -> Cell 2)!
+                step_epoch = epoch
+                if seen_epochs and (step % 3 == 0):
+                    if "language" in seen_epochs and (len(seen_epochs) == 1 or self.rng.random() < 0.55):
+                        step_epoch = "language"
+                    else:
+                        step_epoch = self.rng.choice(seen_epochs)
+                if step_epoch == "language" and self.universe.real_hub is not None:
                     prog = step / max(steps_per_epoch, 1)
                     fit0 = float(self.organism.cells[0].fitness_ema.item())
                     self.universe.real_hub.typo_curriculum_level = round(min(0.85, 0.20 + 0.45 * prog + 0.25 * fit0), 3)
-                metrics = self.train_step(epoch=epoch, batch_size=batch_size, loops=loops)
+                metrics = self.train_step(epoch=step_epoch, batch_size=batch_size, loops=loops)
                 recent_losses.append(float(metrics["total_loss"]))
 
                 # Scheduled Darwinian Mitosis when `--target-cells` is set (grows smoothly 1 -> 10 specialist cells!)
@@ -920,6 +931,8 @@ class CellularEvolutionEngine:
                     f"reward={s_rec.reward:+.4f} | cells={s_rec.num_cells_after} ({s_rec.total_params_after:,} params)"
                 )
             # Save checkpoint after every completed epoch so progress is never lost on early stop!
+            if epoch not in seen_epochs:
+                seen_epochs.append(epoch)
             self.save_artifacts()
             print(f"  [Checkpoint] Saved epoch '{epoch}' -> {(self.run_dir / 'organism.pt').resolve()}\n")
 
