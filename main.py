@@ -387,6 +387,8 @@ def cmd_chat(args: argparse.Namespace) -> None:
     if args.early_exit > 0.0:
         organism.set_early_exit(args.early_exit)
         print(f"[SOMA] Dynamic Early-Exit enabled (dH tol={args.early_exit:.2f}, max_loops={eff_loops})")
+    temp_arg = str(args.temp).strip().lower()
+    chat_temp: Optional[float] = None if temp_arg in {"auto", "adaptive", "none", ""} else float(temp_arg)
     mind = InteractiveTerminalMind(
         organism=organism,
         tokenizer=tokenizer,
@@ -394,7 +396,7 @@ def cmd_chat(args: argparse.Namespace) -> None:
         run_dir=run_dir,
         loops=eff_loops,
         voice_enabled=args.voice,
-        temperature=args.temp,
+        temperature=chat_temp,
     )
     mind.run_repl()
 
@@ -604,7 +606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_chat.add_argument("--loops", type=int, default=None, help="Thinking loops per turn (defaults to checkpoint's trained loops)")
     p_chat.add_argument("--early-exit", type=float, default=0.0, help="Dynamic early-exit dH threshold (e.g. 2.0 for 3-5x faster chat!)")
-    p_chat.add_argument("--temp", type=float, default=0.20, help="Sampling temperature (0.0=greedy/strict, 0.20=crisp chat)")
+    p_chat.add_argument("--temp", default="auto", help="Sampling temperature: 'auto' (self-regulated Entropy+Min-P) or float e.g. 0.0")
     p_chat.add_argument("--max-cells", type=int, default=10)
     p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")
     p_chat.add_argument("--seed", type=int, default=42)

@@ -133,7 +133,7 @@ class InteractiveTerminalMind:
         run_dir: Path,
         loops: int = 6,
         voice_enabled: bool = False,
-        temperature: float = 0.20,
+        temperature: Optional[float] = None,
         lr: float = 1.2e-3,
     ) -> None:
         self.organism = organism.to(runtime.device)
@@ -168,7 +168,9 @@ class InteractiveTerminalMind:
         self.last_user_text: str = ""
         self.last_image: Optional[torch.Tensor] = None
         self.last_gen: Optional[Dict[str, object]] = None
-        self.temperature: float = max(0.0, min(1.5, float(temperature)))
+        self.temperature: Optional[float] = (
+            None if (temperature is None or temperature < 0.0) else max(0.0, min(1.5, float(temperature)))
+        )
         self.top_p: float = 0.85
         self.recent_turns: List[Tuple[str, str]] = []  # Short-term conversational working memory
 
@@ -184,7 +186,12 @@ class InteractiveTerminalMind:
         print(f"  Brain       : {stats['num_cells']} cell(s) | {stats['organism_total']:,} params (Engram RAM={stats['engram_ram']:,}) | loops={self.loops}")
         em_vocab = getattr(self.organism.fsq_bus, "num_active_symbols", self.organism.fsq_bus.vocab_size)
         print(f"  Memory      : Hippocampus={len(self.hippocampus)} | Mini-RAG ROM={len(self.rom_rag)} facts | Lexicon={len(self.lexicon)} | Emergent Script={em_vocab} glyphs")
-        print(f"  Sampling    : temp={self.temperature:.2f}, top_p={self.top_p:.2f} (human-like) | Neural Voice={'ON' if self.voice_enabled else 'OFF'}")
+        samp_desc = (
+            "AUTO (self-regulated Entropy + Min-P — adapts to brain confidence!)"
+            if self.temperature is None
+            else f"temp={self.temperature:.2f}, top_p={self.top_p:.2f} (manual)"
+        )
+        print(f"  Sampling    : {samp_desc} | Neural Voice={'ON' if self.voice_enabled else 'OFF'}")
         print(f"  Checkpoint  : {self.run_dir.resolve()}")
         print("---------------------------------------------------------------------")
         print("  Commands:")
@@ -192,7 +199,7 @@ class InteractiveTerminalMind:
         print("    /lang                  Inspect SOMA's self-invented Emergent Alphabet & glyphs")
         print("    /loops <N>             Change thinking loops live (e.g. /loops 16 for 3x faster chat!)")
         print("    /fast <tol|off>        Toggle dynamic early-exit (e.g. /fast 2.0 auto-stops once converged)")
-        print("    /temp <0.0..1.2>       Set reply temperature (0.0=strict math, 0.20=crisp chat)")
+        print("    /temp <auto|0.0..1.2>  Set sampling mode ('auto'=self-regulated brain confidence, 0.0=greedy)")
         print("    /see <image_path>      Show an image (PNG/JPG) to Vision encoder")
         print("    /screen                Let SOMA look at your desktop screen")
         print("    /cam                   Capture 1 live frame from your webcam")
@@ -532,7 +539,9 @@ class InteractiveTerminalMind:
                     prefix_ansi=_ANSI_BOLD,
                     suffix_ansi=f"{_ANSI_RESET}\n",
                 )
-            print(f"   {_ANSI_DIM}[Broca Gloss: \"{gen.get('broca_translation') or '(warming up)'}\" | {stat_en}]{_ANSI_RESET}\n")
+            avg_t = gen.get("avg_adaptive_temp")
+            t_note = f" | Auto-Temp={avg_t:.2f}" if isinstance(avg_t, float) else ""
+            print(f"   {_ANSI_DIM}[Broca Gloss: \"{gen.get('broca_translation') or '(warming up)'}\" | {stat_en}{t_note}]{_ANSI_RESET}\n")
 
         if ans:
             self.recent_turns.append((user_text[:60], ans[:80]))
@@ -612,15 +621,22 @@ class InteractiveTerminalMind:
 
         if cmd == "/temp":
             if not arg:
-                print(f"  [Sampling] Current temperature={self.temperature:.2f}, top_p={self.top_p:.2f} (usage: /temp 0.55)")
+                if self.temperature is None:
+                    print("  [Sampling] Current mode=AUTO (self-regulated Entropy + Min-P). Usage: /temp auto | /temp 0.0")
+                else:
+                    print(f"  [Sampling] Current temperature={self.temperature:.2f}, top_p={self.top_p:.2f} (usage: /temp auto | /temp 0.0)")
+                return True
+            if arg.lower() in {"auto", "adaptive", "self"}:
+                self.temperature = None
+                print("  [Sampling] Switched to AUTO (self-regulated Confidence x Entropy + Min-P — 0 hardcoded temp!)")
                 return True
             try:
                 val = max(0.0, min(1.5, float(arg)))
                 self.temperature = val
-                mode_lbl = "greedy/deterministic" if val == 0.0 else "human-like Top-p sampling"
+                mode_lbl = "greedy/deterministic" if val == 0.0 else "manual Top-p sampling"
                 print(f"  [Sampling] Set temperature={self.temperature:.2f} ({mode_lbl})")
             except ValueError:
-                print("  Usage: /temp <float>, e.g. /temp 0.0 or /temp 0.55")
+                print("  Usage: /temp <auto|float>, e.g. /temp auto or /temp 0.0")
             return True
 
         if cmd == "/status":

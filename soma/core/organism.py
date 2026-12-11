@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -604,8 +605,41 @@ class EvoOrganism(nn.Module):
         return tokenizer.decode(seq[prompt_len:], skip_special=True)
 
     @staticmethod
-    def _sample_next_token(logits_1d: torch.Tensor, temperature: float = 0.0, top_p: float = 0.90) -> int:
-        """Greedy argmax when temperature <= 0, or smooth Top-p (nucleus) sampling for human-like conversation."""
+    def _sample_adaptive_token(logits_1d: torch.Tensor, phase: str = "ans") -> Tuple[int, float]:
+        """
+        Self-Regulated Adaptive Decoding (Confidence x Entropy Temperature + Min-P, 0 hardcoded temp!):
+          - Computes model's own certainty `p_max` and Shannon entropy `H` at each token.
+          - Effective temperature: T_eff = clamp(p_max * sqrt(H), 0.05, 0.80)
+              * Young/unsure model (low p_max, flat tail) -> T_eff automatically drops low (no gibberish drift!)
+              * Exact math/code/fact (p_max -> 1, low H) -> Min-P keeps only the exact winner (deterministic!)
+              * Mature model with 2-4 natural human phrasings -> T_eff breathes smoothly among valid choices only!
+        """
+        raw_probs = F.softmax(logits_1d, dim=-1)
+        p_max = float(raw_probs.max().item())
+        safe_log = torch.where(raw_probs > 1e-9, raw_probs.clamp_min(1e-9).log(), torch.zeros_like(raw_probs))
+        entropy = float(-(raw_probs * safe_log).sum().item())
+
+        t_eff = max(0.05, min(0.80, p_max * math.sqrt(max(entropy, 0.0))))
+        if phase == "think":
+            t_eff = max(0.05, t_eff * 0.50)
+
+        scaled_probs = F.softmax(logits_1d / t_eff, dim=-1)
+        # Adaptive Min-P: tighter noise cutoff when uncertain, relaxed slightly when confident
+        min_p_ratio = 0.12 + 0.18 * (1.0 - p_max)
+        threshold = min_p_ratio * scaled_probs.max()
+        filtered = scaled_probs.masked_fill(scaled_probs < threshold, 0.0)
+        denom = filtered.sum()
+        if float(denom.item()) <= 1e-8:
+            return int(logits_1d.argmax(dim=-1).item()), t_eff
+        choice = int(torch.multinomial(filtered / denom, num_samples=1).item())
+        return choice, t_eff
+
+    @staticmethod
+    def _sample_next_token(logits_1d: torch.Tensor, temperature: Optional[float] = 0.0, top_p: float = 0.90) -> int:
+        """Greedy argmax when temperature == 0, Adaptive Entropy+Min-P when None/<0, or Top-p when > 0."""
+        if temperature is None or temperature < 0.0:
+            tok, _ = EvoOrganism._sample_adaptive_token(logits_1d)
+            return tok
         if temperature <= 1e-4:
             return int(logits_1d.argmax(dim=-1).item())
         scaled = logits_1d / temperature
@@ -632,7 +666,7 @@ class EvoOrganism(nn.Module):
         loops: Optional[int] = None,
         forced_cell_idx: Optional[int] = None,
         repetition_penalty: float = 1.12,
-        temperature: float = 0.0,
+        temperature: Optional[float] = 0.0,
         top_p: float = 0.90,
         stream_callback: Optional[Callable[[str, object], None]] = None,
     ) -> Dict[str, object]:
@@ -675,6 +709,7 @@ class EvoOrganism(nn.Module):
         phase = "pre"  # pre -> think -> between -> ans
         think_tokens = 0
         ans_tokens = 0
+        adaptive_temps: List[float] = []
         # Reserve enough sequence room so <THINK> can never eat the whole context and leave <ANS> empty!
         avail_budget = max(8, min(max_new_tokens, self.max_seq_len - prompt_len))
         max_think_tokens = min(36, max(12, avail_budget // 2 - 4))
@@ -767,9 +802,13 @@ class EvoOrganism(nn.Module):
             step_logits = self._apply_repetition_penalty(
                 out.logits[0, -1], seq[prompt_len:], penalty=repetition_penalty, block_tokens=block
             )
-            # Keep <THINK> crisp (low temp) and let <ANS> breathe slightly warmer when sampling is enabled
-            step_temp = (temperature * 0.40) if (phase == "think" and temperature > 0.0) else temperature
-            next_tok = self._sample_next_token(step_logits, temperature=step_temp, top_p=top_p)
+            if temperature is None or temperature < 0.0:
+                next_tok, eff_t = self._sample_adaptive_token(step_logits, phase=phase)
+                adaptive_temps.append(eff_t)
+            else:
+                # Keep <THINK> crisp (low temp) and let <ANS> breathe slightly warmer when fixed sampling is set
+                step_temp = (temperature * 0.40) if (phase == "think" and temperature > 0.0) else temperature
+                next_tok = self._sample_next_token(step_logits, temperature=step_temp, top_p=top_p)
             if next_tok == tokenizer.EOS_ID:
                 break
             seq.append(next_tok)
@@ -825,6 +864,7 @@ class EvoOrganism(nn.Module):
             "loop_traces": first_step_traces,
             "jepa_vec": jepa_vec,
             "jepa_pred": first_jepa_pred,
+            "avg_adaptive_temp": (sum(adaptive_temps) / len(adaptive_temps)) if adaptive_temps else None,
         }
 
     @torch.no_grad()
