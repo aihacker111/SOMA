@@ -44,6 +44,8 @@ class LanguagePretrainer:
         warmup_steps: int = 200,
         deep_supervision_weight: float = 0.20,
         halt_kl_weight: float = 0.03,
+        chat_dir: Optional[Path] = None,
+        chat_mix: float = 0.12,
         seed: int = 42,
     ) -> None:
         self.organism = organism.to(runtime.device)
@@ -58,6 +60,7 @@ class LanguagePretrainer:
         self.warmup_steps = warmup_steps
         self.deep_supervision_weight = deep_supervision_weight
         self.halt_kl_weight = halt_kl_weight
+        self.chat_mix = max(0.0, min(0.5, float(chat_mix)))
         self.rng = np.random.default_rng(seed)
 
         train_bin = corpus_dir / "train.bin"
@@ -69,6 +72,14 @@ class LanguagePretrainer:
         self.train_data = np.memmap(str(train_bin), dtype=np.uint16, mode="r")
         self.val_data = np.memmap(str(val_bin), dtype=np.uint16, mode="r")
 
+        # Live Mixed-Dialogue Pretraining (SmolLM2 / Qwen3 style, ZERO need to repack train.bin!):
+        # Encodes all downloaded everyday chat datasets in <1s and blends them directly into every pretrain batch!
+        self.chat_data: Optional[np.ndarray] = None
+        self.chat_dialog_count: int = 0
+        self.chat_dir: Optional[Path] = chat_dir
+        if chat_dir is not None and self.chat_mix > 0.0 and chat_dir.exists():
+            self.chat_data, self.chat_dialog_count = self._build_chat_token_buffer(chat_dir)
+
         self.optimizer = torch.optim.AdamW(self.organism.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
         self.scaler = torch.amp.GradScaler(
             "cuda",
@@ -78,13 +89,94 @@ class LanguagePretrainer:
         if self.metrics_path.exists():
             self.metrics_path.unlink()
 
+    def _build_chat_token_buffer(self, chat_dir: Path) -> tuple[Optional[np.ndarray], int]:
+        """Pack local everyday chat JSONLs into a fast uint16 RAM buffer (<1s via Rust BPE batch encoding)."""
+        primary_files = (
+            "daily_dialog_chat.jsonl",
+            "everyday_chat.jsonl",
+            "no_robots_chat.jsonl",
+            "smoltalk_sft.jsonl",
+            "dolly15k_sft.jsonl",
+            "oasst2_sft.jsonl",
+        )
+        primary_texts: list[str] = []
+        empathy_texts: list[str] = []
+
+        def _read_pairs(path: Path) -> list[str]:
+            out_l: list[str] = []
+            if not path.exists():
+                return out_l
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                u = " ".join(str(r.get("user", "")).split()).strip()
+                a = " ".join(str(r.get("assistant", "")).split()).strip()
+                if u and a:
+                    # Clean conversational format using SOMA's own tags so Phase 1 -> Phase 2 transfer is seamless!
+                    out_l.append(f"<LANG>{u[:120]}|<ANS>{a[:220]}</ANS>")
+            return out_l
+
+        for fname in primary_files:
+            primary_texts.extend(_read_pairs(chat_dir / fname))
+        empathy_texts.extend(_read_pairs(chat_dir / "empathetic_sft.jsonl"))
+
+        if not primary_texts and not empathy_texts:
+            return None, 0
+
+        # Balance empathetic chat at <= 25% of everyday dialogue so it adds warmth without dominating!
+        if primary_texts and empathy_texts:
+            emp_cap = max(500, int(len(primary_texts) * 0.25))
+            if len(empathy_texts) > emp_cap:
+                idx = self.rng.choice(len(empathy_texts), size=emp_cap, replace=False)
+                empathy_texts = [empathy_texts[int(i)] for i in idx]
+
+        all_texts = primary_texts + empathy_texts
+        order = self.rng.permutation(len(all_texts))
+        shuffled = [all_texts[int(i)] for i in order]
+
+        eos_id = self.tokenizer.EOS_ID
+        bos_id = self.tokenizer.BOS_ID
+        flat_ids: list[int] = []
+        chunk_sz = 2048
+        for i in range(0, len(shuffled), chunk_sz):
+            batch_enc = self.tokenizer.encode_batch_raw(shuffled[i : i + chunk_sz])
+            for ids in batch_enc:
+                if ids:
+                    flat_ids.append(bos_id)
+                    flat_ids.extend(ids)
+                    flat_ids.append(eos_id)
+
+        if len(flat_ids) < self.seq_len + 4:
+            return None, 0
+        return np.asarray(flat_ids, dtype=np.uint16), len(all_texts)
+
     def _sample_packed_batch(self, split: str, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
         arr = self.train_data if split == "train" else self.val_data
         eff_len = min(self.seq_len, max(16, int(arr.size) - 2))
+
+        n_chat = 0
+        if split == "train" and self.chat_data is not None and self.chat_mix > 0.0 and int(self.chat_data.size) > eff_len + 2:
+            n_chat = min(batch_size - 1, max(1, int(round(batch_size * self.chat_mix)))) if batch_size >= 2 else 0
+        n_main = batch_size - n_chat
+
         max_start = max(1, int(arr.size) - eff_len - 1)
-        starts = self.rng.integers(0, max_start, size=(batch_size,))
-        x = np.stack([arr[s : s + eff_len].astype(np.int64) for s in starts], axis=0)
-        y = np.stack([arr[s + 1 : s + 1 + eff_len].astype(np.int64) for s in starts], axis=0)
+        starts = self.rng.integers(0, max_start, size=(n_main,))
+        x_parts = [np.stack([arr[s : s + eff_len].astype(np.int64) for s in starts], axis=0)]
+        y_parts = [np.stack([arr[s + 1 : s + 1 + eff_len].astype(np.int64) for s in starts], axis=0)]
+
+        if n_chat > 0 and self.chat_data is not None:
+            c_arr = self.chat_data
+            c_max = max(1, int(c_arr.size) - eff_len - 1)
+            c_starts = self.rng.integers(0, c_max, size=(n_chat,))
+            x_parts.append(np.stack([c_arr[s : s + eff_len].astype(np.int64) for s in c_starts], axis=0))
+            y_parts.append(np.stack([c_arr[s + 1 : s + 1 + eff_len].astype(np.int64) for s in c_starts], axis=0))
+
+        x = np.concatenate(x_parts, axis=0) if len(x_parts) > 1 else x_parts[0]
+        y = np.concatenate(y_parts, axis=0) if len(y_parts) > 1 else y_parts[0]
         return (
             torch.from_numpy(x).to(self.runtime.device),
             torch.from_numpy(y).to(self.runtime.device),
@@ -186,8 +278,14 @@ class LanguagePretrainer:
         )
         print(
             f"  Corpus: train={self.train_data.size:,} tokens, val={self.val_data.size:,} tokens | "
-            f"tokens/step={tokens_per_step:,} | planned={tokens_per_step * total_steps:,} tokens\n"
+            f"tokens/step={tokens_per_step:,} | planned={tokens_per_step * total_steps:,} tokens"
         )
+        if self.chat_data is not None and self.chat_mix > 0.0:
+            print(
+                f"  ChatMix: {self.chat_mix * 100:.0f}% of every batch blended from {self.chat_dialog_count:,} "
+                f"everyday dialogues ({self.chat_data.size:,} tokens in '{self.chat_dir}')"
+            )
+        print()
 
         t0 = time.time()
         best_val = float("inf")

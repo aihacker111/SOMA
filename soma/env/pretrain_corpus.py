@@ -113,6 +113,33 @@ def _stream_local_sciq(data_dir: Path) -> Iterator[str]:
                     yield f"Question: {q} The correct answer is {ans}."
 
 
+def _stream_local_chat(data_dir: Path) -> Iterator[str]:
+    """Stream all local downloaded everyday conversation JSONLs for unified language+chat corpus packing."""
+    for fname in (
+        "daily_dialog_chat.jsonl",
+        "everyday_chat.jsonl",
+        "no_robots_chat.jsonl",
+        "smoltalk_sft.jsonl",
+        "dolly15k_sft.jsonl",
+        "oasst2_sft.jsonl",
+        "empathetic_sft.jsonl",
+    ):
+        p = data_dir / fname
+        if not p.exists():
+            continue
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            u = " ".join(str(r.get("user", "")).split()).strip()
+            a = " ".join(str(r.get("assistant", "")).split()).strip()
+            if u and a:
+                yield f"<LANG>{u[:120]}|<ANS>{a[:220]}</ANS>"
+
+
 def prepare_pretraining_corpus(
     corpus_dir: Path,
     data_dir: Path,
@@ -137,7 +164,12 @@ def prepare_pretraining_corpus(
         for src in sources:
             src_l = src.strip().lower()
             print(f"  [Corpus] Collecting source='{src_l}' (cap={'FULL' if max_bytes == 0 else f'{max_mb_per_source:g} MB'})...")
-            doc_iter = _stream_local_sciq(data_dir) if src_l == "local_sciq" else _stream_hf_source(src_l, max_bytes)
+            if src_l == "local_sciq":
+                doc_iter = _stream_local_sciq(data_dir)
+            elif src_l == "local_chat":
+                doc_iter = _stream_local_chat(data_dir)
+            else:
+                doc_iter = _stream_hf_source(src_l, max_bytes)
             n_docs = 0
             for doc in doc_iter:
                 line = doc.replace("\r", " ").strip()

@@ -188,6 +188,8 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         seq_len=args.seq_len,
         lr=args.lr,
         warmup_steps=args.warmup_steps,
+        chat_dir=Path(args.chat_dir) if args.chat_dir else None,
+        chat_mix=float(args.chat_mix),
         seed=args.seed,
     )
     trainer.train(
@@ -552,8 +554,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--data-dir", default="data")
     p_prep.set_defaults(func=cmd_prepare_corpus)
 
-    p_pre = sub.add_parser("pretrain-lang", help="Stage 1: High-throughput Language Pretraining on packed BPE memmaps")
+    p_pre = sub.add_parser("pretrain-lang", help="Stage 1: High-throughput Language + Chat-Mix Pretraining on packed BPE memmaps")
     p_pre.add_argument("--corpus-dir", default="data/corpus")
+    p_pre.add_argument("--chat-dir", default="data", help="Directory with downloaded chat JSONLs to live-mix into Phase 1 (empty to disable)")
+    p_pre.add_argument("--chat-mix", type=float, default=0.12, help="Fraction of every Phase 1 batch drawn from everyday dialogues (default: 0.12)")
     p_pre.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_pre.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
     p_pre.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
