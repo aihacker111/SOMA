@@ -95,8 +95,8 @@ class EmergentLanguageBus(nn.Module):
         dists = (2.0 - 2.0 * (z_hat @ cb_hat.t())).clamp(min=0.0)
         sel_dists = dists
         if used_counts is not None and n_act >= 3:
-            # Gentle frequency penalty discourages A-B-A-B ping-pong inside a single short sentence
-            sel_dists = sel_dists + 0.35 * used_counts[:, :n_act]
+            # Strong in-sentence anti-repeat penalty stops cyclic `[7, 8, 10, 14, 7, 10, 14]` tails!
+            sel_dists = sel_dists + 1.25 * used_counts[:, :n_act]
         if prev_ids is not None and n_act >= 2:
             valid_prev = prev_ids.clamp(min=0, max=n_act - 1)
             stutter_mask = F.one_hot(valid_prev, num_classes=n_act).to(dists.dtype)
@@ -216,24 +216,25 @@ class EmergentLanguageBus(nn.Module):
             dist_steps.append(dist_t.detach())
             alive_masks.append(alive)
 
-            # Subtract out what was ALREADY expressed (Residual VQ / Matching Pursuit):
-            # forces the next symbol to communicate a distinct unexpressed facet of the thought!
-            residual = h - q_t
+            # True unit-sphere Residual VQ subtraction: `h_hat - q_t` shrinks smoothly as thought is expressed,
+            # letting the <STOP> gate fire organically at 3-7 symbols instead of always hitting max_msg_len=10!
+            h_hat = F.normalize(h, dim=-1)
+            residual = h_hat - q_t
             res_norm = residual.norm(dim=-1)
 
             commit_acc = commit_acc + (dist_t * alive).mean()
 
-            # Adaptive variable-length <STOP> gate driven by remaining unexpressed residual!
+            # Adaptive variable-length <STOP> gate driven by unit-sphere residual norm!
             if t + 1 >= self.min_msg_len:
-                stop_logit = self.stop_head(residual).squeeze(-1) + 0.24 * (t - 1) - 0.14 * res_norm
+                stop_logit = self.stop_head(residual).squeeze(-1) + 0.32 * (t - 1) - 0.55 * res_norm
                 p_stop = torch.sigmoid(stop_logit)
-                stop_reg = stop_reg + ((p_stop - 0.35).pow(2) * alive).mean()
+                stop_reg = stop_reg + ((p_stop - 0.38).pow(2) * alive).mean()
                 hard_cont = (p_stop < 0.5).to(h.dtype)
                 cont_st = (1.0 - p_stop) + (hard_cont - (1.0 - p_stop)).detach()
                 alive = alive * cont_st
 
-            # Advance recurrent state strictly along the unexpressed residual (kills fixed-point collapse!)
-            h = torch.tanh(self.step_rnn(residual, h) + 0.65 * residual)
+            # Prompt-anchored residual advance: keeps EVERY symbol position grounded to `h0` (kills universal tail orbit!)
+            h = torch.tanh(self.step_rnn(residual, h) + 0.55 * residual + 0.30 * h0)
 
         q_seq = torch.stack(q_steps, dim=1)          # (B, L, code_dim)
         id_seq = torch.stack(id_steps, dim=1)        # (B, L)
@@ -257,14 +258,22 @@ class EmergentLanguageBus(nn.Module):
         return msg_tokens, masked_ids, commit_loss, lengths
 
     def symbol_to_glyph_and_phonetic(self, sym_id: int) -> Tuple[str, str]:
-        """Deterministically derive an emergent written glyph & syllable from the symbol's OWN centered vector."""
+        """Deterministically derive a distinct emergent glyph & syllable from the symbol's whitened unit vector."""
         if sym_id < 0 or sym_id >= self.max_vocab:
             return "∎", ""
         n_act = max(2, min(int(self.active_vocab.item()), self.max_vocab))
-        cb = self.codebook.detach()[:n_act].float().cpu()
-        # Center against the living codebook mean so drifted orthants NEVER collapse distinct symbols to the same glyph!
+        cb = F.normalize(self.codebook.detach()[:n_act].float().cpu(), dim=-1)
         center = cb.mean(dim=0)
-        v = self.codebook.detach()[sym_id].float().cpu() - center
+        std = cb.std(dim=0, unbiased=False).clamp(min=1e-3)
+        raw_v = F.normalize(self.codebook.detach()[sym_id].float().cpu(), dim=-1)
+        v_norm = (raw_v - center) / std
+        # Fixed orthogonal projection spreads correlated axes evenly across glyph & phonetic bits (0 extra params!)
+        if not hasattr(self, "_ortho_proj") or self._ortho_proj.shape[0] != self.code_dim:
+            gen = torch.Generator().manual_seed(202605)
+            mat = torch.randn(self.code_dim, self.code_dim, generator=gen)
+            q_mat, _ = torch.linalg.qr(mat)
+            self._ortho_proj = q_mat
+        v = v_norm @ self._ortho_proj
         # 4 sign bits -> 16 geometric primary radicals (nearby vectors still share strokes!)
         b0 = 1 if v[0].item() >= 0 else 0
         b1 = 1 if v[1].item() >= 0 else 0

@@ -417,10 +417,12 @@ class CellularEvolutionEngine:
         with torch.no_grad():
             for name, p in daughter.named_parameters():
                 if name == "out_gate":
-                    p.fill_(0.02)
+                    # Preserve mother's calibrated out_gate (~1.0) with tiny jitter instead of muting to 0.02!
+                    # (Muting to 0.02 crippled daughter cells during forced-cell tournaments -> val_loss > 10 -> score 0.0!)
+                    p.add_(torch.randn_like(p) * (self.mutation_std * 0.25))
                 else:
                     p.add_(torch.randn_like(p) * self.mutation_std)
-            daughter.fitness_ema.zero_()
+            daughter.fitness_ema.copy_(mother.fitness_ema * 0.85)
             daughter.usage_ema.zero_()
         return daughter.to(self.runtime.device)
 
