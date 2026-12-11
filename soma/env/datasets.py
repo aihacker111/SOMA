@@ -318,31 +318,40 @@ def _download_empathetic_sft(data_dir: Path, max_pairs: int = 12000) -> str:
     return f"OK ({saved:,} warm human empathetic dialogue turns -> {out.name})"
 
 
-def _extract_python_code_block(raw: str) -> str:
-    """Extract clean AST-validated Python code preserving newlines and 4-space indentation."""
+def _extract_python_code_block(raw: str, max_chars: int = 440, max_lines: int = 20) -> str:
+    """Extract clean AST-validated Python `def ...` function preserving newlines & 4-space indentation."""
     text = str(raw).strip()
-    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
-    code = m.group(1).strip() if m else text
-    if not code or not all(ch in "\n\t" or (32 <= ord(ch) < 127) for ch in code):
-        return ""
-    # Normalize tabs to 4 spaces & strip trailing blanks
-    lines = [ln.replace("\t", "    ").rstrip() for ln in code.splitlines()]
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    while lines and not lines[-1].strip():
-        lines.pop()
-    code = "\n".join(lines)
-    if not (16 <= len(code) <= 420) or len(lines) > 18:
-        return ""
-    if "def " not in code:
-        return ""
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            ast.parse(code, mode="exec")
-    except SyntaxError:
-        return ""
-    return code
+    fences = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    candidates = fences if fences else [text]
+    for cand in candidates:
+        code = cand.replace("\r\n", "\n").strip()
+        if not code or "def " not in code:
+            continue
+        if not all(ch in "\n\t" or (32 <= ord(ch) < 127) for ch in code):
+            continue
+        lines = [ln.replace("\t", "    ").rstrip() for ln in code.splitlines()]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        code = "\n".join(lines)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(code, mode="exec")
+        except SyntaxError:
+            continue
+        # If the whole block fits cleanly, return it directly
+        if 16 <= len(code) <= max_chars and len(lines) <= max_lines:
+            return code
+        # Otherwise cleanly extract the first compact top-level `def ...` function via AST!
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.lineno and node.end_lineno:
+                fn_lines = lines[node.lineno - 1 : node.end_lineno]
+                fn_src = "\n".join(fn_lines).strip()
+                if 16 <= len(fn_src) <= max_chars and len(fn_lines) <= max_lines:
+                    return fn_src
+    return ""
 
 
 def _extract_gsm8k_pot(raw_steps: str) -> str:
@@ -428,7 +437,10 @@ def _download_metamath_sft(data_dir: Path, max_pairs: int = 50000) -> str:
                 continue
             steps_raw, ans_raw = resp.rsplit("The answer is:", 1)
             steps_clean = " ".join(steps_raw.split()).strip()
-            ans_clean = ans_raw.strip().splitlines()[0].strip().rstrip(".").replace(",", "")
+            ans_lines = [ln.strip() for ln in ans_raw.strip().splitlines() if ln.strip()]
+            if not ans_lines:
+                continue
+            ans_clean = ans_lines[0].rstrip(".").replace(",", "")
             if not (10 <= len(steps_clean) <= 320 and 1 <= len(ans_clean) <= 36):
                 continue
             key = q.lower()
@@ -532,49 +544,59 @@ def _download_code_alpaca_sft(data_dir: Path, max_pairs: int = 12000) -> str:
 
 
 def _download_magicoder_python_sft(data_dir: Path, max_pairs: int = 25000) -> str:
-    """Stream clean AST-validated multi-line Python functions from Magicoder-OSS / Evol-Code (~15-20 MB)."""
+    """Stream clean AST-validated multi-line Python functions from Magicoder-OSS + Evol-Code (~15-20 MB)."""
     try:
         from datasets import load_dataset  # type: ignore
     except ImportError:
         return "SKIPPED (install `datasets`: pip install datasets)"
 
     out = data_dir / "magicoder_python_sft.jsonl"
-    ds = None
-    src_name = "Magicoder-OSS"
-    q_field, a_field = "problem", "solution"
-    for hf_id, qf, af, lbl in (
-        ("ise-uiuc/Magicoder-OSS-Instruct-75K", "problem", "solution", "Magicoder-OSS"),
-        ("nickrosh/Evol-Instruct-Code-80k-v1", "instruction", "output", "Evol-Code"),
-    ):
-        try:
-            ds = load_dataset(hf_id, split="train", streaming=True)
-            q_field, a_field, src_name = qf, af, lbl
-            break
-        except Exception:
-            continue
-    if ds is None:
-        return "FAILED (could not stream Magicoder or Evol-Code)"
+    sources = (
+        ("ise-uiuc/Magicoder-OSS-Instruct-75K", "problem", "solution", "lang", "Magicoder-OSS"),
+        ("nickrosh/Evol-Instruct-Code-80k-v1", "instruction", "output", None, "Evol-Code"),
+        ("TokenBender/code_instructions_122k_alpaca_style", "instruction", "output", None, "CodeInst-122k"),
+    )
 
     saved = 0
     seen: set[str] = set()
+    used_sources: List[str] = []
     with out.open("w", encoding="utf-8") as fout:
-        for row in ds:
+        for hf_id, qf, af, lang_f, lbl in sources:
             if saved >= max_pairs:
                 break
-            inst = " ".join(str(row.get(q_field, "")).split()).strip()
-            raw_sol = str(row.get(a_field, ""))
-            if not inst or not (12 <= len(inst) <= 220):
+            try:
+                ds = load_dataset(hf_id, split="train", streaming=True)
+            except Exception:
                 continue
-            code = _extract_python_code_block(raw_sol)
-            if not code:
-                continue
-            key = inst.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            fout.write(json.dumps({"instruction": inst, "code": code, "source": src_name}, ensure_ascii=True) + "\n")
-            saved += 1
-    return f"OK ({saved:,} AST-verified {src_name} Python functions -> {out.name})"
+            added_here = 0
+            for row in ds:
+                if saved >= max_pairs:
+                    break
+                if lang_f is not None:
+                    lv = str(row.get(lang_f, "")).strip().lower()
+                    if lv and lv not in {"python", "py"}:
+                        continue
+                raw_inst = " ".join(str(row.get(qf, "")).split()).strip()
+                raw_sol = str(row.get(af, ""))
+                if not raw_inst or len(raw_inst) < 12 or len(raw_inst) > 1200:
+                    continue
+                if not all(32 <= ord(ch) < 127 for ch in raw_inst[:240]):
+                    continue
+                code = _extract_python_code_block(raw_sol, max_chars=440, max_lines=20)
+                if not code:
+                    continue
+                # Keep crisp 1-2 sentence instruction summary (fits cleanly inside ctx=384!)
+                inst = raw_inst[:220].strip()
+                key = inst[:90].lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                fout.write(json.dumps({"instruction": inst, "code": code, "source": lbl}, ensure_ascii=True) + "\n")
+                saved += 1
+                added_here += 1
+            if added_here > 0:
+                used_sources.append(f"{lbl}:{added_here:,}")
+    return f"OK ({saved:,} AST-verified Python functions [{', '.join(used_sources)}] -> {out.name})"
 
 DATASET_FALLBACK_URLS: Dict[str, str] = {
     "aifeynman": "https://raw.githubusercontent.com/florianBachinger/FeynmanEquations-Python-JDIQ/main/generate/src/FeynmanEquations.csv",
