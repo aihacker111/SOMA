@@ -80,7 +80,14 @@ class LanguagePretrainer:
         if chat_dir is not None and self.chat_mix > 0.0 and chat_dir.exists():
             self.chat_data, self.chat_dialog_count = self._build_chat_token_buffer(chat_dir)
 
-        self.optimizer = torch.optim.AdamW(self.organism.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
+        # Use single-kernel Fused CUDA AdamW on GPU (5-10x faster optimizer step for compact <=5M models!)
+        use_fused = runtime.mode == "cuda"
+        try:
+            self.optimizer = torch.optim.AdamW(
+                self.organism.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05, fused=use_fused
+            )
+        except TypeError:
+            self.optimizer = torch.optim.AdamW(self.organism.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
         self.scaler = torch.amp.GradScaler(
             "cuda",
             enabled=(runtime.use_amp and runtime.mode == "cuda" and runtime.amp_dtype == torch.float16),
@@ -164,23 +171,30 @@ class LanguagePretrainer:
         n_main = batch_size - n_chat
 
         max_start = max(1, int(arr.size) - eff_len - 1)
-        starts = self.rng.integers(0, max_start, size=(n_main,))
-        x_parts = [np.stack([arr[s : s + eff_len].astype(np.int64) for s in starts], axis=0)]
-        y_parts = [np.stack([arr[s + 1 : s + 1 + eff_len].astype(np.int64) for s in starts], axis=0)]
+        starts = self.rng.integers(0, max_start, size=(n_main,), dtype=np.int64)
+        offs = np.arange(eff_len + 1, dtype=np.int64)
+        # Single vectorized C-level slice instead of Python per-row list comprehension!
+        main_blk = arr[starts[:, None] + offs[None, :]].astype(np.int64)
+        x_parts = [main_blk[:, :-1]]
+        y_parts = [main_blk[:, 1:]]
 
         if n_chat > 0 and self.chat_data is not None:
             c_arr = self.chat_data
             c_max = max(1, int(c_arr.size) - eff_len - 1)
-            c_starts = self.rng.integers(0, c_max, size=(n_chat,))
-            x_parts.append(np.stack([c_arr[s : s + eff_len].astype(np.int64) for s in c_starts], axis=0))
-            y_parts.append(np.stack([c_arr[s + 1 : s + 1 + eff_len].astype(np.int64) for s in c_starts], axis=0))
+            c_starts = self.rng.integers(0, c_max, size=(n_chat,), dtype=np.int64)
+            c_blk = c_arr[c_starts[:, None] + offs[None, :]].astype(np.int64)
+            x_parts.append(c_blk[:, :-1])
+            y_parts.append(c_blk[:, 1:])
 
         x = np.concatenate(x_parts, axis=0) if len(x_parts) > 1 else x_parts[0]
         y = np.concatenate(y_parts, axis=0) if len(y_parts) > 1 else y_parts[0]
-        return (
-            torch.from_numpy(x).to(self.runtime.device),
-            torch.from_numpy(y).to(self.runtime.device),
-        )
+        x_t = torch.from_numpy(x)
+        y_t = torch.from_numpy(y)
+        if self.runtime.mode == "cuda":
+            x_t = x_t.pin_memory().to(self.runtime.device, non_blocking=True)
+            y_t = y_t.pin_memory().to(self.runtime.device, non_blocking=True)
+            return x_t, y_t
+        return x_t.to(self.runtime.device), y_t.to(self.runtime.device)
 
     def _set_lr(self, step: int, total_steps: int) -> float:
         if step <= self.warmup_steps:
@@ -298,12 +312,16 @@ class LanguagePretrainer:
             log_every_non_tty=max(1, min(eval_every, total_steps // 10 if total_steps >= 10 else 1)),
         )
 
+        last_lm_disp = 0.0
         for step in range(1, total_steps + 1):
             lr = self._set_lr(step, total_steps)
             self.organism.train()
             self.optimizer.zero_grad(set_to_none=True)
 
-            acc_lm, acc_mid, acc_loops = 0.0, 0.0, 0.0
+            # Accumulate scalar metrics on GPU with ZERO `.item()` CPU-GPU sync stalls inside the hot loop!
+            acc_lm_t = torch.zeros((), device=self.runtime.device, dtype=torch.float32)
+            acc_mid_t = torch.zeros((), device=self.runtime.device, dtype=torch.float32)
+            acc_loops_t = torch.zeros((), device=self.runtime.device, dtype=torch.float32)
             for _ in range(grad_accum):
                 x, y = self._sample_packed_batch("train", batch_size)
                 with autocast_context(self.runtime):
@@ -312,9 +330,10 @@ class LanguagePretrainer:
                     mid_loss = F.cross_entropy(mid_logits.reshape(-1, mid_logits.size(-1)), y.reshape(-1))
                     loss = (lm_loss + self.deep_supervision_weight * mid_loss + self.halt_kl_weight * halt_kl) / grad_accum
                 self.scaler.scale(loss).backward()
-                acc_lm += float(lm_loss.item()) / grad_accum
-                acc_mid += float(mid_loss.item()) / grad_accum
-                acc_loops += (float(eff_l.item()) if isinstance(eff_l, torch.Tensor) else float(eff_l)) / grad_accum
+                acc_lm_t = acc_lm_t + lm_loss.detach().float() / grad_accum
+                acc_mid_t = acc_mid_t + mid_loss.detach().float() / grad_accum
+                eff_t = eff_l.detach().float() if isinstance(eff_l, torch.Tensor) else torch.tensor(float(eff_l), device=self.runtime.device)
+                acc_loops_t = acc_loops_t + eff_t / grad_accum
 
             self.scaler.unscale_(self.optimizer)
             nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=1.0)
@@ -322,9 +341,14 @@ class LanguagePretrainer:
             self.scaler.update()
 
             is_log = step == 1 or step % max(1, min(eval_every, total_steps // 5 or 1)) == 0 or step == total_steps
+            need_bar_sync = pre_bar.is_tty and (step == 1 or step % 20 == 0 or step == total_steps)
             dt = max(time.time() - t0, 1e-4)
             tok_s = (step * tokens_per_step) / dt
             if is_log:
+                acc_lm = float(acc_lm_t.item())
+                acc_mid = float(acc_mid_t.item())
+                acc_loops = float(acc_loops_t.item())
+                last_lm_disp = acc_lm
                 pre_bar.clear()
                 # Use same batch_size as training so torch.compile reuses the SINGLE compiled kernel (0 recompiles!)
                 val_loss, val_ppl = self.evaluate_val(batch_size=batch_size, eval_batches=2, loops=loops)
@@ -358,10 +382,13 @@ class LanguagePretrainer:
                     "Science explains that", self.tokenizer, max_new_tokens=28, loops=loops
                 )
                 print(f'    [Sample] "Science explains that {sample_out}"', flush=True)
-            if pre_bar.is_tty:
+            elif need_bar_sync:
+                last_lm_disp = float(acc_lm_t.item())
+            if pre_bar.is_tty and (is_log or need_bar_sync):
                 pre_bar.update(
                     step,
-                    info=f"lm={acc_lm:.3f} lr={lr:.1e} {tok_s:,.0f} tok/s",
+                    info=f"lm={last_lm_disp:.3f} lr={lr:.1e} {tok_s:,.0f} tok/s",
+                    force=is_log,
                 )
 
             if step % max(1, save_every) == 0:

@@ -111,7 +111,8 @@ class LoopedTransformerBlock(nn.Module):
             k = k.repeat_interleave(self.n_rep, dim=1)
             v = v.repeat_interleave(self.n_rep, dim=1)
 
-        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        # When `attn_mask is None` (pure-text causal pretraining), `is_causal=True` unlocks hardware FlashAttention-2!
+        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=(attn_mask is None))
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seqlen, dim)
         x = x + residual_scale * self.proj(attn_out)
         x = x + residual_scale * self.ffn(self.norm2(x))
