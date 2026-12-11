@@ -191,7 +191,24 @@ class CellularEvolutionEngine:
             ignore_index=-100,
         )
         if out.jepa_target is not None:
-            jepa_loss = F.smooth_l1_loss(out.jepa_pred, out.jepa_target)
+            # Cosine JEPA prediction + VICReg Anti-Collapse (Bardes, Ponce, LeCun):
+            # Prevents classic JEPA representation collapse (shrinking all embeddings to a constant vector!).
+            p_n = F.normalize(out.jepa_pred.float(), dim=-1)
+            t_n = F.normalize(out.jepa_target.float().detach(), dim=-1)
+            pred_loss = (1.0 - (p_n * t_n).sum(dim=-1)).mean()
+
+            z = out.jepa_current.float()
+            if z.shape[0] >= 4:
+                std = torch.sqrt(z.var(dim=0, unbiased=False) + 1e-4)
+                var_loss = F.relu(1.0 - std).mean()
+                zc = z - z.mean(dim=0, keepdim=True)
+                cov = (zc.t() @ zc) / max(z.shape[0] - 1, 1)
+                off_diag = cov - torch.diag(torch.diag(cov))
+                n_pairs = max(z.shape[1] * max(z.shape[1] - 1, 1), 1)
+                cov_loss = off_diag.pow(2).sum() / n_pairs
+                jepa_loss = pred_loss + 0.50 * var_loss + 0.25 * cov_loss
+            else:
+                jepa_loss = pred_loss
         else:
             jepa_loss = torch.zeros_like(lm_loss)
 
