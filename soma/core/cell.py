@@ -242,6 +242,7 @@ class LoopedCell(nn.Module):
         attn_mask: Optional[torch.Tensor] = None,
         bus_tokens: Optional[torch.Tensor] = None,
         record_trace: bool = False,
+        summary_token_idx: Optional[torch.Tensor] = None,
     ) -> CellOutput:
         bsz, seqlen, _ = x_in.shape
         n_loops = min(loops if loops is not None else self.default_loops, self.max_loops)
@@ -353,8 +354,18 @@ class LoopedCell(nn.Module):
 
         vis_summary = out_hidden[:, :num_visual_tokens, :].mean(dim=1)
         jepa_pred = self.jepa_predictor(vis_summary)
-        # Strictly causal prefix summary (visual/prompt tokens ONLY -> zero future leakage & zero <PAD> mismatch!)
-        cell_summary = self.bus_out_proj(vis_summary)
+        # Strictly causal prompt-semantic + visual summary: averages ONLY tokens inside `[num_visual_tokens .. prompt_end]`
+        # (ZERO future leakage, ZERO <PAD> pollution, and avoids being dominated by the shared trailing `|` delimiter!)
+        if summary_token_idx is not None:
+            pos = torch.arange(seqlen, device=out_hidden.device).unsqueeze(0)  # (1, L)
+            end_pos = summary_token_idx.long().clamp(min=num_visual_tokens, max=seqlen - 1).unsqueeze(1)  # (B, 1)
+            # Exclude final delimiter token when prompt has >= 2 tokens so content words drive the emergent message
+            eff_end = torch.where(end_pos > num_visual_tokens, end_pos - 1, end_pos)
+            p_mask = ((pos >= num_visual_tokens) & (pos <= eff_end)).to(out_hidden.dtype).unsqueeze(-1)  # (B, L, 1)
+            prompt_mean = (out_hidden * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
+            cell_summary = self.bus_out_proj(0.20 * vis_summary + 0.80 * prompt_mean)
+        else:
+            cell_summary = self.bus_out_proj(vis_summary)
 
         return CellOutput(
             hidden=out_hidden,

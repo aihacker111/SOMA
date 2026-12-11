@@ -205,8 +205,9 @@ class EvoOrganism(nn.Module):
         forced_cell_idx: Optional[int] = None,
         record_trace: bool = False,
         cached_vis_tokens: Optional[torch.Tensor] = None,
+        prompt_lens: Optional[torch.Tensor] = None,
     ) -> OrganismForwardOutput:
-        _, seq_len = input_ids.shape
+        bsz, seq_len = input_ids.shape
         device = input_ids.device
 
         if cached_vis_tokens is not None:
@@ -223,7 +224,15 @@ class EvoOrganism(nn.Module):
         x = torch.cat([vis_tokens, txt_tokens], dim=1)
         attn_mask = self._build_multimodal_mask(n_vis, seq_len, device)
 
-        route_feat = jepa_current + txt_tokens[:, 0, :]
+        # Strictly causal prompt-end index (last token of user prompt `|`) for diverse prompt-grounded routing & language!
+        if prompt_lens is not None:
+            p_end_txt = (prompt_lens.to(device).long() - 1).clamp(min=0, max=seq_len - 1)
+        else:
+            p_end_txt = torch.full((bsz,), seq_len - 1, dtype=torch.long, device=device)
+        summary_idx = n_vis + p_end_txt
+
+        batch_ar = torch.arange(bsz, device=device)
+        route_feat = jepa_current + txt_tokens[batch_ar, p_end_txt, :]
         route_logits = self.router(route_feat)[:, : self.num_cells]
         route_weights = F.softmax(route_logits, dim=-1)
         lb_loss = self._compute_load_balance_loss(route_weights)
@@ -236,7 +245,7 @@ class EvoOrganism(nn.Module):
 
         if forced_cell_idx is not None:
             out = self.cells[forced_cell_idx](
-                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace
+                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
             )
             bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
@@ -248,7 +257,9 @@ class EvoOrganism(nn.Module):
             if record_trace:
                 cell_traces[forced_cell_idx] = out.loop_trace
         elif self.num_cells == 1:
-            out = self.cells[0](x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace)
+            out = self.cells[0](
+                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
+            )
             bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
@@ -268,7 +279,7 @@ class EvoOrganism(nn.Module):
 
             primary_idx = top_indices[0]
             out_a = self.cells[primary_idx](
-                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace
+                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
             )
             if record_trace:
                 cell_traces[primary_idx] = out_a.loop_trace
@@ -657,6 +668,7 @@ class EvoOrganism(nn.Module):
                 forced_cell_idx=forced_cell_idx,
                 record_trace=(step_i == 0),
                 cached_vis_tokens=cached_vis,
+                prompt_lens=torch.tensor([prompt_len], dtype=torch.long, device=device),
             )
             active_cells = out.active_cell_indices
             if out.emergent_symbols is not None:

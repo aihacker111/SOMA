@@ -185,7 +185,16 @@ class EmergentLanguageBus(nn.Module):
         """
         bsz = cell_summary.shape[0]
         device = cell_summary.device
-        h = torch.tanh(self.init_proj(self.in_norm(cell_summary)))  # (B, code_dim)
+        h0 = torch.tanh(self.init_proj(self.in_norm(cell_summary)))  # (B, code_dim)
+        h = h0
+
+        # Batch contrastive diversity loss prevents mode collapse onto the same emergent phrase across different prompts!
+        div_loss = torch.zeros((), device=device, dtype=h.dtype)
+        if self.training and bsz >= 2:
+            h_unit = F.normalize(h0, dim=-1)
+            sim = h_unit @ h_unit.t()  # (B, B)
+            off_diag = sim - torch.eye(bsz, device=device, dtype=h.dtype)
+            div_loss = (off_diag.pow(2).sum() / max(bsz * (bsz - 1), 1))
 
         q_steps: List[torch.Tensor] = []
         id_steps: List[torch.Tensor] = []
@@ -238,7 +247,7 @@ class EmergentLanguageBus(nn.Module):
         lengths = active_bool.long().sum(dim=1).clamp(min=self.min_msg_len)
 
         msg_tokens = self.out_norm(self.to_dmodel(q_seq) + self.pos_emb) * mask_seq.unsqueeze(-1)
-        commit_loss = 0.10 * (commit_acc / self.max_msg_len) + 0.05 * stop_reg
+        commit_loss = 0.10 * (commit_acc / self.max_msg_len) + 0.05 * stop_reg + 0.25 * div_loss
 
         if self.training:
             self._maybe_evolve_vocabulary(

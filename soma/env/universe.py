@@ -487,6 +487,7 @@ class ScientificUniverse:
 
         input_ids_list: List[List[int]] = []
         target_ids_list: List[List[int]] = []
+        prompt_lens_list: List[int] = []
         for s in samples:
             full = tokenizer.encode(s.prompt + s.full_target, max_len=max_seq_len, add_bos=True, add_eos=True)
             prompt_only = tokenizer.encode(s.prompt, max_len=max_seq_len, add_bos=True, add_eos=False)
@@ -497,11 +498,13 @@ class ScientificUniverse:
             masked_tgt = [(-100 if (pos < max(prompt_len - 1, 0) or tok == tokenizer.PAD_ID) else tok) for pos, tok in enumerate(tgt)]
             input_ids_list.append(inp)
             target_ids_list.append(masked_tgt)
+            prompt_lens_list.append(max(1, min(prompt_len, len(inp))))
 
         return {
             "images": images,
             "next_images": next_images,
             "input_ids": torch.tensor(input_ids_list, dtype=torch.long),
             "target_ids": torch.tensor(target_ids_list, dtype=torch.long),
+            "prompt_lens": torch.tensor(prompt_lens_list, dtype=torch.long),
             "samples": samples,
         }

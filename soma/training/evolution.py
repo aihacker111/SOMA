@@ -226,13 +226,14 @@ class CellularEvolutionEngine:
         next_images = batch["next_images"].to(self.runtime.device)
         input_ids = batch["input_ids"].to(self.runtime.device)
         target_ids = batch["target_ids"].to(self.runtime.device)
+        prompt_lens = batch["prompt_lens"].to(self.runtime.device)
         samples = batch["samples"]
 
         self.optimizer.zero_grad(set_to_none=True)
         broca_loss_val = 0.0
         vocal_loss_val = 0.0
         with autocast_context(self.runtime):
-            out = self.organism(images, input_ids, next_images=next_images, loops=loops)
+            out = self.organism(images, input_ids, next_images=next_images, loops=loops, prompt_lens=prompt_lens)
             losses = self._compute_losses(out, target_ids)
             total_loss = losses["total"]
 
