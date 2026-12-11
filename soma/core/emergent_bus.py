@@ -109,7 +109,9 @@ class EmergentLanguageBus(nn.Module):
             nn.GELU(),
             nn.Linear(32, num_strokes * 5),
         )
-        # Bold initial stroke spread so newborn symbols immediately explore distinct spatial shapes across the tablet
+        # Bold initial stroke spread (zero bias on layer 0 + wide gain) so every symbol immediately explores distinct shapes
+        nn.init.normal_(self.stroke_head[0].weight, mean=0.0, std=0.65)
+        nn.init.zeros_(self.stroke_head[0].bias)
         nn.init.normal_(self.stroke_head[2].weight, mean=0.0, std=0.85)
         nn.init.zeros_(self.stroke_head[2].bias)
         # Level-2 Visual Self-Reading Head: lets SOMA's Eye decode drawn glyphs back to concept space!
@@ -434,7 +436,7 @@ class EmergentLanguageBus(nn.Module):
             return "∎", ""
         # 1. Pure neural stroke drawing -> 4x4 pixel grid -> 2-cell Unicode Braille (65,536 shapes!)
         strokes = self.get_symbol_strokes(sym_id)
-        grid_4x4 = self.rasterize_strokes(strokes, grid_size=4, sigma=0.14)
+        grid_4x4 = self.rasterize_strokes(strokes, grid_size=4, sigma=0.11)
         glyph = _grid_4x4_to_braille(grid_4x4)
 
         # 2. Phonetic reading from whitened orthogonal vector projection

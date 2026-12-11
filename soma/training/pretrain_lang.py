@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from soma.core.bpe_tokenizer import EvoBPETokenizer
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
+from .evolution import _LiveProgressBar
 
 
 class LanguagePretrainer:
@@ -191,6 +192,13 @@ class LanguagePretrainer:
         t0 = time.time()
         best_val = float("inf")
         last_val_loss, last_val_ppl = 0.0, 0.0
+        pre_bar = _LiveProgressBar(
+            "PRETRAIN",
+            total=total_steps,
+            width=20,
+            min_interval=0.25,
+            log_every_non_tty=max(1, min(eval_every, total_steps // 10 if total_steps >= 10 else 1)),
+        )
 
         for step in range(1, total_steps + 1):
             lr = self._set_lr(step, total_steps)
@@ -216,16 +224,18 @@ class LanguagePretrainer:
             self.scaler.update()
 
             is_log = step == 1 or step % max(1, min(eval_every, total_steps // 5 or 1)) == 0 or step == total_steps
+            dt = max(time.time() - t0, 1e-4)
+            tok_s = (step * tokens_per_step) / dt
             if is_log:
-                dt = max(time.time() - t0, 1e-4)
-                tok_s = (step * tokens_per_step) / dt
+                pre_bar.clear()
                 # Use same batch_size as training so torch.compile reuses the SINGLE compiled kernel (0 recompiles!)
                 val_loss, val_ppl = self.evaluate_val(batch_size=batch_size, eval_batches=2, loops=loops)
                 last_val_loss, last_val_ppl = val_loss, val_ppl
                 print(
                     f"  step {step:5d}/{total_steps} | lr={lr:.2e} | "
                     f"train_lm={acc_lm:.4f} (mid={acc_mid:.4f}) | val_lm={val_loss:.4f} (ppl={val_ppl:.2f}) | "
-                    f"loops={acc_loops:.1f} | {tok_s:,.0f} tok/s"
+                    f"loops={acc_loops:.1f} | {tok_s:,.0f} tok/s",
+                    flush=True,
                 )
                 with self.metrics_path.open("a", encoding="utf-8") as f:
                     f.write(
@@ -249,10 +259,16 @@ class LanguagePretrainer:
                 sample_out = self.organism.generate_text_continuation(
                     "Science explains that", self.tokenizer, max_new_tokens=28, loops=loops
                 )
-                print(f'    [Sample] "Science explains that {sample_out}"')
+                print(f'    [Sample] "Science explains that {sample_out}"', flush=True)
+            if pre_bar.is_tty:
+                pre_bar.update(
+                    step,
+                    info=f"lm={acc_lm:.3f} lr={lr:.1e} {tok_s:,.0f} tok/s",
+                )
 
             if step % max(1, save_every) == 0:
                 self.save_checkpoint(step, last_val_loss, last_val_ppl)
 
+        pre_bar.close(keep_final=False)
         self.save_checkpoint(total_steps, last_val_loss, last_val_ppl)
-        print(f"\n[SOMA v0.8] Saved pretrained BPE checkpoint -> {(self.run_dir / 'organism.pt').resolve()}\n")
+        print(f"\n[SOMA v1.0] Saved pretrained BPE checkpoint -> {(self.run_dir / 'organism.pt').resolve()}\n", flush=True)

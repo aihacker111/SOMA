@@ -13,6 +13,8 @@ import json
 import math
 import random
 import shutil
+import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -41,6 +43,85 @@ from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
 from soma.memory.translator import CellularLanguageTranslator, format_reasoning_report
 from soma.modalities.vocal_tract import save_wav_16k
+
+
+def _fmt_duration(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    if s < 60:
+        return f"{s}s"
+    m, sec = divmod(s, 60)
+    if m < 60:
+        return f"{m}m{sec:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
+class _LiveProgressBar:
+    """Zero-dependency live ANSI progress bar with ETA; auto-falls back to clean periodic logs on non-TTY."""
+
+    def __init__(
+        self,
+        label: str,
+        total: int,
+        width: int = 20,
+        min_interval: float = 0.25,
+        log_every_non_tty: Optional[int] = None,
+    ) -> None:
+        self.label = label
+        self.total = max(1, int(total))
+        self.width = max(8, int(width))
+        self.min_interval = float(min_interval)
+        self.is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        self.log_every = (
+            max(1, int(log_every_non_tty))
+            if log_every_non_tty is not None
+            else max(1, min(25, self.total // 10 if self.total >= 10 else 1))
+        )
+        self.t0 = time.perf_counter()
+        self._last_draw = 0.0
+        self._active = False
+
+    def _format_line(self, done: int, info: str) -> str:
+        frac = min(1.0, max(0.0, done / self.total))
+        filled = int(round(frac * self.width))
+        bar = "█" * filled + "░" * (self.width - filled)
+        elapsed = max(time.perf_counter() - self.t0, 1e-6)
+        sec_per_step = elapsed / max(done, 1)
+        eta = sec_per_step * max(0, self.total - done)
+        speed_str = f"{sec_per_step:.2f}s/st" if sec_per_step >= 0.1 else f"{1.0 / sec_per_step:.1f}st/s"
+        suffix = f" | {info}" if info else ""
+        return (
+            f"  [{self.label}] [{bar}] {done:4d}/{self.total:<4d} ({frac * 100:5.1f}%)"
+            f"{suffix} | {speed_str} | ETA {_fmt_duration(eta)}"
+        )
+
+    def update(self, done: int, info: str = "", force: bool = False) -> None:
+        now = time.perf_counter()
+        if self.is_tty:
+            if not force and done < self.total and done > 1 and (now - self._last_draw) < self.min_interval:
+                return
+            self._last_draw = now
+            sys.stdout.write(f"\r\033[K{self._format_line(done, info)}")
+            sys.stdout.flush()
+            self._active = True
+        else:
+            if force or done == 1 or done == self.total or (done % self.log_every == 0):
+                print(self._format_line(done, info), flush=True)
+
+    def clear(self) -> None:
+        if self.is_tty and self._active:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+            self._active = False
+
+    def close(self, keep_final: bool = False) -> None:
+        if self.is_tty and self._active:
+            if keep_final:
+                sys.stdout.write("\n")
+            else:
+                sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+            self._active = False
 
 
 @dataclass
@@ -347,7 +428,9 @@ class CellularEvolutionEngine:
             # Print organic Lexical Mitosis events whenever cells invent a brand-new symbol!
             birth_ev = getattr(self.organism.fsq_bus, "last_invented_event", None)
             if birth_ev:
-                print(f"  >>> [Lexical Mitosis] Cells {birth_ev}!")
+                if getattr(sys.stdout, "isatty", lambda: False)():
+                    sys.stdout.write("\r\033[K")
+                print(f"  >>> [Lexical Mitosis] Cells {birth_ev}!", flush=True)
                 self.organism.fsq_bus.last_invented_event = None
 
         row_metrics = {
@@ -478,6 +561,7 @@ class CellularEvolutionEngine:
         prev_reqs = [(p, p.requires_grad) for p in self.organism.parameters()]
         for p, _ in prev_reqs:
             p.requires_grad_(False)
+        t_bar = _LiveProgressBar(f"MITOSIS {target_epoch.upper()}", total=self.tournament_candidates, width=12, log_every_non_tty=1)
         try:
             for c_idx in range(self.tournament_candidates):
                 loop_delta = [-1, 0, 1][c_idx % 3]
@@ -519,7 +603,9 @@ class CellularEvolutionEngine:
 
                 self.organism.cells.pop(temp_idx)
                 candidates.append(cand)
+                t_bar.update(c_idx + 1, info=f"scores={scores}", force=True)
         finally:
+            t_bar.close(keep_final=False)
             for p, req in prev_reqs:
                 p.requires_grad_(req)
 
@@ -568,6 +654,7 @@ class CellularEvolutionEngine:
         reports: List[str] = []
         specs = self._cell_specialties()
 
+        sb_bar = _LiveProgressBar(f"SANDBOX {epoch.upper()}", total=num_trials, width=12, log_every_non_tty=1)
         for trial_i in range(num_trials):
             sample = self.universe.sample_one(epoch, self.rng)
             mem_hint = ""
@@ -657,6 +744,12 @@ class CellularEvolutionEngine:
                         reflected=was_reflected,
                     )
                 )
+            sb_bar.update(
+                trial_i + 1,
+                info=f"pass={passed}/{trial_i + 1} | reflect_fixes={reflected_fixes}",
+                force=True,
+            )
+        sb_bar.close(keep_final=False)
 
         return {
             "epoch": epoch,
@@ -865,8 +958,23 @@ class CellularEvolutionEngine:
         total_rollouts = 0
         pad_id = self.tokenizer.PAD_ID
         eos_id = self.tokenizer.EOS_ID
+        eff_group = max(2, min(int(group_size), 12))
+        eff_loops = loops if loops is not None else self.organism.default_loops
 
-        for _ in range(steps):
+        print(
+            f"  [Darwinian GRPO | {epoch.upper()}] Starting {steps} RLVR steps "
+            f"(group={eff_group}, loops={eff_loops})...",
+            flush=True,
+        )
+        grpo_bar = _LiveProgressBar(
+            f"GRPO {epoch.upper()}",
+            total=steps,
+            width=20,
+            min_interval=0.20,
+            log_every_non_tty=max(1, min(20, steps // 10 if steps >= 10 else 1)),
+        )
+
+        for grpo_step in range(1, steps + 1):
             sample = self.universe.sample_one(epoch, self.rng)
             p_ids = [
                 t
@@ -874,12 +982,15 @@ class CellularEvolutionEngine:
                 if t != pad_id
             ]
             if not p_ids:
+                grpo_bar.update(
+                    grpo_step,
+                    info=f"upd={updates} | rew={total_rew / max(total_rollouts, 1):.3f} | pass={100.0 * total_pass / max(total_rollouts, 1):4.1f}%",
+                )
                 continue
 
             rollout_seqs: List[List[int]] = []
             rewards: List[float] = []
             # Batched Parallel Rollouts (4-8x faster on GPU, capped <= 16 rollouts so VRAM stays < 4 GB on H200!)
-            eff_group = max(2, min(int(group_size), 12))
             gens = self.organism.generate_batch_rollouts(
                 image=sample.image,
                 prompt=sample.prompt,
@@ -923,35 +1034,42 @@ class CellularEvolutionEngine:
 
             rew_t = torch.tensor(rewards, dtype=torch.float32, device=self.runtime.device)
             std_r = float(rew_t.std(unbiased=False).item())
-            if std_r < 1e-4:
-                continue  # All rollouts tied -> zero advantage signal, skip cleanly!
+            if std_r >= 1e-4:
+                adv = ((rew_t - rew_t.mean()) / (std_r + 1e-4)).clamp(-3.0, 3.0)
+                max_l = max(len(s) for s in rollout_seqs)
+                if max_l > len(p_ids) + 1:
+                    padded = [s + [pad_id] * (max_l - len(s)) for s in rollout_seqs]
+                    full_ids = torch.tensor(padded, dtype=torch.long, device=self.runtime.device)
+                    imgs_b = sample.image.unsqueeze(0).expand(len(rollout_seqs), -1, -1, -1).to(self.runtime.device)
+                    plens_b = torch.full((len(rollout_seqs),), len(p_ids), dtype=torch.long, device=self.runtime.device)
 
-            adv = ((rew_t - rew_t.mean()) / (std_r + 1e-4)).clamp(-3.0, 3.0)
-            max_l = max(len(s) for s in rollout_seqs)
-            if max_l <= len(p_ids) + 1:
-                continue
-            padded = [s + [pad_id] * (max_l - len(s)) for s in rollout_seqs]
-            full_ids = torch.tensor(padded, dtype=torch.long, device=self.runtime.device)
-            imgs_b = sample.image.unsqueeze(0).expand(len(rollout_seqs), -1, -1, -1).to(self.runtime.device)
-            plens_b = torch.full((len(rollout_seqs),), len(p_ids), dtype=torch.long, device=self.runtime.device)
+                    self.organism.train()
+                    grpo_opt.zero_grad(set_to_none=True)
+                    with autocast_context(self.runtime):
+                        seq_lp, mean_ent = self.organism.compute_response_log_probs(
+                            images=imgs_b,
+                            full_ids=full_ids,
+                            prompt_lens=plens_b,
+                            pad_id=pad_id,
+                            loops=loops,
+                        )
+                        grpo_loss = -(adv.detach() * seq_lp).mean() - 0.01 * mean_ent
+                    self.scaler.scale(grpo_loss).backward()
+                    self.scaler.unscale_(grpo_opt)
+                    nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=0.5)
+                    self.scaler.step(grpo_opt)
+                    self.scaler.update()
+                    updates += 1
 
-            self.organism.train()
-            grpo_opt.zero_grad(set_to_none=True)
-            with autocast_context(self.runtime):
-                seq_lp, mean_ent = self.organism.compute_response_log_probs(
-                    images=imgs_b,
-                    full_ids=full_ids,
-                    prompt_lens=plens_b,
-                    pad_id=pad_id,
-                    loops=loops,
-                )
-                grpo_loss = -(adv.detach() * seq_lp).mean() - 0.01 * mean_ent
-            self.scaler.scale(grpo_loss).backward()
-            self.scaler.unscale_(grpo_opt)
-            nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=0.5)
-            self.scaler.step(grpo_opt)
-            self.scaler.update()
-            updates += 1
+            grpo_bar.update(
+                grpo_step,
+                info=(
+                    f"upd={updates} | rew={total_rew / max(total_rollouts, 1):.3f} | "
+                    f"pass={100.0 * total_pass / max(total_rollouts, 1):4.1f}% | hip={len(self.hippocampus)}"
+                ),
+            )
+
+        grpo_bar.close(keep_final=False)
 
         return {
             "updates": updates,
@@ -1007,9 +1125,16 @@ class CellularEvolutionEngine:
                     f"Total Params={ev.total_params:,}"
                 )
 
-            print(f"=== Epoch {ep_idx + 1}/{len(epochs)}: {epoch.upper()} ({steps_per_epoch} steps) ===")
+            print(f"=== Epoch {ep_idx + 1}/{len(epochs)}: {epoch.upper()} ({steps_per_epoch} steps) ===", flush=True)
             recent_losses: List[float] = []
             plateau_triggered = False
+            ep_bar = _LiveProgressBar(
+                f"EPOCH {epoch.upper()}",
+                total=steps_per_epoch,
+                width=20,
+                min_interval=0.25,
+                log_every_non_tty=max(1, steps_per_epoch // 10 if steps_per_epoch >= 10 else 1),
+            )
 
             for step in range(1, steps_per_epoch + 1):
                 cum_step += 1
@@ -1038,12 +1163,14 @@ class CellularEvolutionEngine:
                     and cum_step >= scheduled_mitosis_steps[next_sched_idx]
                     and self.organism.num_cells < goal_cells
                 ):
+                    ep_bar.clear()
                     next_sched_idx += 1
                     ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size, loops=loops)
                     print(
                         f"  >>> [EVOLUTION {ev.event_type.upper()} {self.organism.num_cells}/{goal_cells}] "
                         f"Mother Cell {ev.mother_cell} -> Child Cell {ev.child_cell} ({ev.specialty}) | "
-                        f"Tournament scores={ev.tournament_scores} | Total Params={ev.total_params:,}"
+                        f"Tournament scores={ev.tournament_scores} | Total Params={ev.total_params:,}",
+                        flush=True,
                     )
 
                 if (
@@ -1056,39 +1183,54 @@ class CellularEvolutionEngine:
                     prev_avg = sum(recent_losses[-12:-6]) / 6.0
                     curr_avg = sum(recent_losses[-6:]) / 6.0
                     if curr_avg > prev_avg * 0.99 and curr_avg > 0.6:
+                        ep_bar.clear()
                         ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size, loops=loops)
                         plateau_triggered = True
                         print(
                             f"  >>> [ADAPTIVE {ev.event_type.upper()}] Loss plateau ({curr_avg:.3f}) -> "
-                            f"Spawned Cell {ev.child_cell} | Total Params={ev.total_params:,}"
+                            f"Spawned Cell {ev.child_cell} | Total Params={ev.total_params:,}",
+                            flush=True,
                         )
 
-                if step == 1 or step % max(1, steps_per_epoch // 4) == 0 or step == steps_per_epoch:
+                is_milestone = step == 1 or step % max(1, steps_per_epoch // 4) == 0 or step == steps_per_epoch
+                if is_milestone:
+                    ep_bar.clear()
                     print(
                         f"  step {step:4d}/{steps_per_epoch} | "
                         f"loss={metrics['total_loss']:.4f} (lm={metrics['lm_loss']:.4f}, mid={metrics['mid_lm_loss']:.4f}, jepa={metrics['jepa_loss']:.4f}) | "
-                        f"loops={metrics['eff_loops']:.1f} | cells={metrics['active_cells']}"
+                        f"loops={metrics['eff_loops']:.1f} | cells={metrics['active_cells']}",
+                        flush=True,
                     )
+                if ep_bar.is_tty or not is_milestone:
+                    ep_bar.update(
+                        step,
+                        info=(
+                            f"loss={metrics['total_loss']:.3f} lm={metrics['lm_loss']:.3f} "
+                            f"jepa={metrics['jepa_loss']:.3f} cells={metrics['active_cells']}"
+                        ),
+                    )
+            ep_bar.close(keep_final=False)
 
             sb = self.evaluate_sandbox(epoch=epoch, num_trials=4, loops=loops, use_reflection=True)
             print(
                 f"  [Sandbox {epoch.upper()}] pass_rate={sb['pass_rate']*100:.1f}% | "
                 f"reflect_fixes={sb['reflected_fixes']} | new_laws={sb['new_discoveries']} | "
-                f"hippocampus={len(self.hippocampus)} (+{sb['new_memories']})"
+                f"hippocampus={len(self.hippocampus)} (+{sb['new_memories']})",
+                flush=True,
             )
             for rep in sb["reports"]:
-                print(rep)
+                print(rep, flush=True)
 
             # Save an audio sample of the organism's self-evolved voice after `voice` or `language` epoch
             if self.vocal_loss_weight > 0.0 and epoch in {"voice", "language"}:
                 demo_wav = self.organism.synthesize_own_voice("hello gravity science", self.tokenizer, loops=loops)
                 w_out = save_wav_16k(demo_wav, self.run_dir / "voices" / f"epoch_{epoch}_voice.wav")
-                print(f"  [Self-Evolved Voice] Exported organism's own neural voice sample -> {w_out}")
+                print(f"  [Self-Evolved Voice] Exported organism's own neural voice sample -> {w_out}", flush=True)
 
             # Sleep Consolidation: Horizontal STaR replay of verified <THINK> memories across cells
             replayed = self.run_sleep_thought_replay(batch_size=batch_size, loops=loops)
             if replayed > 0:
-                print(f"  [Sleep STaR Replay] Distilled verified <THINK> memories across cells ({replayed} steps)")
+                print(f"  [Sleep STaR Replay] Distilled verified <THINK> memories across cells ({replayed} steps)", flush=True)
 
             # Darwinian GRPO / RLVR (Pure Artificial Life survival-of-the-fittest thoughts via Sandbox!)
             if grpo_steps > 0:
@@ -1101,7 +1243,8 @@ class CellularEvolutionEngine:
                 print(
                     f"  [Darwinian GRPO | {epoch.upper()}] updates={int(gr['updates'])}/{grpo_steps} | "
                     f"mean_reward={gr['mean_reward']:.3f} | rollout_pass={gr['pass_rate']*100:.1f}% | "
-                    f"hippocampus={len(self.hippocampus)}"
+                    f"hippocampus={len(self.hippocampus)}",
+                    flush=True,
                 )
 
             # Level 1 + Level 2 Self-Directed Brain Surgery (MetaSurgeon with automatic rollback!)
@@ -1117,13 +1260,14 @@ class CellularEvolutionEngine:
                 print(
                     f"  [Meta-Surgeon | {s_rec.action} -> {verdict}] {s_rec.details} | "
                     f"val_lm: {s_rec.val_loss_before:.4f} -> {s_rec.val_loss_after:.4f} | "
-                    f"reward={s_rec.reward:+.4f} | cells={s_rec.num_cells_after} ({s_rec.total_params_after:,} params)"
+                    f"reward={s_rec.reward:+.4f} | cells={s_rec.num_cells_after} ({s_rec.total_params_after:,} params)",
+                    flush=True,
                 )
             # Save checkpoint after every completed epoch so progress is never lost on early stop!
             if epoch not in seen_epochs:
                 seen_epochs.append(epoch)
             self.save_artifacts()
-            print(f"  [Checkpoint] Saved epoch '{epoch}' -> {(self.run_dir / 'organism.pt').resolve()}\n")
+            print(f"  [Checkpoint] Saved epoch '{epoch}' -> {(self.run_dir / 'organism.pt').resolve()}\n", flush=True)
 
         self.save_artifacts()
 
