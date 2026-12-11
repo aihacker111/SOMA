@@ -3,6 +3,7 @@
 from .bpe_tokenizer import EvoBPETokenizer, load_any_tokenizer
 from .cell import CellOutput, LoopedCell, LoopStepTrace, RMSNorm
 from .device import RuntimeDevice, autocast_context, resolve_device, set_seed
+from .emergent_bus import EmergentLanguageBus
 from .engram import EngramConditionalMemory
 from .fsq_bus import FSQCommunicationBus
 from .organism import EvoOrganism, OrganismForwardOutput

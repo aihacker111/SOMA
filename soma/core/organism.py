@@ -17,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .cell import LoopedCell, LoopStepTrace, RMSNorm
+from .emergent_bus import EmergentLanguageBus
 from .engram import EngramConditionalMemory
 from .fsq_bus import FSQCommunicationBus
 from .surgeon import MetaSurgeonPolicy
@@ -39,6 +40,7 @@ class OrganismForwardOutput:
     bus_tokens: Optional[torch.Tensor]
     halt_kl_loss: torch.Tensor
     effective_loops: float
+    bus_commit_loss: Optional[torch.Tensor] = None
     cell_traces: Dict[int, List[LoopStepTrace]] = field(default_factory=dict)
 
 
@@ -95,7 +97,8 @@ class EvoOrganism(nn.Module):
             nn.Linear(64, max_cells),
         )
 
-        self.fsq_bus = FSQCommunicationBus(d_model=d_model, levels=fsq_levels, msg_len=msg_len)
+        # Open-Ended Emergent Cellular Language Bus (starts at 4 primordial symbols -> self-invents up to 256+)
+        self.fsq_bus = EmergentLanguageBus(d_model=d_model, code_dim=24, init_vocab=4, max_vocab=256, max_msg_len=10)
         self.vocal_tract = DifferentiableVocalTract(d_model=d_model)
         self.meta_surgeon = MetaSurgeonPolicy(hidden_dim=48)
         self.final_norm = RMSNorm(d_model)
@@ -219,6 +222,7 @@ class EvoOrganism(nn.Module):
 
         emergent_symbols: Optional[torch.Tensor] = None
         bus_tokens: Optional[torch.Tensor] = None
+        bus_commit_loss: torch.Tensor = torch.zeros((), device=device, dtype=x.dtype)
         active_indices: List[int] = []
         cell_traces: Dict[int, List[LoopStepTrace]] = {}
 
@@ -226,7 +230,7 @@ class EvoOrganism(nn.Module):
             out = self.cells[forced_cell_idx](
                 x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace
             )
-            bus_tokens, emergent_symbols = self.fsq_bus(out.cell_summary)
+            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
@@ -237,7 +241,7 @@ class EvoOrganism(nn.Module):
                 cell_traces[forced_cell_idx] = out.loop_trace
         elif self.num_cells == 1:
             out = self.cells[0](x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace)
-            bus_tokens, emergent_symbols = self.fsq_bus(out.cell_summary)
+            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
@@ -261,7 +265,7 @@ class EvoOrganism(nn.Module):
             if record_trace:
                 cell_traces[primary_idx] = out_a.loop_trace
 
-            bus_tokens, emergent_symbols = self.fsq_bus(out_a.cell_summary)
+            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary)
 
             if k >= 2:
                 secondary_idx = top_indices[1]
@@ -318,6 +322,7 @@ class EvoOrganism(nn.Module):
             bus_tokens=bus_tokens,
             halt_kl_loss=halt_kl,
             effective_loops=eff_loops,
+            bus_commit_loss=bus_commit_loss,
             cell_traces=cell_traces,
         )
 
@@ -570,6 +575,25 @@ class EvoOrganism(nn.Module):
 
         return tokenizer.decode(seq[prompt_len:], skip_special=True)
 
+    @staticmethod
+    def _sample_next_token(logits_1d: torch.Tensor, temperature: float = 0.0, top_p: float = 0.90) -> int:
+        """Greedy argmax when temperature <= 0, or smooth Top-p (nucleus) sampling for human-like conversation."""
+        if temperature <= 1e-4:
+            return int(logits_1d.argmax(dim=-1).item())
+        scaled = logits_1d / temperature
+        probs = F.softmax(scaled, dim=-1)
+        if 0.0 < top_p < 1.0:
+            sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+            cum_probs = torch.cumsum(sorted_probs, dim=-1)
+            remove_mask = cum_probs > top_p
+            remove_mask[..., 1:] = remove_mask[..., :-1].clone()
+            remove_mask[..., 0] = False
+            sorted_probs = sorted_probs.masked_fill(remove_mask, 0.0)
+            denom = sorted_probs.sum().clamp(min=1e-8)
+            choice = int(torch.multinomial(sorted_probs / denom, num_samples=1).item())
+            return int(sorted_idx[choice].item())
+        return int(torch.multinomial(probs, num_samples=1).item())
+
     @torch.no_grad()
     def generate_with_reasoning(
         self,
@@ -580,8 +604,11 @@ class EvoOrganism(nn.Module):
         loops: Optional[int] = None,
         forced_cell_idx: Optional[int] = None,
         repetition_penalty: float = 1.12,
+        temperature: float = 0.0,
+        top_p: float = 0.90,
+        stream_callback: Optional[Callable[[str, object], None]] = None,
     ) -> Dict[str, object]:
-        """Fast autoregressive generation with cached visual tokens, repetition penalty & Neural Broca translation."""
+        """Fast autoregressive generation with cached visual tokens, Top-p sampling & live streaming callbacks."""
         self.eval()
         device = next(self.parameters()).device
         img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
@@ -601,6 +628,15 @@ class EvoOrganism(nn.Module):
         active_cells: List[int] = [0]
         first_step_traces: Dict[int, List[LoopStepTrace]] = {}
 
+        think_id = tokenizer.special_tags["<THINK>"]
+        end_think_id = tokenizer.special_tags["</THINK>"]
+        ans_id = tokenizer.special_tags["<ANS>"]
+        end_ans_id = tokenizer.end_ans_id
+
+        phase = "pre"  # pre -> think -> ans
+        prev_think_str = ""
+        prev_ans_str = ""
+
         for step_i in range(max_new_tokens):
             if len(seq) >= self.max_seq_len:
                 break
@@ -614,37 +650,81 @@ class EvoOrganism(nn.Module):
                 record_trace=(step_i == 0),
                 cached_vis_tokens=cached_vis,
             )
+            active_cells = out.active_cell_indices
+            if out.emergent_symbols is not None:
+                raw_syms = out.emergent_symbols[0].detach().cpu().tolist()
+                last_symbols = [int(s) for s in raw_syms if int(s) >= 0]
+                last_bus_tokens = out.bus_tokens
             if step_i == 0:
                 first_step_traces = out.cell_traces
-                last_bus_tokens = out.bus_tokens
+                if stream_callback is not None:
+                    ut = self.fsq_bus.render_utterance(last_symbols or []) if hasattr(self.fsq_bus, "render_utterance") else {}
+                    stream_callback(
+                        "meta",
+                        {
+                            "loop_traces": first_step_traces,
+                            "active_cells": active_cells,
+                            "fsq_symbols": last_symbols or [],
+                            "emergent": ut,
+                        },
+                    )
+
             block = {tokenizer.PAD_ID, tokenizer.BOS_ID}
-            think_id = tokenizer.special_tags["<THINK>"]
             if think_id in seq[prompt_len:]:
                 block.add(think_id)
             step_logits = self._apply_repetition_penalty(
                 out.logits[0, -1], seq[prompt_len:], penalty=repetition_penalty, block_tokens=block
             )
-            next_tok = int(step_logits.argmax(dim=-1).item())
-            active_cells = out.active_cell_indices
-            if out.emergent_symbols is not None:
-                last_symbols = out.emergent_symbols[0].detach().cpu().tolist()
-                last_bus_tokens = out.bus_tokens
+            # Keep <THINK> crisp (lower temp) and let <ANS> breathe slightly warmer when sampling is enabled
+            step_temp = (temperature * 0.45) if (phase == "think" and temperature > 0.0) else temperature
+            next_tok = self._sample_next_token(step_logits, temperature=step_temp, top_p=top_p)
             if next_tok == tokenizer.EOS_ID:
                 break
             seq.append(next_tok)
-            if next_tok == tokenizer.end_ans_id:
+
+            if stream_callback is not None:
+                if next_tok == think_id:
+                    phase = "think"
+                    stream_callback("phase", "think")
+                elif next_tok == end_think_id:
+                    phase = "between"
+                    stream_callback("phase", "end_think")
+                elif next_tok == ans_id:
+                    phase = "ans"
+                    stream_callback("phase", "answer")
+                elif next_tok == end_ans_id:
+                    stream_callback("phase", "end_answer")
+                else:
+                    cur_raw = tokenizer.decode(seq[prompt_len:], skip_special=False)
+                    cur_t, cur_a = tokenizer.split_reasoning_and_answer(cur_raw)
+                    if phase == "think" and len(cur_t) > len(prev_think_str):
+                        stream_callback("think", cur_t[len(prev_think_str) :])
+                        prev_think_str = cur_t
+                    elif phase == "ans" and len(cur_a) > len(prev_ans_str):
+                        stream_callback("answer", cur_a[len(prev_ans_str) :])
+                        prev_ans_str = cur_a
+
+            if next_tok == end_ans_id:
                 break
 
         gen_ids = seq[prompt_len:]
         raw_tagged = tokenizer.decode(gen_ids, skip_special=False)
         thinking, answer = tokenizer.split_reasoning_and_answer(raw_tagged)
         broca_en = self.translate_fsq_with_broca(last_bus_tokens, tokenizer, max_new_tokens=36, loops=loops, repetition_penalty=repetition_penalty)
+        emergent_info = (
+            self.fsq_bus.render_utterance(last_symbols or [])
+            if hasattr(self.fsq_bus, "render_utterance")
+            else {"ids": last_symbols or [], "script": str(last_symbols), "phonetic": "", "active_vocab": 64}
+        )
 
         return {
             "raw": raw_tagged,
             "thinking": thinking,
             "answer": answer,
-            "fsq_symbols": last_symbols,
+            "fsq_symbols": last_symbols or [],
+            "emergent_script": emergent_info.get("script", ""),
+            "emergent_phonetic": emergent_info.get("phonetic", ""),
+            "emergent_vocab": emergent_info.get("active_vocab", 4),
             "broca_translation": broca_en,
             "active_cells": active_cells,
             "loop_traces": first_step_traces,

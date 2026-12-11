@@ -40,14 +40,29 @@ def _stream_hf_source(source_name: str, max_bytes: int) -> Iterator[str]:
     elif source_name == "simple_wiki":
         ds = load_dataset("wikimedia/wikipedia", "20231101.simple", split="train", streaming=True)
         field = "text"
+    elif source_name == "cosmopedia":
+        try:
+            ds = load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True)
+        except Exception:
+            ds = load_dataset("HuggingFaceTB/cosmopedia", "stories", split="train", streaming=True)
+        field = "text"
     else:
         raise ValueError(f"Unknown HuggingFace corpus source: {source_name}")
 
+    wiki_junk = ("rowspan", "colspan", "wikitable", "{|", "|}", "||")
     written = 0
     for row in ds:
-        txt = str(row.get(field, "")).strip()
-        if len(txt) < 40:
+        raw_txt = str(row.get(field, "")).strip()
+        if len(raw_txt) < 40:
             continue
+        # Strip raw Wikipedia table markup so zero `||rowspan=` noise ever enters BPE or LM weights
+        if any(bad in raw_txt for bad in wiki_junk):
+            clean_lines = [ln for ln in raw_txt.splitlines() if not any(bad in ln for bad in wiki_junk)]
+            txt = "\n".join(clean_lines).strip()
+            if len(txt) < 40:
+                continue
+        else:
+            txt = raw_txt
         yield txt
         written += len(txt.encode("utf-8", errors="ignore"))
         if max_bytes > 0 and written >= max_bytes:

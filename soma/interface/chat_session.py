@@ -10,9 +10,12 @@
 from __future__ import annotations
 
 import random
+import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -34,6 +37,71 @@ from soma.modalities.io import (
     load_image_tensor,
 )
 from soma.modalities.vocal_tract import play_wav_file, save_wav_16k
+
+
+_IS_TTY = sys.stdout.isatty()
+_ANSI_RESET = "\033[0m" if _IS_TTY else ""
+_ANSI_BOLD = "\033[1m" if _IS_TTY else ""
+_ANSI_DIM = "\033[2m" if _IS_TTY else ""
+_ANSI_ITALIC = "\033[3m" if _IS_TTY else ""
+_ANSI_CYAN = "\033[36m" if _IS_TTY else ""
+_ANSI_GREEN = "\033[32m" if _IS_TTY else ""
+_ANSI_MAGENTA = "\033[35m" if _IS_TTY else ""
+_ANSI_YELLOW = "\033[33m" if _IS_TTY else ""
+_SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+class _ThinkingSpinner:
+    """Smooth Braille spinner animation while SOMA's looped cells reason on terminal."""
+
+    def __init__(self, label: str = "Thinking inside Looped Cells...") -> None:
+        self.label = label
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if not _IS_TTY:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        idx = 0
+        while not self._stop.is_set():
+            frame = _SPINNER_FRAMES[idx % len(_SPINNER_FRAMES)]
+            sys.stdout.write(f"\r\033[K{_ANSI_CYAN}{frame}{_ANSI_RESET} {_ANSI_DIM}{self.label}{_ANSI_RESET}")
+            sys.stdout.flush()
+            idx += 1
+            time.sleep(0.08)
+
+    def stop(self) -> None:
+        if not _IS_TTY:
+            return
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.3)
+        sys.stdout.write("\r\033[K")
+        sys.stdout.flush()
+
+
+def _stream_write(text: str, char_delay: float = 0.014, prefix_ansi: str = "", suffix_ansi: str = "") -> None:
+    """Smooth typewriter streaming onto terminal (falls back to instant write when piped)."""
+    if not text:
+        return
+    if not _IS_TTY or char_delay <= 0.0:
+        sys.stdout.write(f"{prefix_ansi}{text}{suffix_ansi}")
+        sys.stdout.flush()
+        return
+    if prefix_ansi:
+        sys.stdout.write(prefix_ansi)
+    for ch in text:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        time.sleep(char_delay * (1.8 if ch in ".!?,;:" else 1.0))
+    if suffix_ansi:
+        sys.stdout.write(suffix_ansi)
+    sys.stdout.flush()
 
 
 @dataclass
@@ -98,6 +166,9 @@ class InteractiveTerminalMind:
         self.last_user_text: str = ""
         self.last_image: Optional[torch.Tensor] = None
         self.last_gen: Optional[Dict[str, object]] = None
+        self.temperature: float = 0.55
+        self.top_p: float = 0.90
+        self.recent_turns: List[Tuple[str, str]] = []  # Short-term conversational working memory
 
     def _cell_specialties(self) -> Dict[int, str]:
         return {i: c.specialty for i, c in enumerate(self.organism.cells)}
@@ -109,11 +180,15 @@ class InteractiveTerminalMind:
         print("=====================================================================")
         print(f"  Device      : {self.runtime.description}")
         print(f"  Brain       : {stats['num_cells']} cell(s) | {stats['organism_total']:,} params (Engram RAM={stats['engram_ram']:,}) | loops={self.loops}")
-        print(f"  Memory      : Hippocampus={len(self.hippocampus)} | Mini-RAG ROM={len(self.rom_rag)} truth facts | Learned Lexicon={len(self.lexicon)} | Neural Voice={'ON' if self.voice_enabled else 'OFF'}")
+        em_vocab = getattr(self.organism.fsq_bus, "num_active_symbols", self.organism.fsq_bus.vocab_size)
+        print(f"  Memory      : Hippocampus={len(self.hippocampus)} | Mini-RAG ROM={len(self.rom_rag)} facts | Lexicon={len(self.lexicon)} | Emergent Script={em_vocab} glyphs")
+        print(f"  Sampling    : temp={self.temperature:.2f}, top_p={self.top_p:.2f} (human-like) | Neural Voice={'ON' if self.voice_enabled else 'OFF'}")
         print(f"  Checkpoint  : {self.run_dir.resolve()}")
         print("---------------------------------------------------------------------")
         print("  Commands:")
-        print("    <message>              Talk directly to SOMA")
+        print("    <message>              Talk directly to SOMA (live thinking + streaming!)")
+        print("    /lang                  Inspect SOMA's self-invented Emergent Alphabet & glyphs")
+        print("    /temp <0.0..1.2>       Set reply temperature (0.0=strict math, 0.55=human chat)")
         print("    /see <image_path>      Show an image (PNG/JPG) to Vision encoder")
         print("    /screen                Let SOMA look at your desktop screen")
         print("    /cam                   Capture 1 live frame from your webcam")
@@ -284,12 +359,93 @@ class InteractiveTerminalMind:
                 mem_hint = f"ROM:{rag_fact_text}"
         full_prompt = f"<MEM>{mem_hint}</MEM>{prompt}" if mem_hint else prompt
 
+        # Live animated thinking spinner + real-time token streaming!
+        specs = self._cell_specialties()
+        spinner = _ThinkingSpinner(f"SOMA thinking ({self.loops} loops across {self.organism.num_cells} cell(s))...")
+        spinner.start()
+
+        stream_state = {"header_shown": False, "in_think": False, "in_ans": False, "think_chars": 0, "ans_chars": 0}
+        use_live_stream = not (not mem_hint and self.rag_enabled)  # Wait for potential Pass-2 ROM fix only if no ROM yet
+
+        def _print_header(meta_gen: Dict[str, object], cur_mem: str, via_fix: bool, n_fix: str) -> None:
+            spinner.stop()
+            print(
+                f"\n{_ANSI_CYAN}┌─ [SOMA | Feeling: {self.state.feeling_label()} | "
+                f"Energy={self.state.energy:.2f}, Curiosity={self.state.curiosity:.2f}, Comfort={self.state.comfort:.2f}]{_ANSI_RESET}"
+            )
+            print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Vision Input        : {self.current_image_desc}")
+            if hebbian_hits:
+                print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Hebbian Recall      : {', '.join(hebbian_hits)} (earned from experience)")
+            if n_fix and n_fix.lower() != active_text.lower():
+                print(f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_YELLOW}Neural Self-Fix     : \"{active_text}\" -> \"{n_fix}\" (by SOMA brain, 0 rules!){_ANSI_RESET}")
+            if cur_mem:
+                src_info = (
+                    f"from Cell {mem_obj.source_cell}"
+                    if mem_obj is not None
+                    else ("from Mini-RAG ROM via Neural Self-Fix" if via_fix else "from Mini-RAG ROM")
+                )
+                print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Memory <MEM>        : '{cur_mem}' ({src_info})")
+            traces = meta_gen.get("loop_traces", {})
+            for c_idx, steps in traces.items():  # type: ignore[union-attr]
+                s_str = " -> ".join(f"L{s.loop_idx}(halt={s.halt_prob:.2f}, dH={s.state_delta:.2f})" for s in steps)
+                print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Loop [Cell {c_idx}-{specs.get(c_idx, 'cell')}]: {_ANSI_DIM}{s_str}{_ANSI_RESET}")
+
+            em = meta_gen.get("emergent") or {}
+            em_script = em.get("script") or meta_gen.get("emergent_script") or ""
+            em_phon = em.get("phonetic") or meta_gen.get("emergent_phonetic") or ""
+            em_v = em.get("active_vocab") or meta_gen.get("emergent_vocab") or getattr(self.organism.fsq_bus, "num_active_symbols", 4)
+            if em_script:
+                print(
+                    f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_MAGENTA}Emergent Script     : {em_script}{_ANSI_RESET}  "
+                    f"{_ANSI_DIM}[{em_phon}] (vocab={em_v} self-invented glyphs){_ANSI_RESET}"
+                )
+            else:
+                print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Cellular Signal     : {meta_gen.get('fsq_symbols')}")
+            stream_state["header_shown"] = True
+
+        def _live_cb(kind: str, payload: object) -> None:
+            if not use_live_stream:
+                return
+            if kind == "meta" and not stream_state["header_shown"]:
+                _print_header(payload, mem_hint, False, "")  # type: ignore[arg-type]
+            elif kind == "phase":
+                if payload == "think" and not stream_state["in_think"]:
+                    stream_state["in_think"] = True
+                    sys.stdout.write(f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_DIM}{_ANSI_ITALIC}Thinking            : ")
+                    sys.stdout.flush()
+                elif payload == "end_think" and stream_state["in_think"]:
+                    sys.stdout.write(f"{_ANSI_RESET}\n")
+                    sys.stdout.flush()
+                    stream_state["in_think"] = False
+                elif payload == "answer" and not stream_state["in_ans"]:
+                    if stream_state["in_think"]:
+                        sys.stdout.write(f"{_ANSI_RESET}\n")
+                        stream_state["in_think"] = False
+                    stream_state["in_ans"] = True
+                    sys.stdout.write(f"{_ANSI_GREEN}└─ SOMA Says        : {_ANSI_RESET}{_ANSI_BOLD}")
+                    sys.stdout.flush()
+                elif payload == "end_answer" and stream_state["in_ans"]:
+                    sys.stdout.write(f"{_ANSI_RESET}\n")
+                    sys.stdout.flush()
+                    stream_state["in_ans"] = False
+            elif kind == "think":
+                chunk = str(payload)
+                stream_state["think_chars"] += len(chunk)
+                _stream_write(chunk, char_delay=0.010)
+            elif kind == "answer":
+                chunk = str(payload)
+                stream_state["ans_chars"] += len(chunk)
+                _stream_write(chunk, char_delay=0.016)
+
         # Pass 1: Raw neural perception & self-denoising inside SOMA's Looped Cells
         gen = self.organism.generate_with_reasoning(
             image=img,
             prompt=full_prompt,
             tokenizer=self.tokenizer,
             loops=self.loops,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            stream_callback=_live_cb if use_live_stream else None,
         )
 
         # Pass 2 (Neural Self-RAG): if SOMA's own brain emitted `<THINK>fix: <clean></THINK>`,
@@ -308,12 +464,15 @@ class InteractiveTerminalMind:
                         prompt=prompt_2,
                         tokenizer=self.tokenizer,
                         loops=self.loops,
+                        temperature=self.temperature,
+                        top_p=self.top_p,
                     )
                     self.lexicon.observe_pair(user_text, neural_fix, reward=1.0)
                     self.lexicon.save()
             else:
-                # Mild Hebbian trace when neural rewrite stayed consistent with existing memory
                 self.lexicon.observe_pair(user_text, neural_fix, reward=0.65)
+
+        spinner.stop()
 
         with torch.no_grad():
             inp_1 = torch.tensor(
@@ -331,35 +490,40 @@ class InteractiveTerminalMind:
         self.last_image = img
         self.last_gen = gen
 
-        specs = self._cell_specialties()
         stat_en = self.translator.translate_message(gen["fsq_symbols"], gen["active_cells"], specs)  # type: ignore[arg-type]
-
-        print(
-            f"\n┌─ [SOMA | Feeling: {self.state.feeling_label()} | "
-            f"Energy={self.state.energy:.2f}, Curiosity={self.state.curiosity:.2f}, Comfort={self.state.comfort:.2f}]"
-        )
-        print(f"│  Vision Input        : {self.current_image_desc}")
-        if hebbian_hits:
-            print(f"│  Hebbian Recall      : {', '.join(hebbian_hits)} (earned from experience)")
-        if neural_fix and neural_fix.lower() != active_text.lower():
-            print(f"│  Neural Self-Fix     : \"{active_text}\" -> \"{neural_fix}\" (by SOMA brain, 0 rules!)")
-        if mem_hint:
-            src_info = (
-                f"from Cell {mem_obj.source_cell}"
-                if mem_obj is not None
-                else ("from Mini-RAG ROM via Neural Self-Fix" if mem_via_self_fix else "from Mini-RAG ROM")
-            )
-            print(f"│  Memory <MEM>        : '{mem_hint}' ({src_info})")
-        traces = gen.get("loop_traces", {})
-        for c_idx, steps in traces.items():  # type: ignore[union-attr]
-            s_str = " -> ".join(f"L{s.loop_idx}(halt={s.halt_prob:.2f}, dH={s.state_delta:.2f})" for s in steps)
-            print(f"│  Loop [Cell {c_idx}-{specs.get(c_idx, 'cell')}]: {s_str}")
-        print(f"│  Cellular FSQ Signal : {gen.get('fsq_symbols')}")
-        print(f"│  Statistical Decoder : {stat_en}")
-        print(f"│  Broca Neural Trans. : \"{gen.get('broca_translation') or '(warming up)'}\"")
-        print(f"│  <THINK>             : {gen.get('thinking') or '(warming up)'}")
         ans = str(gen.get("answer") or "").strip()
-        print(f"└─ SOMA Says        : {ans or '(still learning to speak — use /teach <think> | <answer>)'}\n")
+        think_txt = str(gen.get("thinking") or "").strip()
+
+        if not stream_state["header_shown"]:
+            _print_header(gen, mem_hint, mem_via_self_fix, neural_fix)
+            print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Statistical Decoder : {_ANSI_DIM}{stat_en}{_ANSI_RESET}")
+            print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Broca Neural Trans. : \"{_ANSI_DIM}{gen.get('broca_translation') or '(warming up)'}{_ANSI_RESET}\"")
+            sys.stdout.write(f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_DIM}{_ANSI_ITALIC}Thinking            : ")
+            _stream_write(think_txt or "(warming up)", char_delay=0.010, suffix_ansi=f"{_ANSI_RESET}\n")
+            sys.stdout.write(f"{_ANSI_GREEN}└─ SOMA Says        : {_ANSI_RESET}")
+            _stream_write(
+                ans or "(still learning to speak — use /teach <think> | <answer>)",
+                char_delay=0.016,
+                prefix_ansi=_ANSI_BOLD,
+                suffix_ansi=f"{_ANSI_RESET}\n\n",
+            )
+        else:
+            if stream_state["in_think"] or stream_state["in_ans"]:
+                sys.stdout.write(f"{_ANSI_RESET}\n")
+                sys.stdout.flush()
+            if stream_state["ans_chars"] == 0:
+                sys.stdout.write(f"{_ANSI_GREEN}└─ SOMA Says        : {_ANSI_RESET}")
+                _stream_write(
+                    ans or "(still learning to speak — use /teach <think> | <answer>)",
+                    char_delay=0.016,
+                    prefix_ansi=_ANSI_BOLD,
+                    suffix_ansi=f"{_ANSI_RESET}\n",
+                )
+            print(f"   {_ANSI_DIM}[Broca Gloss: \"{gen.get('broca_translation') or '(warming up)'}\" | {stat_en}]{_ANSI_RESET}\n")
+
+        if ans:
+            self.recent_turns.append((user_text[:60], ans[:80]))
+            self.recent_turns = self.recent_turns[-2:]
 
         spoken_text = ans if ans else str(gen.get("broca_translation") or user_text[:20])
         if self.voice_enabled and spoken_text:
@@ -388,6 +552,37 @@ class InteractiveTerminalMind:
 
         if cmd == "/help":
             self._print_banner()
+            return True
+
+        if cmd == "/lang":
+            bus = self.organism.fsq_bus
+            if hasattr(bus, "symbol_to_glyph_and_phonetic"):
+                n_act = bus.num_active_symbols
+                print(f"\n  {_ANSI_MAGENTA}[SOMA Self-Invented Emergent Alphabet — {n_act} active glyph(s) / max {bus.max_vocab}]{_ANSI_RESET}")
+                usage = bus.symbol_usage_ema[:n_act].detach().cpu().tolist()
+                ranked = sorted(range(n_act), key=lambda i: usage[i], reverse=True)
+                for sid in ranked[:32]:
+                    g, ph = bus.symbol_to_glyph_and_phonetic(sid)
+                    bar = "█" * max(1, int(min(usage[sid] * 40.0, 12)))
+                    print(f"    #{sid:03d}  {_ANSI_MAGENTA}{g:<3}{_ANSI_RESET}  ({ph:<5})  usage={usage[sid]:.3f} {bar}")
+                if n_act > 32:
+                    print(f"    ... and {n_act - 32} more self-invented symbols.")
+                print()
+            else:
+                print("  [Lang] Legacy fixed FSQ bus loaded.")
+            return True
+
+        if cmd == "/temp":
+            if not arg:
+                print(f"  [Sampling] Current temperature={self.temperature:.2f}, top_p={self.top_p:.2f} (usage: /temp 0.55)")
+                return True
+            try:
+                val = max(0.0, min(1.5, float(arg)))
+                self.temperature = val
+                mode_lbl = "greedy/deterministic" if val == 0.0 else "human-like Top-p sampling"
+                print(f"  [Sampling] Set temperature={self.temperature:.2f} ({mode_lbl})")
+            except ValueError:
+                print("  Usage: /temp <float>, e.g. /temp 0.0 or /temp 0.55")
             return True
 
         if cmd == "/status":

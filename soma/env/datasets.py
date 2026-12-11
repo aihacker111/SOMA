@@ -30,6 +30,8 @@ DATASET_URLS: Dict[str, str] = {
     "sciq": "https://s3-us-west-2.amazonaws.com/ai2-website/data/SciQ.zip",
     "smoltalk": "hf://HuggingFaceTB/smol-smoltalk",
     "dolly": "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl",
+    "oasst2": "hf://OpenAssistant/oasst2",
+    "empathetic": "hf://Estwld/empathetic_dialogues_llm",
     "aifeynman": "https://space.mit.edu/home/tegmark/aifeynman/FeynmanEquations.csv",
     "minif2f": "https://github.com/yangky11/miniF2F-lean4/archive/refs/heads/main.zip",
     "arc_agi": "https://github.com/fchollet/ARC-AGI/archive/refs/heads/master.zip",
@@ -125,7 +127,7 @@ def _clean_chat_text(text: str) -> str:
     return s
 
 
-def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 15000) -> str:
+def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 35000) -> str:
     """Stream clean short conversational QA turns from HuggingFaceTB/smol-smoltalk."""
     try:
         from datasets import load_dataset  # type: ignore
@@ -142,7 +144,7 @@ def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 15000) -> str:
     with out.open("w", encoding="utf-8") as fout:
         for row in ds:
             scanned += 1
-            if saved >= max_pairs or scanned > 180_000:
+            if saved >= max_pairs or scanned > 350_000:
                 break
             msgs = row.get("messages") or []
             src = str(row.get("source") or "smoltalk").strip()
@@ -175,7 +177,7 @@ def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 15000) -> str:
     return f"OK ({saved:,} clean Smol-SmolTalk chat turns, everyday={everyday:,} -> {out.name})"
 
 
-def _download_dolly15k_sft(data_dir: Path, url: str, max_pairs: int = 5000) -> str:
+def _download_dolly15k_sft(data_dir: Path, url: str, max_pairs: int = 10000) -> str:
     """Download Databricks Dolly-15k (100% human-written) and extract clean short standalone QA turns."""
     out = data_dir / "dolly15k_sft.jsonl"
     allowed_cats = {"open_qa", "general_qa", "brainstorming", "creative_writing", "closed_qa"}
@@ -212,6 +214,101 @@ def _download_dolly15k_sft(data_dir: Path, url: str, max_pairs: int = 5000) -> s
             fout.write(json.dumps({"user": u, "assistant": a, "category": cat}, ensure_ascii=True) + "\n")
             saved += 1
     return f"OK ({saved:,} human-written Dolly-15k QA turns -> {out.name})"
+
+
+def _download_oasst2_sft(data_dir: Path, max_pairs: int = 12000) -> str:
+    """Download OpenAssistant/oasst2 highest-ranked (`rank == 0`) English human dialogues."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "oasst2_sft.jsonl"
+    ds = load_dataset("OpenAssistant/oasst2", split="train")
+    by_id: Dict[str, dict] = {}
+    for row in ds:
+        if row.get("lang") == "en" and not row.get("deleted", False):
+            by_id[str(row["message_id"])] = row
+
+    saved = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in by_id.values():
+            if saved >= max_pairs:
+                break
+            if row.get("role") != "assistant":
+                continue
+            rank = row.get("rank")
+            if rank is not None and int(rank) != 0:
+                continue
+            parent = by_id.get(str(row.get("parent_id") or ""))
+            if parent is None or parent.get("role") != "prompter":
+                continue
+            u = _clean_chat_text(parent.get("text", ""))
+            a = _clean_chat_text(row.get("text", ""))
+            if not (2 <= len(u) <= 130 and 4 <= len(a) <= 220):
+                continue
+            key = u.lower()
+            if key in seen_users:
+                continue
+            seen_users.add(key)
+            fout.write(json.dumps({"user": u, "assistant": a, "category": "oasst2_human"}, ensure_ascii=True) + "\n")
+            saved += 1
+    return f"OK ({saved:,} top-ranked OpenAssistant oasst2 human turns -> {out.name})"
+
+
+def _download_empathetic_sft(data_dir: Path, max_pairs: int = 12000) -> str:
+    """Download real human empathetic & emotional everyday dialogues for warm human-like conversation."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "empathetic_sft.jsonl"
+    ds = None
+    for hf_name in ("Estwld/empathetic_dialogues_llm", "empathetic_dialogues", "daily_dialog"):
+        try:
+            ds = load_dataset(hf_name, split="train", streaming=True)
+            break
+        except Exception:
+            continue
+    if ds is None:
+        return "FAILED (could not load empathetic_dialogues from HuggingFace)"
+
+    saved = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            emotion = str(row.get("emotion") or row.get("context") or "empathetic").strip()[:24]
+            # Handle conversation-list format (`conversations` / `messages` / `dialog`)
+            convs = row.get("conversations") or row.get("messages") or row.get("dialog")
+            pairs: List[Tuple[str, str]] = []
+            if isinstance(convs, list) and len(convs) >= 2:
+                if isinstance(convs[0], dict):
+                    for idx in range(0, len(convs) - 1, 2):
+                        pairs.append((str(convs[idx].get("content", "")), str(convs[idx + 1].get("content", ""))))
+                elif isinstance(convs[0], str):
+                    for idx in range(0, len(convs) - 1, 2):
+                        pairs.append((str(convs[idx]), str(convs[idx + 1])))
+            elif row.get("prompt") and row.get("utterance"):
+                pairs.append((str(row["prompt"]), str(row["utterance"])))
+
+            for raw_u, raw_a in pairs:
+                u = _clean_chat_text(raw_u.replace("_comma_", ","))
+                a = _clean_chat_text(raw_a.replace("_comma_", ","))
+                if not (3 <= len(u) <= 130 and 4 <= len(a) <= 220):
+                    continue
+                key = u.lower()
+                if key in seen_users:
+                    continue
+                seen_users.add(key)
+                fout.write(json.dumps({"user": u, "assistant": a, "category": f"empathy:{emotion}"}, ensure_ascii=True) + "\n")
+                saved += 1
+                if saved >= max_pairs:
+                    break
+    return f"OK ({saved:,} warm human empathetic dialogue turns -> {out.name})"
 
 DATASET_FALLBACK_URLS: Dict[str, str] = {
     "aifeynman": "https://raw.githubusercontent.com/florianBachinger/FeynmanEquations-Python-JDIQ/main/generate/src/FeynmanEquations.csv",
@@ -267,6 +364,12 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
                 continue
             if name == "dolly":
                 status[name] = _download_dolly15k_sft(data_dir, url)
+                continue
+            if name == "oasst2":
+                status[name] = _download_oasst2_sft(data_dir)
+                continue
+            if name == "empathetic":
+                status[name] = _download_empathetic_sft(data_dir)
                 continue
             try:
                 raw = _http_download(url)
@@ -467,6 +570,8 @@ class RealDatasetHub:
         self.sciq: List[SciqRecord] = []
         self.smoltalk_chat: List[ChatRecord] = []
         self.dolly_chat: List[ChatRecord] = []
+        self.oasst2_chat: List[ChatRecord] = []
+        self.empathetic_chat: List[ChatRecord] = []
         self.speech_wavs: List[VoiceWavRecord] = []
         self.feynman: List[FeynmanRecord] = []
         self.minif2f: List[LeanTheoremTask] = []
@@ -480,6 +585,8 @@ class RealDatasetHub:
         return {
             "smoltalk_chat": len(self.smoltalk_chat),
             "dolly15k_chat": len(self.dolly_chat),
+            "oasst2_human": len(self.oasst2_chat),
+            "empathetic_chat": len(self.empathetic_chat),
             "sciq_language": len(self.sciq),
             "speech_wavs": len(self.speech_wavs),
             "aifeynman_physics": len(self.feynman),
@@ -506,6 +613,8 @@ class RealDatasetHub:
         for fname, target_list, src_label in (
             ("smoltalk_sft.jsonl", self.smoltalk_chat, "Smol-SmolTalk"),
             ("dolly15k_sft.jsonl", self.dolly_chat, "Dolly-15k"),
+            ("oasst2_sft.jsonl", self.oasst2_chat, "OASST2-Human"),
+            ("empathetic_sft.jsonl", self.empathetic_chat, "Empathetic-Human"),
         ):
             path = self.data_dir / fname
             if not path.exists():
@@ -786,7 +895,7 @@ class RealDatasetHub:
         from .universe import ScientificSample
         from soma.memory.mini_rag import MiniRAGTruthStore
 
-        chat_pool = self.smoltalk_chat + self.dolly_chat
+        chat_pool = self.smoltalk_chat + self.dolly_chat + self.oasst2_chat + self.empathetic_chat
         if not chat_pool and not self.sciq:
             return None
 
@@ -838,8 +947,18 @@ class RealDatasetHub:
                         f"tell me about {key_name}",
                     ]
                 )
-                q_in, think_out = _maybe_mutate(q_clean, f"read verified ROM fact about {key_name}", extra_prob=0.15)
-                ans = fact_txt
+                q_in, think_out = _maybe_mutate(q_clean, f"recall verified ROM truth about {key_name} and explain warmly", extra_prob=0.10)
+                # Teach warm human-like phrasing around ROM facts instead of dry database copy-paste!
+                lead = rng.choice(
+                    [
+                        "Sure! ",
+                        "Great question! ",
+                        "Here is the key idea: ",
+                        "Simply put, ",
+                        "",
+                    ]
+                )
+                ans = f"{lead}{fact_txt}"[:150]
                 src_name = "MiniRAG-ROM-Drill"
             else:
                 rec_s = rng.choice(self.sciq)

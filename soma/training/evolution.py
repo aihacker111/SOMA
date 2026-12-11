@@ -195,12 +195,14 @@ class CellularEvolutionEngine:
         else:
             jepa_loss = torch.zeros_like(lm_loss)
 
+        bus_commit = out.bus_commit_loss if out.bus_commit_loss is not None else torch.zeros_like(lm_loss)
         total = (
             lm_loss
             + self.deep_supervision_weight * mid_lm_loss
             + self.jepa_loss_weight * jepa_loss
             + self.halt_kl_weight * out.halt_kl_loss
             + self.load_balance_weight * out.load_balance_loss
+            + 0.25 * bus_commit
         )
         return {
             "total": total,
@@ -281,16 +283,24 @@ class CellularEvolutionEngine:
         if out.emergent_symbols is not None:
             sym_rows = out.emergent_symbols.detach().cpu().tolist()
             for row_syms, sample in zip(sym_rows, samples):
+                valid_syms = [int(s) for s in row_syms if int(s) >= 0]
+                if not valid_syms:
+                    continue
                 self.translator.observe(
-                    fsq_symbols=row_syms,
+                    fsq_symbols=valid_syms,
                     epoch=epoch,
                     concept_tags=sample.concept_tags,
                     jepa_surprise=jepa_val,
                 )
 
             if self.global_step % 5 == 0:
-                first_syms = sym_rows[0]
+                first_syms = [int(s) for s in sym_rows[0] if int(s) >= 0]
                 en_gloss = self.translator.translate_message(first_syms, out.active_cell_indices, self._cell_specialties())
+                em_info = (
+                    self.organism.fsq_bus.render_utterance(first_syms)
+                    if hasattr(self.organism.fsq_bus, "render_utterance")
+                    else {}
+                )
                 with self.lang_log_path.open("a", encoding="utf-8") as f:
                     f.write(
                         json.dumps(
@@ -299,6 +309,9 @@ class CellularEvolutionEngine:
                                 "epoch": epoch,
                                 "active_cells": out.active_cell_indices,
                                 "fsq_message": first_syms,
+                                "emergent_script": em_info.get("script", ""),
+                                "emergent_phonetic": em_info.get("phonetic", ""),
+                                "active_vocab": em_info.get("active_vocab", 4),
                                 "english_translation": en_gloss,
                                 "jepa_surprise": round(jepa_val, 4),
                             },
@@ -306,6 +319,12 @@ class CellularEvolutionEngine:
                         )
                         + "\n"
                     )
+
+            # Print organic Lexical Mitosis events whenever cells invent a brand-new symbol!
+            birth_ev = getattr(self.organism.fsq_bus, "last_invented_event", None)
+            if birth_ev:
+                print(f"  >>> [Lexical Mitosis] Cells {birth_ev}!")
+                self.organism.fsq_bus.last_invented_event = None
 
         row_metrics = {
             "step": self.global_step,

@@ -1,0 +1,283 @@
+"""Open-Ended Emergent Cellular Language Bus (SOMA v0.9):
+  - NO fixed 64-symbol vocabulary or fixed 4-token length!
+  - Starts at birth with only 4 primordial symbols (`active_vocab = 4`) and organically INVENTS
+    new discrete symbols (Lexical Mitosis, up to 256+) whenever cells encounter novel concepts!
+  - Recycles dormant symbols via Lexical Apoptosis (usage EMA decay).
+  - Recurrent variable-length emitter (`2..10` symbols + self-learned `<STOP>` gate) so simple thoughts
+    stay brief (`◈ ⟡ ∎`) while complex math/physics/emotion thoughts grow longer structured sentences.
+  - Deterministic Vector-to-Glyph & Phonetic Morphology renders each invented symbol's OWN learned
+    neural vector into SOMA's visual script (e.g. `◈ˊ ⟐˚ ⍦ · ⬡ ∎` / `ka-vel-thi · sor`).
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# Clean, terminal-safe geometric cellular radicals (16 primary shapes) + subtle strokes (8 modifiers)
+_PRIMARY_GLYPHS: Tuple[str, ...] = (
+    "◈", "⟡", "⟐", "⟁", "⬡", "⬢", "⏣", "⌬",
+    "⍟", "⍦", "⍜", "◬", "◭", "◮", "⟠", "⟣",
+)
+_MODIFIER_STROKES: Tuple[str, ...] = ("", "ˊ", "ˋ", "˚", "ˆ", "˜", "˙", "ʹ")
+_PHON_ONSETS: Tuple[str, ...] = (
+    "k", "l", "v", "s", "n", "t", "m", "r",
+    "z", "th", "sh", "d", "p", "h", "y", "f",
+)
+_PHON_VOWELS: Tuple[str, ...] = ("a", "e", "i", "o", "u", "ai", "ou", "el")
+_PHON_CODAS: Tuple[str, ...] = ("", "", "", "", "n", "r", "l", "s")
+
+
+class EmergentLanguageBus(nn.Module):
+    """
+    Self-inventing discrete communication channel between SOMA cells (~17K params).
+    Exposes:
+      - forward(cell_summary) -> (msg_tokens, symbol_ids, commit_loss, lengths)
+      - render_script(symbol_ids) -> {"glyphs": "◈ˊ ⟐˚ ⍦ ∎", "phonetic": "ka-vel-thi", "active_vocab": int}
+    """
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        code_dim: int = 24,
+        init_vocab: int = 4,
+        max_vocab: int = 256,
+        max_msg_len: int = 10,
+        min_msg_len: int = 2,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.code_dim = code_dim
+        self.init_vocab = init_vocab
+        self.max_vocab = max_vocab
+        self.vocab_size = max_vocab  # Compatibility with translator / inspection
+        self.max_msg_len = max_msg_len
+        self.min_msg_len = min_msg_len
+
+        self.in_norm = nn.LayerNorm(d_model)
+        self.init_proj = nn.Linear(d_model, code_dim)
+        self.step_rnn = nn.GRUCell(code_dim, code_dim)
+        self.stop_head = nn.Linear(code_dim, 1)
+        # Initialize stop bias slightly negative so sentences naturally vary around 3-5 glyphs early on
+        nn.init.constant_(self.stop_head.bias, -0.8)
+
+        self.codebook = nn.Parameter(torch.randn(max_vocab, code_dim) * 0.35)
+        self.to_dmodel = nn.Linear(code_dim, d_model, bias=False)
+        self.pos_emb = nn.Parameter(torch.randn(1, max_msg_len, d_model) * 0.02)
+        self.out_norm = nn.LayerNorm(d_model)
+
+        # Evolutionary state buffers (saved & restored inside organism.pt!)
+        self.register_buffer("active_vocab", torch.tensor(int(init_vocab), dtype=torch.long))
+        self.register_buffer("symbol_usage_ema", torch.zeros(max_vocab, dtype=torch.float32))
+        self.symbol_usage_ema[:init_vocab] = 0.25
+        self.register_buffer("total_steps", torch.tensor(0, dtype=torch.long))
+        self.register_buffer("last_birth_step", torch.tensor(0, dtype=torch.long))
+        self.last_invented_event: Optional[str] = None
+
+    @property
+    def num_active_symbols(self) -> int:
+        return int(self.active_vocab.item())
+
+    def _quantize_step(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Nearest-neighbor lookup inside currently alive vocabulary `[0 .. active_vocab-1]` with STE."""
+        n_act = max(2, min(int(self.active_vocab.item()), self.max_vocab))
+        cb = self.codebook[:n_act]  # (V_act, D)
+        # Squared L2 distance: ||z - c||^2
+        dists = (
+            z.pow(2).sum(dim=-1, keepdim=True)
+            + cb.pow(2).sum(dim=-1).unsqueeze(0)
+            - 2.0 * (z @ cb.t())
+        ).clamp(min=0.0)
+        min_dists, ids = dists.min(dim=-1)  # (B,)
+        q_hard = F.embedding(ids, cb)
+        q_st = z + (q_hard - z).detach()
+        return q_st, ids, min_dists
+
+    @torch.no_grad()
+    def _maybe_evolve_vocabulary(
+        self,
+        z_samples: torch.Tensor,
+        ids_samples: torch.Tensor,
+        min_dists: torch.Tensor,
+    ) -> None:
+        """
+        Organic Lexical Mitosis & Apoptosis:
+          - Update EMA usage of alive symbols.
+          - When a novel thought vector cannot be expressed accurately by any existing symbol
+            (`max_dist > dynamic_threshold`) after a short cooldown, INVENT a brand-new symbol!
+          - If codebook hits capacity, recycle the most dormant symbol (Lexical Apoptosis).
+        """
+        self.total_steps.add_(1)
+        step_now = int(self.total_steps.item())
+        n_act = int(self.active_vocab.item())
+
+        # Decay & update usage EMA for currently active symbols
+        self.symbol_usage_ema[:n_act].mul_(0.985)
+        flat_ids = ids_samples.reshape(-1)
+        if flat_ids.numel() > 0:
+            counts = torch.bincount(flat_ids, minlength=n_act).float() / max(float(flat_ids.numel()), 1.0)
+            self.symbol_usage_ema[:n_act].add_(0.015 * counts[:n_act])
+
+        # Cooldown prevents explosive vocabulary spam on step 1
+        cooldown = 8 if n_act < 16 else (18 if n_act < 64 else 35)
+        if step_now - int(self.last_birth_step.item()) < cooldown:
+            return
+
+        # Find the most novel unexpressed thought vector in this batch
+        flat_d = min_dists.reshape(-1)
+        flat_z = z_samples.reshape(-1, self.code_dim)
+        best_idx = int(flat_d.argmax().item())
+        max_dist = float(flat_d[best_idx].item())
+        mean_dist = float(flat_d.mean().item())
+
+        # Adaptive novelty threshold: easy to invent early words, more selective as language matures
+        birth_thresh = max(0.35, mean_dist * 1.35)
+        if max_dist < birth_thresh:
+            return
+
+        novel_vec = flat_z[best_idx].detach().to(self.codebook.dtype)
+        if n_act < self.max_vocab:
+            new_id = n_act
+            self.codebook.data[new_id].copy_(novel_vec)
+            self.symbol_usage_ema[new_id] = 0.20
+            self.active_vocab.fill_(n_act + 1)
+            self.last_birth_step.fill_(step_now)
+            glyph, phon = self.symbol_to_glyph_and_phonetic(new_id)
+            self.last_invented_event = f"invented symbol #{new_id} '{glyph}' ({phon}) | active_vocab={n_act + 1}"
+        else:
+            # Lexical Apoptosis: recycle the least-used symbol if deeply dormant
+            dead_id = int(self.symbol_usage_ema[:n_act].argmin().item())
+            if float(self.symbol_usage_ema[dead_id].item()) < 0.002:
+                self.codebook.data[dead_id].copy_(novel_vec)
+                self.symbol_usage_ema[dead_id] = 0.15
+                self.last_birth_step.fill_(step_now)
+                glyph, phon = self.symbol_to_glyph_and_phonetic(dead_id)
+                self.last_invented_event = f"recycled dormant symbol #{dead_id} -> '{glyph}' ({phon})"
+
+    def forward(
+        self,
+        cell_summary: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            cell_summary: Causal prefix summary `(B, d_model)`.
+        Returns:
+            msg_tokens: `(B, max_msg_len, d_model)` masked variable-length message tokens for Cross-Attention.
+            symbol_ids: `(B, max_msg_len)` discrete IDs (`-1` after self-learned `<STOP>`).
+            commit_loss: Scalar VQ commitment + length regularization loss.
+            lengths: `(B,)` actual emitted utterance length per item in batch.
+        """
+        bsz = cell_summary.shape[0]
+        device = cell_summary.device
+        h = torch.tanh(self.init_proj(self.in_norm(cell_summary)))  # (B, code_dim)
+
+        q_steps: List[torch.Tensor] = []
+        id_steps: List[torch.Tensor] = []
+        z_steps: List[torch.Tensor] = []
+        dist_steps: List[torch.Tensor] = []
+        alive_masks: List[torch.Tensor] = []
+
+        alive = torch.ones(bsz, device=device, dtype=h.dtype)
+        commit_acc = torch.zeros((), device=device, dtype=h.dtype)
+        stop_reg = torch.zeros((), device=device, dtype=h.dtype)
+
+        for t in range(self.max_msg_len):
+            q_t, id_t, dist_t = self._quantize_step(h)
+            q_steps.append(q_t)
+            id_steps.append(id_t)
+            z_steps.append(h.detach())
+            dist_steps.append(dist_t.detach())
+            alive_masks.append(alive)
+
+            # VQ commitment loss + mild codebook pull (keeps invented vectors crisp & diverse)
+            commit_acc = commit_acc + (dist_t * alive).mean()
+
+            # Self-learned variable-length <STOP> gate (always emit at least min_msg_len glyphs)
+            if t + 1 >= self.min_msg_len:
+                p_stop = torch.sigmoid(self.stop_head(h)).squeeze(-1)  # (B,)
+                # Encourage concise sentences (~3-6 glyphs) without collapsing to always-min or always-max
+                stop_reg = stop_reg + ((p_stop - 0.30).pow(2) * alive).mean()
+                hard_cont = (p_stop < 0.5).to(h.dtype)
+                cont_st = (1.0 - p_stop) + (hard_cont - (1.0 - p_stop)).detach()
+                alive = alive * cont_st
+
+            h = self.step_rnn(q_t, h)
+
+        q_seq = torch.stack(q_steps, dim=1)          # (B, L, code_dim)
+        id_seq = torch.stack(id_steps, dim=1)        # (B, L)
+        mask_seq = torch.stack(alive_masks, dim=1)   # (B, L)
+
+        # Mask inactive tail positions with -1 in symbol_ids and zero in msg_tokens
+        active_bool = mask_seq > 0.5
+        masked_ids = torch.where(active_bool, id_seq, torch.full_like(id_seq, -1))
+        lengths = active_bool.long().sum(dim=1).clamp(min=self.min_msg_len)
+
+        msg_tokens = self.out_norm(self.to_dmodel(q_seq) + self.pos_emb) * mask_seq.unsqueeze(-1)
+        commit_loss = 0.10 * (commit_acc / self.max_msg_len) + 0.05 * stop_reg
+
+        if self.training:
+            self._maybe_evolve_vocabulary(
+                torch.stack(z_steps, dim=1),
+                id_seq,
+                torch.stack(dist_steps, dim=1),
+            )
+
+        return msg_tokens, masked_ids, commit_loss, lengths
+
+    def symbol_to_glyph_and_phonetic(self, sym_id: int) -> Tuple[str, str]:
+        """Deterministically derive an emergent written glyph & syllable from the symbol's OWN learned vector."""
+        if sym_id < 0 or sym_id >= self.max_vocab:
+            return "∎", ""
+        v = self.codebook.detach()[sym_id].float().cpu()
+        # 4 sign bits -> 16 geometric primary radicals (nearby vectors share strokes!)
+        b0 = 1 if v[0].item() >= 0 else 0
+        b1 = 1 if v[1].item() >= 0 else 0
+        b2 = 1 if v[2].item() >= 0 else 0
+        b3 = 1 if v[3].item() >= 0 else 0
+        rad_idx = (b0 << 3) | (b1 << 2) | (b2 << 1) | b3
+
+        # Next 3 sign bits -> 8 modifier strokes
+        m0 = 1 if v[4].item() >= 0 else 0
+        m1 = 1 if v[5].item() >= 0 else 0
+        m2 = 1 if v[6].item() >= 0 else 0
+        mod_idx = (m0 << 2) | (m1 << 1) | m2
+
+        # Next dimensions -> onset + vowel + coda syllable
+        o_idx = ((1 if v[7].item() >= 0 else 0) << 3) | ((1 if v[8].item() >= 0 else 0) << 2) | ((1 if v[9].item() >= 0 else 0) << 1) | (1 if v[10].item() >= 0 else 0)
+        v_idx = ((1 if v[11].item() >= 0 else 0) << 2) | ((1 if v[12].item() >= 0 else 0) << 1) | (1 if v[13].item() >= 0 else 0)
+        c_idx = ((1 if v[14].item() >= 0 else 0) << 2) | ((1 if v[15].item() >= 0 else 0) << 1) | (1 if v[16].item() >= 0 else 0)
+
+        glyph = f"{_PRIMARY_GLYPHS[rad_idx]}{_MODIFIER_STROKES[mod_idx]}"
+        phonetic = f"{_PHON_ONSETS[o_idx]}{_PHON_VOWELS[v_idx]}{_PHON_CODAS[c_idx]}"
+        return glyph, phonetic
+
+    def render_utterance(self, symbol_ids: Sequence[int]) -> Dict[str, object]:
+        """Render a variable-length cellular message into SOMA's visual emergent script + phonetic reading."""
+        valid = [int(s) for s in symbol_ids if int(s) >= 0]
+        glyphs: List[str] = []
+        syllables: List[str] = []
+        for s in valid:
+            g, ph = self.symbol_to_glyph_and_phonetic(s)
+            glyphs.append(g)
+            syllables.append(ph)
+
+        # Group into readable 2-glyph cellular "words" separated by ·, ending with stop glyph ∎
+        word_groups: List[str] = []
+        phon_groups: List[str] = []
+        for i in range(0, len(glyphs), 2):
+            word_groups.append("".join(glyphs[i : i + 2]))
+            phon_groups.append("-".join(syllables[i : i + 2]))
+
+        script_str = (" · ".join(word_groups) + " ∎") if word_groups else "∎"
+        phon_str = " · ".join(phon_groups) if phon_groups else ""
+        return {
+            "ids": valid,
+            "length": len(valid),
+            "active_vocab": self.num_active_symbols,
+            "script": script_str,
+            "phonetic": phon_str,
+        }

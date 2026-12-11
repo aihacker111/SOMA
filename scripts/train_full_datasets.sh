@@ -14,52 +14,51 @@
 
 set -euo pipefail
 
-# Customize corpus cap per source if disk is limited (0 = FULL TinyStories + FULL Simple Wiki;
-# note FineWeb-Edu sample-10BT is huge, so we recommend 500-2000 MB for FineWeb-Edu!)
-FINEWEB_MB="${FINEWEB_MB:-500}"
-DEVICE="${DEVICE:-cuda:1}"
+# Customize corpus cap per source (MB): 1200 MB/source across 4 sources -> ~1.4-2.0 BILLION clean tokens!
+CORPUS_MB="${CORPUS_MB:-${FINEWEB_MB:-1200}}"
+DEVICE="${DEVICE:-cuda:0}"
 
-echo "=== Training on device: ${DEVICE} | FINEWEB_MB=${FINEWEB_MB} ==="
+echo "=== SOMA v0.9 Training on device: ${DEVICE} | CORPUS_MB=${CORPUS_MB} ==="
 
-echo "=== [Phase 0A] Downloading real Chat SFT & scientific datasets (Smol-SmolTalk, Dolly-15k, SciQ, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA) ==="
+echo "=== [Phase 0A] Downloading real Human Chat SFT & scientific datasets (OASST2, Empathetic, SmolTalk, Dolly, SciQ, Feynman, MiniF2F, ARC, MBPP, DNA) ==="
 python main.py download-data
 
-echo "=== [Phase 0B] Streaming full pretraining corpora & training BPE tokenizer (vocab=2,048 -> 10-cell cap <= 5M) ==="
-# Skip re-packing if train.bin already exists (set FORCE_CORPUS=1 to rebuild)
+echo "=== [Phase 0B] Streaming large-scale pretraining corpora (TinyStories + Simple Wiki + FineWeb-Edu + Cosmopedia-v2) ==="
+# Skip re-packing if train.bin already exists (set FORCE_CORPUS=1 to rebuild with larger corpus!)
 if [[ "${FORCE_CORPUS:-0}" == "1" || ! -f "data/corpus/train.bin" ]]; then
   python main.py prepare-corpus \
-    --sources tinystories,simple_wiki,fineweb_edu \
-    --max-mb "${FINEWEB_MB}" \
+    --sources tinystories,simple_wiki,fineweb_edu,cosmopedia \
+    --max-mb "${CORPUS_MB}" \
     --vocab-size 2048 \
     --corpus-dir data/corpus
 else
   echo "  [Skip] Found existing data/corpus/train.bin — reusing packed BPE corpus (set FORCE_CORPUS=1 to rebuild)."
 fi
 
-echo "=== [Phase 1] Full-Scale Language Pretraining (Chinchilla Over-trained: ~490M tokens, CUDA AMP + compile) ==="
-# 15,000 steps x 64 batch x 2 grad-accum x 256 seq_len = ~491,520,000 tokens (~100x Chinchilla for 5M model!)
+echo "=== [Phase 1] Large-Scale Language Pretraining (~1.31B tokens, H200-optimized batch=256, CUDA AMP + compile) ==="
+# 20,000 steps x 256 batch x 1 grad-accum x 256 seq_len = ~1,310,720,000 tokens (fast on H200!)
 python main.py pretrain-lang \
   --corpus-dir data/corpus \
   --device "${DEVICE}" --amp --compile \
-  --steps 15000 \
-  --batch-size 64 \
-  --grad-accum 2 \
+  --steps 20000 \
+  --batch-size 256 \
+  --grad-accum 1 \
   --seq-len 256 \
   --loops 6 \
   --max-cells 10 \
-  --lr 2.5e-3 \
-  --warmup-steps 400 \
+  --lr 3.0e-3 \
+  --warmup-steps 500 \
   --eval-every 500 \
   --save-every 2500 \
   --run-dir runs/full_s1_pretrain
 
-echo "=== [Phase 2] Full Conversational & Scientific SFT + Mini-RAG ROM (Smol-SmolTalk + Dolly-15k + SciQ + SOMA Identity) ==="
+echo "=== [Phase 2] Human-Like Conversational & Scientific SFT + Emergent Language + Mini-RAG ROM ==="
 python main.py evolve \
   --device "${DEVICE}" --amp \
   --resume runs/full_s1_pretrain \
   --data-mode real \
   --epochs language \
-  --steps-per-epoch 3000 \
+  --steps-per-epoch 4000 \
   --batch-size 64 \
   --loops 6 \
   --run-dir runs/full_s2_sft

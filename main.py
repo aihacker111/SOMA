@@ -107,7 +107,14 @@ def load_organism_checkpoint(
         k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
         for k, v in ckpt["state_dict"].items()
     }
-    organism.load_state_dict(clean_sd)
+    try:
+        organism.load_state_dict(clean_sd)
+    except RuntimeError:
+        # Smooth upgrade migration when loading pre-v0.9 fixed-FSQ checkpoints into EmergentLanguageBus
+        model_sd = organism.state_dict()
+        compat_sd = {k: v for k, v in clean_sd.items() if k in model_sd and model_sd[k].shape == v.shape}
+        missing = organism.load_state_dict(compat_sd, strict=False)
+        print(f"  [Migrate] Loaded checkpoint into v0.9 EmergentLanguageBus (freshly initialized: {len(missing.missing_keys)} bus tensors).")
     organism.to(device)
     specs = {i: cell.specialty for i, cell in enumerate(organism.cells)}
 

@@ -220,6 +220,11 @@ def format_reasoning_report(
         spec = cell_specialties.get(c_idx, "cell")
         step_str = " -> ".join(f"L{s.loop_idx}(halt={s.halt_prob:.2f}, dH={s.state_delta:.2f})" for s in steps)
         lines.append(f"│  Loop Trace [Cell {c_idx} - {spec}]: {step_str}")
+    em_script = str(gen.get("emergent_script") or "")
+    em_phon = str(gen.get("emergent_phonetic") or "")
+    em_vocab = gen.get("emergent_vocab")
+    if em_script:
+        lines.append(f"│  Emergent Script     : {em_script}  [{em_phon}] (vocab={em_vocab} invented glyphs)")
     lines.append(f"│  Cellular FSQ Signal : {gen.get('fsq_symbols')}")
     lines.append(f"│  Statistical Decoder : {translated_en}")
     broca_tr = str(gen.get("broca_translation") or "").strip()

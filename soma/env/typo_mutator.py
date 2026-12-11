@@ -157,10 +157,5 @@ def mutate_human_typos(
         mutated[idx] = mutate_word_typo(mutated[idx], rng)
 
     out = " ".join(mutated)
-    # At higher curriculum intensity, also drop capitalization or trailing '?' like fast mobile typing
-    if intensity >= 0.45 and rng.random() < 0.35:
-        out = out.lower()
-    if intensity >= 0.55 and out.endswith("?") and rng.random() < 0.30:
-        out = out[:-1]
-
-    return out, (out != text)
+    # Only count as a real typo when actual letter spelling changed (ignore pure casing/punctuation style!)
+    return out, (out.lower().rstrip("?.!") != text.lower().rstrip("?.!"))
