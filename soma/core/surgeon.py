@@ -89,15 +89,16 @@ def measure_dormant_swiglu_ratio(organism: nn.Module, threshold_quantile: float 
     return dormant / max(total, 1)
 
 
-def find_most_redundant_cell_pair(organism: nn.Module) -> Tuple[int, int, float]:
-    """Return (idx_a, idx_b, cosine_similarity) of the two most similar non-root cells (or cell 0 if needed)."""
+def find_most_redundant_cell_pair(organism: nn.Module, exclude_root: bool = False) -> Tuple[int, int, float]:
+    """Return (idx_a, idx_b, cosine_similarity) of the two most similar cells (optionally protecting Cell 0 root)."""
     n = len(organism.cells)  # type: ignore[attr-defined]
-    if n < 2:
-        return (0, 0, 0.0)
+    start = 1 if exclude_root else 0
+    if n - start < 2:
+        return (start, start, 0.0)
     sigs = [_cell_flat_signature(c) for c in organism.cells]  # type: ignore[attr-defined]
-    best_pair = (0, 1)
+    best_pair = (start, start + 1)
     best_sim = -1.0
-    for i in range(n):
+    for i in range(start, n):
         for j in range(i + 1, n):
             sim = float(F.cosine_similarity(sigs[i].unsqueeze(0), sigs[j].unsqueeze(0)).item())
             if sim > best_sim:
@@ -154,7 +155,11 @@ def apply_redo_neuron_surgery(organism: nn.Module, frac: float = 0.12) -> str:
     fresh incoming weights and zeroed outgoing weights (function-preserving plasticity restoration!).
     """
     reset_total = 0
-    for cell in organism.cells:  # type: ignore[attr-defined]
+    cells = organism.cells  # type: ignore[attr-defined]
+    for c_idx, cell in enumerate(cells):
+        # Protect Cell 0 (pretrained Broca language root) once daughter specialist cells exist!
+        if c_idx == 0 and len(cells) > 1:
+            continue
         for blk in cell.blocks:
             w_gate = blk.ffn.w_gate.weight   # (H, D)
             w_up = blk.ffn.w_up.weight       # (H, D)
@@ -174,15 +179,17 @@ def apply_redo_neuron_surgery(organism: nn.Module, frac: float = 0.12) -> str:
 @torch.no_grad()
 def apply_merge_cells_surgery(organism: nn.Module) -> Tuple[bool, str]:
     """
-    Fitness-weighted merge of the two most redundant cells (preserving Cell 0 Broca root).
-    Frees 1 cell slot while consolidating shared knowledge!
+    Fitness-weighted merge of the two most redundant NON-ROOT specialist cells (`Cell 1..N-1`).
+    NEVER merges math/code/proof cells into Cell 0 (Broca language root)!
     """
     n = len(organism.cells)  # type: ignore[attr-defined]
-    if n < 3:
-        return False, "skipped merge (need >= 3 cells)"
+    if n < 4:
+        return False, "skipped merge (preserving Cell 0 Broca root; need >= 4 cells)"
 
-    i, j, sim = find_most_redundant_cell_pair(organism)
-    # Keep lower index (never delete Cell 0 root), merge higher index into it
+    i, j, sim = find_most_redundant_cell_pair(organism, exclude_root=True)
+    if i == 0 or j == 0 or i == j:
+        return False, "skipped merge (Cell 0 protected)"
+    # Keep lower non-root index, merge higher non-root index into it
     keep_idx, drop_idx = (i, j) if i < j else (j, i)
     cell_a = organism.cells[keep_idx]  # type: ignore[attr-defined]
     cell_b = organism.cells[drop_idx]  # type: ignore[attr-defined]

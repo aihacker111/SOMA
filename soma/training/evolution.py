@@ -803,8 +803,8 @@ class CellularEvolutionEngine:
         mask = torch.zeros_like(logits)
         if (not allow_cell_birth) or self.organism.num_cells >= self.organism.max_cells:
             mask[1] = -1e9  # MITOSIS belongs mid-epoch where newborn cells receive full training!
-        if self.organism.num_cells < 3:
-            mask[3] = -1e9  # MERGE_CELLS needs >= 3 cells
+        if self.organism.num_cells < 4:
+            mask[3] = -1e9  # MERGE_CELLS only merges non-root specialist cells (Cell 0 Broca always protected!)
         if (not allow_cell_birth) or self.organism.num_cells < 2:
             mask[5] = -1e9  # APOPTOSIS_REBIRTH needs training steps after rebirth
 
@@ -814,24 +814,43 @@ class CellularEvolutionEngine:
         log_prob = dist.log_prob(action_t)
         action_name = SURGERY_ACTIONS[int(action_t.item())]
 
-        # Held-out validation mini-batch to objectively judge surgical outcome
-        val_batch = self.universe.sample_batch(
-            epoch=epoch,
-            batch_size=max(4, min(batch_size, 12)),
-            tokenizer=self.tokenizer,
-            max_seq_len=self.organism.max_seq_len,
-            rng=self.rng,
-        )
-        v_img = val_batch["images"].to(self.runtime.device)
-        v_nxt = val_batch["next_images"].to(self.runtime.device)
-        v_inp = val_batch["input_ids"].to(self.runtime.device)
-        v_tgt = val_batch["target_ids"].to(self.runtime.device)
-        v_plens = val_batch["prompt_lens"].to(self.runtime.device)
+        # Held-out validation mini-batch(es) to objectively judge surgical outcome
+        # Always include a `language` anchor check on non-language epochs so surgery NEVER breaks English chat!
+        val_batches = [
+            self.universe.sample_batch(
+                epoch=epoch,
+                batch_size=max(4, min(batch_size, 12)),
+                tokenizer=self.tokenizer,
+                max_seq_len=self.organism.max_seq_len,
+                rng=self.rng,
+            )
+        ]
+        if epoch != "language":
+            val_batches.append(
+                self.universe.sample_batch(
+                    epoch="language",
+                    batch_size=max(4, min(batch_size, 8)),
+                    tokenizer=self.tokenizer,
+                    max_seq_len=self.organism.max_seq_len,
+                    rng=self.rng,
+                )
+            )
 
-        self.organism.eval()
-        with torch.no_grad():
-            out_before = self.organism(v_img, v_inp, next_images=v_nxt, loops=loops, prompt_lens=v_plens)
-            val_before = float(self._compute_losses(out_before, v_tgt)["lm"].item())
+        def _eval_val_lm() -> float:
+            self.organism.eval()
+            tot = 0.0
+            with torch.no_grad():
+                for vb in val_batches:
+                    vi = vb["images"].to(self.runtime.device)
+                    vn = vb["next_images"].to(self.runtime.device)
+                    vx = vb["input_ids"].to(self.runtime.device)
+                    vt = vb["target_ids"].to(self.runtime.device)
+                    vp = vb["prompt_lens"].to(self.runtime.device)
+                    vo = self.organism(vi, vx, next_images=vn, loops=loops, prompt_lens=vp)
+                    tot += float(self._compute_losses(vo, vt)["lm"].item())
+            return tot / len(val_batches)
+
+        val_before = _eval_val_lm()
 
         if action_name == "KEEP":
             # Still train MetaSurgeon value/entropy baseline on KEEP so policy stays well-calibrated!
@@ -911,10 +930,7 @@ class CellularEvolutionEngine:
             self.scaler.step(surg_opt)
             self.scaler.update()
 
-        self.organism.eval()
-        with torch.no_grad():
-            out_after = self.organism(v_img, v_inp, next_images=v_nxt, loops=loops, prompt_lens=v_plens)
-            val_after = float(self._compute_losses(out_after, v_tgt)["lm"].item())
+        val_after = _eval_val_lm()
 
         # Compute real reward & enforce atomic rollback if surgery degraded brain quality
         delta = val_before - val_after
@@ -981,8 +997,33 @@ class CellularEvolutionEngine:
         for p in ref_org.parameters():
             p.requires_grad_(False)
 
-        # RLVR uses a gentle learning rate (~4% of SFT LR) + KL beta=0.10 so KL stays <= 0.15 and accuracy climbs!
-        grpo_opt = torch.optim.AdamW(self.organism.parameters(), lr=self.base_lr * 0.04, weight_decay=1e-4)
+        # RLVR uses a gentle differential LR (~4% of SFT LR for specialist cells, 0.15x slower on Cell 0 & shared
+        # weights!) + KL beta=0.10 so Math/Code RLVR sharpens specialist cells WITHOUT ever corrupting English/Broca!
+        grpo_lr = self.base_lr * 0.04
+        if self.organism.num_cells > 1:
+            fast_params: List[nn.Parameter] = []
+            slow_params: List[nn.Parameter] = []
+            prot = set(self.protected_cells) | {0}
+            cell_param_ids: set[int] = set()
+            for idx, cell in enumerate(self.organism.cells):
+                for p in cell.parameters():
+                    cell_param_ids.add(id(p))
+                    if idx in prot:
+                        slow_params.append(p)
+                    else:
+                        fast_params.append(p)
+            for p in self.organism.parameters():
+                if id(p) not in cell_param_ids and p.requires_grad:
+                    slow_params.append(p)
+            grpo_opt = torch.optim.AdamW(
+                [
+                    {"params": fast_params, "lr": grpo_lr},
+                    {"params": slow_params, "lr": grpo_lr * 0.15},
+                ],
+                weight_decay=1e-4,
+            )
+        else:
+            grpo_opt = torch.optim.AdamW(self.organism.parameters(), lr=grpo_lr, weight_decay=1e-4)
         updates = 0
         total_rew = 0.0
         total_pass = 0
