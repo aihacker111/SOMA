@@ -3,11 +3,45 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from soma.core.cell import LoopStepTrace
+
+
+_TRANS_STOPWORDS = frozenset({
+    "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
+    "our", "out", "has", "his", "how", "its", "may", "new", "now", "old", "see", "two", "way",
+    "who", "did", "get", "let", "put", "say", "she", "too", "use", "with", "that", "this", "from",
+    "they", "have", "been", "were", "will", "what", "when", "where", "which", "while", "there",
+    "their", "about", "would", "could", "should", "into", "more", "some", "them", "then", "than",
+    "also", "just", "very", "your", "does", "each", "make", "like", "time", "only", "over", "such",
+    "here", "give", "take", "well", "many", "most", "much", "need", "know", "want", "find", "show",
+    "tell", "explain", "answer", "question", "please", "step", "clearly", "respond", "warmly",
+    "verified", "truth", "fact", "read", "recall", "rom", "mem", "err", "think", "ans", "lang",
+    "math", "code", "phys", "bio", "proof", "trans", "user", "soma", "compute", "solve", "write",
+    "def", "return", "print", "true", "false", "none", "let", "given", "using", "based", "idea",
+    "key", "simply", "sure", "okay", "great", "good", "help", "fix", "ask", "asks",
+})
+
+
+def _extract_content_keywords(text: str, max_words: int = 8) -> List[str]:
+    """Extract clean, distinctive content words from prompt/thinking text for bilingual symbol grounding."""
+    if not text:
+        return []
+    clean = re.sub(r"<[^>]+>", " ", text).lower()
+    seen: List[str] = []
+    seen_set = set()
+    for tok in re.findall(r"[a-z]{3,16}", clean):
+        if tok in _TRANS_STOPWORDS or tok in seen_set:
+            continue
+        seen_set.add(tok)
+        seen.append(tok)
+        if len(seen) >= max_words:
+            break
+    return seen
 
 
 _CONCEPT_PHRASES: Dict[str, str] = {
@@ -61,13 +95,18 @@ _CONCEPT_PHRASES: Dict[str, str] = {
     "python_code": "MBPP executable Python synthesis",
     "language": "natural English science language",
     "science_explanation": "scientific English explanation",
+    "conversation": "human conversation",
+    "arithmetic": "step-by-step arithmetic",
+    "reasoning": "multi-step logical reasoning",
+    "code": "Python programming logic",
+    "voice": "neural vocal prosody",
 }
 
 
 class CellularLanguageTranslator:
-    """Compiles internal FSQ discrete messages into human-readable English explanations."""
+    """Compiles internal emergent discrete messages into human-readable bilingual Rosetta Stone explanations."""
 
-    def __init__(self, vocab_size: int = 64) -> None:
+    def __init__(self, vocab_size: int = 256) -> None:
         self.vocab_size = vocab_size
         self.total_observations = 0
         self.symbol_counts: Counter[int] = Counter()
@@ -75,6 +114,8 @@ class CellularLanguageTranslator:
         self.symbol_concept_counts: Dict[int, Counter[str]] = defaultdict(Counter)
         self.symbol_epoch_counts: Dict[int, Counter[str]] = defaultdict(Counter)
         self.symbol_surprise_sum: Dict[int, float] = defaultdict(float)
+        self.symbol_keywords: Dict[int, Counter[str]] = defaultdict(Counter)
+        self.global_keywords: Counter[str] = Counter()
 
     def observe(
         self,
@@ -82,10 +123,14 @@ class CellularLanguageTranslator:
         epoch: str,
         concept_tags: Sequence[str],
         jepa_surprise: float = 0.0,
+        context_text: str = "",
     ) -> None:
         self.total_observations += 1
         for tag in concept_tags:
             self.concept_counts[tag] += 1
+        kws = _extract_content_keywords(context_text)
+        for kw in kws:
+            self.global_keywords[kw] += 1
         for sym in fsq_symbols:
             s = int(sym)
             self.symbol_counts[s] += 1
@@ -93,6 +138,35 @@ class CellularLanguageTranslator:
             self.symbol_surprise_sum[s] += float(jepa_surprise)
             for tag in concept_tags:
                 self.symbol_concept_counts[s][tag] += 1
+            for kw in kws:
+                self.symbol_keywords[s][kw] += 1
+
+    def top_keywords_for_symbol(self, sym: int, k: int = 2) -> List[str]:
+        """Return the top-k most distinctive English content keywords co-occurring with this symbol."""
+        kw_counter = self.symbol_keywords.get(sym)
+        if not kw_counter:
+            return []
+        sym_cnt = max(self.symbol_counts.get(sym, 1), 1)
+        total_obs = max(self.total_observations, 1)
+        scored: List[Tuple[float, str]] = []
+        for kw, co in kw_counter.items():
+            p_kw_given_sym = co / sym_cnt
+            p_kw = max(self.global_keywords.get(kw, co) / total_obs, 1e-4)
+            lift = min(p_kw_given_sym / p_kw, 4.0)
+            scored.append((p_kw_given_sym * lift * (1.0 + 0.1 * min(co, 5)), kw))
+        scored.sort(reverse=True)
+        return [kw for _, kw in scored[:k]]
+
+    def get_symbol_gloss(self, sym: int) -> str:
+        """Compact bilingual Rosetta Stone meaning for a single emergent glyph (used in /lang & SVG)."""
+        if self.symbol_counts.get(sym, 0) == 0:
+            return "emerging concept"
+        tag, _, _ = self.decode_symbol(sym)
+        base = tag.replace("_", " ")
+        kws = self.top_keywords_for_symbol(sym, k=2)
+        if kws:
+            return f"{base} ({', '.join(kws)})"
+        return base
 
     def decode_symbol(self, sym: int) -> Tuple[str, float, str]:
         count = self.symbol_counts.get(sym, 0)
@@ -145,7 +219,9 @@ class CellularLanguageTranslator:
             if tag not in seen_tags:
                 seen_tags.add(tag)
                 phrase = _CONCEPT_PHRASES.get(tag, tag.replace("_", " "))
-                decoded_phrases.append(f"{phrase} (sym#{s}, p={conf:.2f})")
+                kws = self.top_keywords_for_symbol(s, k=2)
+                kw_hint = f" [{', '.join(kws)}]" if kws else ""
+                decoded_phrases.append(f"{phrase}{kw_hint} (sym#{s}, p={conf:.2f})")
 
         mean_surp = sum(avg_surprise_vals) / max(len(avg_surprise_vals), 1) if avg_surprise_vals else 0.0
         stance = "high-curiosity hypothesis search" if mean_surp > 0.15 else "confident pattern refinement"
@@ -156,6 +232,7 @@ class CellularLanguageTranslator:
         entries = []
         for sym, cnt in self.symbol_counts.most_common():
             tag, conf, dom_epoch = self.decode_symbol(sym)
+            top_kws = self.top_keywords_for_symbol(sym, k=4)
             entries.append(
                 {
                     "symbol_id": sym,
@@ -163,6 +240,8 @@ class CellularLanguageTranslator:
                     "dominant_epoch": dom_epoch,
                     "grounded_concept": tag,
                     "english_gloss": _CONCEPT_PHRASES.get(tag, tag.replace("_", " ")),
+                    "short_gloss": self.get_symbol_gloss(sym),
+                    "top_keywords": top_kws,
                     "confidence": conf,
                     "avg_jepa_surprise": round(self.symbol_surprise_sum[sym] / cnt, 4),
                 }
@@ -193,6 +272,10 @@ class CellularLanguageTranslator:
             tr.symbol_concept_counts[s][tag] = max(1, int(round(cnt * float(ent["confidence"]))))
             tr.concept_counts[tag] += cnt
             tr.symbol_surprise_sum[s] = float(ent["avg_jepa_surprise"]) * cnt
+            for idx_kw, kw in enumerate(ent.get("top_keywords", [])):
+                w = max(1, 4 - idx_kw)
+                tr.symbol_keywords[s][str(kw)] += w
+                tr.global_keywords[str(kw)] += w
         return tr
 
 

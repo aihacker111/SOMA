@@ -298,7 +298,7 @@ class EvoOrganism(nn.Module):
             out = self.cells[forced_cell_idx](
                 x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
             )
-            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary)
+            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
@@ -311,7 +311,7 @@ class EvoOrganism(nn.Module):
             out = self.cells[0](
                 x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
             )
-            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary)
+            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
@@ -345,7 +345,7 @@ class EvoOrganism(nn.Module):
                 )
                 if record_trace:
                     cell_traces[primary_idx] = out_a.loop_trace
-                bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary)
+                bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary, vision_encoder=self.vision_encoder)
 
                 if k >= 2:
                     secondary_idx = dominant_pair[1]
@@ -397,7 +397,7 @@ class EvoOrganism(nn.Module):
                     )
                     if rec_g:
                         cell_traces[primary_idx] = out_a.loop_trace
-                    bt_g, sym_g, bc_g, _ = self.fsq_bus(out_a.cell_summary)
+                    bt_g, sym_g, bc_g, _ = self.fsq_bus(out_a.cell_summary, vision_encoder=self.vision_encoder)
                     commit_acc = commit_acc + frac * bc_g
 
                     if k >= 2:

@@ -314,6 +314,7 @@ class CellularEvolutionEngine:
                     epoch=epoch,
                     concept_tags=sample.concept_tags,
                     jepa_surprise=jepa_val,
+                    context_text=f"{sample.prompt} {sample.thinking_trace}",
                 )
 
             if self.global_step % 5 == 0:
@@ -1183,6 +1184,11 @@ class CellularEvolutionEngine:
         self.hippocampus.save(self.run_dir / "hippocampus_memories.json")
         self.rom_rag.save(self.run_dir / "truth_rom.jsonl")
         self.translator.save(self.run_dir / "cellular_dictionary.json")
+        if hasattr(self.organism.fsq_bus, "export_alphabet_svg"):
+            self.organism.fsq_bus.export_alphabet_svg(
+                self.run_dir / "emergent_alphabet.svg",
+                translator=self.translator,
+            )
         hist_path = self.run_dir / "evolution_history.json"
         hist_path.write_text(
             json.dumps([asdict(e) for e in self.history], indent=2, ensure_ascii=False),

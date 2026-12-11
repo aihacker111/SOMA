@@ -246,6 +246,8 @@ class InteractiveTerminalMind:
                 lm_loss = F.cross_entropy(out.logits.reshape(-1, out.logits.size(-1)), tgt.reshape(-1), ignore_index=-100)
                 mid_loss = F.cross_entropy(out.mid_logits.reshape(-1, out.mid_logits.size(-1)), tgt.reshape(-1), ignore_index=-100)
                 loss = lm_loss + 0.25 * mid_loss + 0.05 * out.halt_kl_loss
+                if out.bus_commit_loss is not None:
+                    loss = loss + out.bus_commit_loss
                 if out.bus_tokens is not None:
                     b_logits = self.organism.forward_broca_translate(out.bus_tokens.detach(), tr_inp, loops=min(3, self.loops))
                     b_loss = F.cross_entropy(b_logits.reshape(-1, b_logits.size(-1)), tr_tgt.reshape(-1), ignore_index=-100)
@@ -316,6 +318,7 @@ class InteractiveTerminalMind:
                     "max_cells": self.organism.max_cells,
                     "top_k_cells": self.organism.top_k_cells,
                     "num_cells": self.organism.num_cells,
+                    "tokenizer_file": "bpe_tokenizer.json" if (self.run_dir / "bpe_tokenizer.json").exists() else None,
                 },
                 "cell_metadata": [
                     {
@@ -340,6 +343,11 @@ class InteractiveTerminalMind:
         self.rom_rag.save(self.run_dir / "truth_rom.jsonl")
         self.lexicon.save(self.run_dir / "learned_lexicon.json")
         self.translator.save(self.run_dir / "cellular_dictionary.json")
+        if hasattr(self.organism.fsq_bus, "export_alphabet_svg"):
+            self.organism.fsq_bus.export_alphabet_svg(
+                self.run_dir / "emergent_alphabet.svg",
+                translator=self.translator,
+            )
 
     @staticmethod
     def _extract_neural_fix(thinking: str) -> str:
@@ -607,15 +615,25 @@ class InteractiveTerminalMind:
             bus = self.organism.fsq_bus
             if hasattr(bus, "symbol_to_glyph_and_phonetic"):
                 n_act = bus.num_active_symbols
-                print(f"\n  {_ANSI_MAGENTA}[SOMA Self-Invented Emergent Alphabet — {n_act} active glyph(s) / max {bus.max_vocab}]{_ANSI_RESET}")
+                print(
+                    f"\n  {_ANSI_MAGENTA}[SOMA Self-Drawn Emergent Alphabet (Rosetta Stone) — "
+                    f"{n_act} active glyph(s) / max {bus.max_vocab}]{_ANSI_RESET}"
+                )
                 usage = bus.symbol_usage_ema[:n_act].detach().cpu().tolist()
                 ranked = sorted(range(n_act), key=lambda i: usage[i], reverse=True)
                 for sid in ranked[:32]:
                     g, ph = bus.symbol_to_glyph_and_phonetic(sid)
-                    bar = "█" * max(1, int(min(usage[sid] * 40.0, 12)))
-                    print(f"    #{sid:03d}  {_ANSI_MAGENTA}{g:<3}{_ANSI_RESET}  ({ph:<5})  usage={usage[sid]:.3f} {bar}")
+                    gloss = self.translator.get_symbol_gloss(sid)
+                    bar = "█" * max(1, int(min(usage[sid] * 40.0, 10)))
+                    print(
+                        f"    #{sid:03d}  {_ANSI_MAGENTA}{g:<3}{_ANSI_RESET}  ({ph:<6})  "
+                        f"{_ANSI_CYAN}{gloss:<28}{_ANSI_RESET}  usage={usage[sid]:.3f} {bar}"
+                    )
                 if n_act > 32:
-                    print(f"    ... and {n_act - 32} more self-invented symbols.")
+                    print(f"    ... and {n_act - 32} more self-drawn symbols.")
+                if hasattr(bus, "export_alphabet_svg"):
+                    svg_p = bus.export_alphabet_svg(self.run_dir / "emergent_alphabet.svg", translator=self.translator)
+                    print(f"  [Rosetta SVG] Exported full calligraphic glyph chart -> {svg_p.resolve()}")
                 print()
             else:
                 print("  [Lang] Legacy fixed FSQ bus loaded.")
