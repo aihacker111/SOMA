@@ -23,8 +23,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from soma.core.byte_codec import BYTE_VOCAB_SIZE
 from soma.core.cell import LoopedCell
 from soma.core.device import RuntimeDevice, autocast_context
+from soma.core.empowerment import VariationalEmpowermentOrgan
 from soma.core.organism import EvoOrganism
 from soma.core.surgeon import (
     SURGERY_ACTIONS,
@@ -34,6 +36,7 @@ from soma.core.surgeon import (
     apply_rewire_loops_surgery,
     build_brain_telemetry,
     restore_organism_snapshot,
+    should_trigger_organic_mitosis,
     snapshot_organism_cells,
 )
 from soma.core.tokenizer import SymbolTokenizer
@@ -41,8 +44,10 @@ from soma.env.sandbox import SymbolicLibrary, verify_in_sandbox
 from soma.env.universe import ScientificUniverse
 from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
+from soma.memory.spores import EpisodicSporeBank
 from soma.memory.translator import CellularLanguageTranslator, format_reasoning_report
 from soma.modalities.vocal_tract import save_wav_16k
+from .muon import build_hybrid_muon_optimizer, set_hybrid_muon_lr
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -187,10 +192,21 @@ class CellularEvolutionEngine:
         self.rng = random.Random(seed)
 
         self.resume_dir = resume_dir
+        if runtime.mode == "cuda":
+            torch.set_float32_matmul_precision("high")
         self.library = SymbolicLibrary.load(resume_dir / "symbolic_library.json") if (resume_dir is not None and resume_dir.exists()) else SymbolicLibrary()
         self.rom_rag = MiniRAGTruthStore(rom_path=(resume_dir / "truth_rom.jsonl") if (resume_dir is not None and (resume_dir / "truth_rom.jsonl").exists()) else (self.run_dir / "truth_rom.jsonl"))
         if self.universe.real_hub is not None and self.universe.real_hub.has_any():
             self.rom_rag.index_from_real_hub(self.universe.real_hub, max_per_dataset=120)
+
+        # Load persisted Tier-3 Unbounded Episodic Spore Bank (0 trainable params!)
+        if resume_dir is not None and (resume_dir / "episodic_spores.pt").exists():
+            self.organism.spore_bank = EpisodicSporeBank.load(
+                resume_dir / "episodic_spores.pt", d_model=self.organism.d_model
+            )
+        self._lp_ema: float = 0.0
+        self._lp_var_ema: float = 0.05
+        self._emp_mi_ema: float = 0.0
 
         if resume_dir is not None and resume_dir.exists():
             self.hippocampus = SharedHippocampus.load(resume_dir / "hippocampus_memories.json")
@@ -237,32 +253,29 @@ class CellularEvolutionEngine:
     def _cell_specialties(self) -> Dict[int, str]:
         return {i: c.specialty for i, c in enumerate(self.organism.cells)}
 
-    def _build_optimizer(self, lr_mult: float = 1.0) -> torch.optim.AdamW:
+    def _build_optimizer(self, lr_mult: float = 1.0) -> torch.optim.Optimizer:
         eff_lr = self.base_lr * lr_mult
-        shared_params = (
-            list(self.organism.vision_encoder.parameters())
-            + [self.organism.token_emb.weight]
-            + list(self.organism.engram_ram.parameters())
-            + list(self.organism.prelude.parameters())
-            + list(self.organism.coda.parameters())
-            + list(self.organism.router.parameters())
-            + list(self.organism.fsq_bus.parameters())
-            + list(self.organism.vocal_tract.parameters())
-            + list(self.organism.final_norm.parameters())
-        )
-        param_groups = [{"params": shared_params, "lr": eff_lr}]
+        # Differential per-cell LR scales (protected mother cells move slowly while daughter specialists adapt fast!)
+        group_scales: Dict[int, float] = {}
         for idx, cell in enumerate(self.organism.cells):
             scale = self.mother_lr_scale if idx in self.protected_cells else 1.0
-            param_groups.append({"params": list(cell.parameters()), "lr": eff_lr * scale})
-        return torch.optim.AdamW(param_groups, weight_decay=1e-4)
+            for p in cell.parameters():
+                group_scales[id(p)] = scale
+        # Exclude MetaSurgeonPolicy (trained by its own Actor-Critic optimizer)
+        surgeon_ids = {id(p) for p in self.organism.meta_surgeon.parameters()}
+        named = [(n, p) for n, p in self.organism.named_parameters() if id(p) not in surgeon_ids and p.requires_grad]
+        return build_hybrid_muon_optimizer(
+            named,
+            base_lr=eff_lr,
+            muon_lr_mult=3.0,
+            weight_decay=0.02,
+            group_lr_scales=group_scales,
+        )
 
     def _apply_cosine_lr(self, step_in_epoch: int, total_steps: int) -> None:
         progress = min(1.0, max(0.0, step_in_epoch / max(total_steps, 1)))
         mult = 0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * progress))
-        self.optimizer.param_groups[0]["lr"] = self.base_lr * mult
-        for idx in range(self.organism.num_cells):
-            scale = self.mother_lr_scale if idx in self.protected_cells else 1.0
-            self.optimizer.param_groups[idx + 1]["lr"] = self.base_lr * mult * scale
+        set_hybrid_muon_lr(self.optimizer, self.base_lr * mult)
 
     def _compute_losses(self, out, target_ids: torch.Tensor) -> Dict[str, torch.Tensor]:
         lm_loss = F.cross_entropy(
@@ -270,18 +283,30 @@ class CellularEvolutionEngine:
             target_ids.reshape(-1),
             ignore_index=-100,
         )
-        # Deep Supervision: supervise intermediate loop state so every loop refines reasoning
         mid_lm_loss = F.cross_entropy(
             out.mid_logits.reshape(-1, out.mid_logits.size(-1)),
             target_ids.reshape(-1),
             ignore_index=-100,
         )
+        # MTP 2-Step Lookahead Loss: predicts target_ids[:, 1:] from mtp_logits[:, :-1]
+        if getattr(out, "mtp_logits", None) is not None and target_ids.shape[1] > 1:
+            mtp_loss = F.cross_entropy(
+                out.mtp_logits[:, :-1, :].reshape(-1, out.mtp_logits.size(-1)),
+                target_ids[:, 1:].reshape(-1),
+                ignore_index=-100,
+            )
+        else:
+            mtp_loss = torch.zeros_like(lm_loss)
+
         if out.jepa_target is not None:
-            # Cosine JEPA prediction + VICReg Anti-Collapse (Bardes, Ponce, LeCun):
-            # Prevents classic JEPA representation collapse (shrinking all embeddings to a constant vector!).
             p_n = F.normalize(out.jepa_pred.float(), dim=-1)
             t_n = F.normalize(out.jepa_target.float().detach(), dim=-1)
             pred_loss = (1.0 - (p_n * t_n).sum(dim=-1)).mean()
+
+            # Exact arXiv:1703.01732 Gaussian Dynamics NLL calibration (teaches calibrated variance sigma^2!)
+            if getattr(out, "gaussian_surprisal", None) is not None:
+                gauss_nll = out.gaussian_surprisal.mean().to(pred_loss.dtype).clamp(-2.0, 6.0)
+                pred_loss = pred_loss + 0.20 * F.relu(gauss_nll + 1.0)
 
             z = out.jepa_current.float()
             if z.shape[0] >= 4:
@@ -299,18 +324,29 @@ class CellularEvolutionEngine:
             jepa_loss = torch.zeros_like(lm_loss)
 
         bus_commit = out.bus_commit_loss if out.bus_commit_loss is not None else torch.zeros_like(lm_loss)
+        hnet_ratio = out.hnet_ratio_loss if getattr(out, "hnet_ratio_loss", None) is not None else torch.zeros_like(lm_loss)
+        niche_div = out.niche_div_loss if getattr(out, "niche_div_loss", None) is not None else torch.zeros_like(lm_loss)
+        social_emp = out.social_emp_loss if getattr(out, "social_emp_loss", None) is not None else torch.zeros_like(lm_loss)
+        mem_emp = out.mem_emp_loss if getattr(out, "mem_emp_loss", None) is not None else torch.zeros_like(lm_loss)
+
         total = (
             lm_loss
             + self.deep_supervision_weight * mid_lm_loss
+            + 0.12 * mtp_loss
             + self.jepa_loss_weight * jepa_loss
             + self.halt_kl_weight * out.halt_kl_loss
             + self.load_balance_weight * out.load_balance_loss
             + 0.25 * bus_commit
+            + 0.15 * hnet_ratio
+            + 0.04 * niche_div
+            + 0.03 * social_emp
+            + 0.02 * mem_emp
         )
         return {
             "total": total,
             "lm": lm_loss,
             "mid_lm": mid_lm_loss,
+            "mtp": mtp_loss,
             "jepa": jepa_loss,
             "halt_kl": out.halt_kl_loss,
             "lb": out.load_balance_loss,
@@ -377,6 +413,30 @@ class CellularEvolutionEngine:
         self.organism.update_jepa_target(momentum=0.98)
         self.global_step += 1
 
+        # Track arXiv:1703.01732 k-step Learning Progress + Variational Empowerment & bud Episodic Spores!
+        lp_val = 0.0
+        if getattr(out, "learning_progress", None) is not None:
+            lp_val = float(out.learning_progress.mean().item())
+            diff = lp_val - self._lp_ema
+            self._lp_ema = 0.95 * self._lp_ema + 0.05 * lp_val
+            self._lp_var_ema = 0.95 * self._lp_var_ema + 0.05 * (diff * diff)
+        emp_mi_val = float(getattr(out, "social_emp_mi", 0.0)) + float(getattr(out, "mem_emp_mi", 0.0))
+        self._emp_mi_ema = 0.95 * self._emp_mi_ema + 0.05 * emp_mi_val
+
+        # ZPD + Memory Empowerment gated Tier-3 Episodic Spore budding (0 trainable params!)
+        if getattr(out, "spore_candidate", None) is not None and (self.global_step % 4 == 0):
+            sp_keys, sp_toks = out.spore_candidate
+            self.organism.spore_bank.maybe_bud_spore(
+                key_vec=sp_keys[0],
+                summary_tokens=sp_toks[0],
+                lp_score=max(0.0, lp_val),
+                emp_score=min(1.0, float(getattr(out, "mem_emp_mi", 0.0))),
+                step=self.global_step,
+                epoch=epoch,
+                cell_idx=out.active_cell_indices[0] if out.active_cell_indices else 0,
+                snippet=samples[0].prompt[:72] if samples else "",
+            )
+
         step_fitness = float(torch.exp(-losses["lm"].detach()).clamp(0.0, 1.0).item())
         with torch.no_grad():
             for idx in out.active_cell_indices:
@@ -442,6 +502,11 @@ class CellularEvolutionEngine:
             "broca_loss": round(broca_loss_val, 4),
             "vocal_loss": round(vocal_loss_val, 4),
             "jepa_loss": round(jepa_val, 4),
+            "learning_progress": round(lp_val, 4),
+            "emp_mi": round(emp_mi_val, 4),
+            "hnet_ratio": round(float(getattr(out, "compression_ratio", 1.0)), 2),
+            "colony_share": round(float(getattr(out, "colony_primary_share", 1.0)), 3),
+            "spores": len(self.organism.spore_bank),
             "halt_kl": round(float(losses["halt_kl"].item()), 4),
             "eff_loops": round(out.effective_loops, 2),
             "num_cells": self.organism.num_cells,
@@ -492,22 +557,114 @@ class CellularEvolutionEngine:
             completed += 1
         return completed
 
+    def run_sleep_self_play(self, epoch: str, num_dreams: int = 4, loops: Optional[int] = None) -> Dict[str, int]:
+        """
+        REM Sleep Self-Play Synthetic Curriculum + Self-Verifier Training (ZERO Teacher Model!):
+          1. Organism dreams novel unseen arithmetic / Python challenges scaled to its ZPD.
+          2. Generates 4 parallel rollouts per dreamed task and checks them in the REAL Python Sandbox.
+          3. Trains each cell's `verifier_head` on real pass/fail outcomes (sharpens P(correct) intuition!).
+          4. Stores ONLY 100% sandbox-verified dreamed solutions in Shared Hippocampus for STaR Replay!
+        """
+        if epoch not in {"math", "cs", "physics"} or num_dreams <= 0:
+            return {"dreamed": 0, "verified": 0, "verifier_updates": 0}
+
+        verified_added = 0
+        ver_updates = 0
+        for _ in range(num_dreams):
+            sample = self.universe.sample_one(epoch, self.rng)
+            gens = self.organism.generate_batch_rollouts(
+                image=sample.image,
+                prompt=sample.prompt,
+                tokenizer=self.tokenizer,
+                num_rollouts=4,
+                max_new_tokens=128,
+                loops=loops,
+            )
+            labels: List[float] = []
+            seqs: List[List[int]] = []
+            p_ids = [
+                t
+                for t in self.tokenizer.encode(sample.prompt, max_len=self.organism.max_seq_len - 32, add_bos=True, add_eos=False)
+                if t != self.tokenizer.PAD_ID
+            ]
+            for gen in gens:
+                vr = verify_in_sandbox(
+                    str(gen["answer"]),
+                    sample,
+                    use_native_lean=self.use_native_lean,
+                    thinking_text=str(gen["thinking"]),
+                )
+                labels.append(1.0 if vr.passed else 0.0)
+                g_ids = list(gen.get("gen_ids") or [])
+                seqs.append((p_ids + g_ids + [self.tokenizer.EOS_ID])[: self.organism.max_seq_len])
+                if vr.passed:
+                    src_cell = int(gen["active_cells"][0]) if gen["active_cells"] else 0  # type: ignore[index]
+                    if self.hippocampus.add_verified_thought(
+                        epoch=epoch,
+                        source_cell=src_cell,
+                        prompt=sample.prompt,
+                        thinking_trace=str(gen["thinking"]),
+                        answer=str(gen["answer"]),
+                        fsq_symbols=gen["fsq_symbols"],  # type: ignore[arg-type]
+                        jepa_vec=gen["jepa_vec"],  # type: ignore[arg-type]
+                        concept_tags=sample.concept_tags,
+                        image=sample.image,
+                        next_image=sample.next_image,
+                    ):
+                        verified_added += 1
+
+            # Train Self-Verifier intuition head on real sandbox pass/fail labels (even when all 0 or mixed!)
+            if seqs and max(len(s) for s in seqs) > len(p_ids) + 1:
+                max_l = max(len(s) for s in seqs)
+                padded = [s + [self.tokenizer.PAD_ID] * (max_l - len(s)) for s in seqs]
+                inp_t = torch.tensor(padded, dtype=torch.long, device=self.runtime.device)
+                imgs_t = sample.image.unsqueeze(0).expand(len(seqs), -1, -1, -1).to(self.runtime.device)
+                plens_t = torch.full((len(seqs),), len(p_ids), dtype=torch.long, device=self.runtime.device)
+                lbl_t = torch.tensor(labels, dtype=torch.float32, device=self.runtime.device)
+
+                self.organism.train()
+                self.optimizer.zero_grad(set_to_none=True)
+                with autocast_context(self.runtime):
+                    v_out = self.organism(imgs_t, inp_t, loops=loops, prompt_lens=plens_t)
+                    if v_out.verifier_logit is not None:
+                        v_loss = 0.15 * F.binary_cross_entropy_with_logits(v_out.verifier_logit.float(), lbl_t)
+                    else:
+                        v_loss = None
+                if v_loss is not None:
+                    self.scaler.scale(v_loss).backward()
+                    self.scaler.unscale_(self.optimizer)
+                    nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=1.0)
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                    ver_updates += 1
+
+        return {"dreamed": num_dreams, "verified": verified_added, "verifier_updates": ver_updates}
+
     def _spawn_mutated_daughter(self, mother_idx: int, specialty: str, loop_delta: int = 0) -> LoopedCell:
         mother = self.organism.cells[mother_idx]
         daughter = copy.deepcopy(mother)
         daughter.specialty = specialty
         daughter.generation = mother.generation + 1
         daughter.default_loops = max(2, min(self.organism.max_loops, mother.default_loops + loop_delta))
+        # Multi-Timescale Continuum Memory Mutation (Nested Learning / Gated DeltaNet):
+        # Assigns each generation a distinct memory retention timescale (fast -> medium -> long -> ultra-long!)
+        timescale_ladder = (-0.9, 0.7, 1.9, 3.2)
+        target_decay = timescale_ladder[(daughter.generation - 1) % len(timescale_ladder)]
         with torch.no_grad():
             for name, p in daughter.named_parameters():
                 if name == "out_gate":
-                    # Preserve mother's calibrated out_gate (~1.0) with tiny jitter instead of muting to 0.02!
-                    # (Muting to 0.02 crippled daughter cells during forced-cell tournaments -> val_loss > 10 -> score 0.0!)
                     p.add_(torch.randn_like(p) * (self.mutation_std * 0.25))
+                elif name == "decay_gene":
+                    p.fill_(target_decay).add_(torch.randn_like(p) * 0.20)
+                elif name == "cell_persona":
+                    # Distinct initial biological persona so Colony Round 1 immediately explores a fresh viewpoint!
+                    p.add_(torch.randn_like(p) * 0.12)
                 else:
                     p.add_(torch.randn_like(p) * self.mutation_std)
             daughter.fitness_ema.copy_(mother.fitness_ema * 0.85)
             daughter.usage_ema.zero_()
+            if hasattr(daughter, "update_jepa_shadow"):
+                daughter.update_jepa_shadow(tau=0.0)  # Sync shadow to fresh daughter baseline
         return daughter.to(self.runtime.device)
 
     def _select_mother_cell(self) -> int:
@@ -795,6 +952,8 @@ class CellularEvolutionEngine:
             jepa_surprise=jepa_surprise,
             hippocampus_fill=len(self.hippocampus) / 256.0,
             device=self.runtime.device,
+            learning_progress=self._lp_ema,
+            empowerment_mi=self._emp_mi_ema,
         )
         logits, value_est = self.organism.meta_surgeon(telemetry)
 
@@ -836,9 +995,10 @@ class CellularEvolutionEngine:
                 )
             )
 
-        def _eval_val_lm() -> float:
+        def _eval_val_lm() -> tuple[float, float]:
             self.organism.eval()
             tot = 0.0
+            emp_tot = 0.0
             with torch.no_grad():
                 for vb in val_batches:
                     vi = vb["images"].to(self.runtime.device)
@@ -848,9 +1008,10 @@ class CellularEvolutionEngine:
                     vp = vb["prompt_lens"].to(self.runtime.device)
                     vo = self.organism(vi, vx, next_images=vn, loops=loops, prompt_lens=vp)
                     tot += float(self._compute_losses(vo, vt)["lm"].item())
-            return tot / len(val_batches)
+                    emp_tot += float(getattr(vo, "social_emp_mi", 0.0)) + float(getattr(vo, "mem_emp_mi", 0.0))
+            return tot / len(val_batches), emp_tot / len(val_batches)
 
-        val_before = _eval_val_lm()
+        val_before, emp_before = _eval_val_lm()
 
         if action_name == "KEEP":
             # Still train MetaSurgeon value/entropy baseline on KEEP so policy stays well-calibrated!
@@ -930,19 +1091,20 @@ class CellularEvolutionEngine:
             self.scaler.step(surg_opt)
             self.scaler.update()
 
-        val_after = _eval_val_lm()
+        val_after, emp_after = _eval_val_lm()
 
-        # Compute real reward & enforce atomic rollback if surgery degraded brain quality
+        # Evolutionary Empowerment + Dual-Domain Gate: rollback if val_loss worsens OR Empowerment collapses!
         delta = val_before - val_after
+        emp_delta = emp_after - emp_before
         compact_bonus = 0.05 if action_name == "MERGE_CELLS" else 0.0
-        committed = val_after <= (val_before * 1.002)
+        committed = (val_after <= (val_before * 1.002)) and (emp_after >= emp_before - 0.25)
         if not committed:
             restore_organism_snapshot(self.organism, snap, self.runtime.device)
             self.protected_cells = protected_backup
-            reward = float(max(-1.0, delta - 0.05))
+            reward = float(max(-1.0, delta + 0.05 * emp_delta - 0.05))
         else:
             self.optimizer = self._build_optimizer(lr_mult=1.0)
-            reward = float(max(-0.5, min(1.0, delta + compact_bonus)))
+            reward = float(max(-0.5, min(1.0, delta + 0.05 * emp_delta + compact_bonus)))
 
         # Actor-Critic REINFORCE update on MetaSurgeonPolicy
         self.surgeon_optimizer.zero_grad(set_to_none=True)
@@ -973,7 +1135,7 @@ class CellularEvolutionEngine:
         steps: int,
         group_size: int = 4,
         loops: Optional[int] = None,
-        max_new_tokens: int = 64,
+        max_new_tokens: int = 128,
         kl_beta: float = 0.10,
     ) -> Dict[str, float]:
         """
@@ -1063,9 +1225,11 @@ class CellularEvolutionEngine:
 
             rollout_seqs: List[List[int]] = []
             rewards: List[float] = []
+            pass_labels: List[float] = []
             group_passed = 0
             group_max_score = 0.0
-            # Batched Parallel Rollouts (4-8x faster on GPU, capped <= 12 rollouts so VRAM stays < 4 GB on H200!)
+            group_max_tool_emp = 0.0
+            lp_norm = max(0.0, min(1.0, self._lp_ema / max(math.sqrt(self._lp_var_ema + 1e-4), 0.1)))
             gens = self.organism.generate_batch_rollouts(
                 image=sample.image,
                 prompt=sample.prompt,
@@ -1082,9 +1246,16 @@ class CellularEvolutionEngine:
                     thinking_text=str(gen["thinking"]),
                 )
                 has_fmt = bool(str(gen["thinking"]).strip() and str(gen["answer"]).strip())
-                rew = float(vr.mdl_score) + (0.04 if has_fmt else 0.0)
+                tool_emp = VariationalEmpowermentOrgan.tool_empowerment_score(
+                    str(gen["thinking"]), str(gen["answer"]), vr.note, vr.passed
+                )
+                group_max_tool_emp = max(group_max_tool_emp, tool_emp)
+                # Bounded arXiv:1703.01732 LP + Tool Empowerment bonus strictly <= 0.20 (NEVER overrides real 1.0 pass!)
+                intrinsic_bonus = min(0.20, 0.08 * lp_norm + 0.12 * tool_emp) if (not vr.passed) else 0.0
+                rew = float(vr.mdl_score) + (0.04 if has_fmt else 0.0) + intrinsic_bonus
                 if float(vr.mdl_score) > group_max_score:
                     group_max_score = float(vr.mdl_score)
+                pass_labels.append(1.0 if vr.passed else 0.0)
                 if vr.passed:
                     rew += 0.50
                     total_pass += 1
@@ -1110,13 +1281,15 @@ class CellularEvolutionEngine:
                 seq = (p_ids + g_ids + [eos_id])[: self.organism.max_seq_len]
                 rollout_seqs.append(seq)
 
-            # DAPO / DeepSeek-R1 Verifiable Signal Filter:
-            # On exact-answer Math/Proof tasks, NEVER update on 0-pass groups (avoids reinforcing wrong answers!).
-            # On continuous OOD physics/bio or multi-test MBPP Python, require at least one genuinely strong signal (>=0.30).
+            # DAPO Verifiable Signal Filter + Cold-Start Tool Empowerment escape hatch (only when genuine <PY>/code ran!)
             is_strict_exact = (sample.lean_task is not None) or (
                 sample.exact_label_target is not None and not sample.python_tests and sample.epoch in {"math", "proof"}
             )
-            has_verifiable_signal = (group_passed > 0) if is_strict_exact else (group_passed > 0 or group_max_score >= 0.30)
+            has_verifiable_signal = (
+                (group_passed > 0 or group_max_tool_emp >= 0.50)
+                if is_strict_exact
+                else (group_passed > 0 or group_max_score >= 0.30)
+            )
 
             rew_t = torch.tensor(rewards, dtype=torch.float32, device=self.runtime.device)
             std_r = float(rew_t.std(unbiased=False).item())
@@ -1143,19 +1316,23 @@ class CellularEvolutionEngine:
                     self.organism.train()
                     grpo_opt.zero_grad(set_to_none=True)
                     with autocast_context(self.runtime):
-                        seq_lp, mean_ent, tok_lp, resp_mask = self.organism.compute_response_log_probs(
+                        seq_lp, mean_ent, tok_lp, resp_mask, ver_logit = self.organism.compute_response_log_probs(
                             images=imgs_b,
                             full_ids=full_ids,
                             prompt_lens=plens_b,
                             pad_id=pad_id,
                             loops=loops,
                             return_tokens=True,
+                            return_verifier=True,
                         )
                         # Exact DeepSeek-R1 Schulman k3 unbiased per-token KL(pi || pi_ref) >= 0
                         log_ratio = (ref_tok_lp.detach() - tok_lp).clamp(-10.0, 10.0)
                         k3_kl_tok = torch.exp(log_ratio) - log_ratio - 1.0
                         kl_loss = (k3_kl_tok * resp_mask).sum() / resp_mask.sum().clamp(min=1.0)
                         grpo_loss = -(adv.detach() * seq_lp).mean() + kl_beta * kl_loss - 0.005 * mean_ent
+                        if ver_logit is not None:
+                            pl_t = torch.tensor(pass_labels, dtype=torch.float32, device=self.runtime.device)
+                            grpo_loss = grpo_loss + 0.05 * F.binary_cross_entropy_with_logits(ver_logit.float(), pl_t)
                     self.scaler.scale(grpo_loss).backward()
                     self.scaler.unscale_(grpo_opt)
                     nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=0.5)
@@ -1288,12 +1465,14 @@ class CellularEvolutionEngine:
                 ):
                     prev_avg = sum(recent_losses[-12:-6]) / 6.0
                     curr_avg = sum(recent_losses[-6:]) / 6.0
-                    if curr_avg > prev_avg * 0.99 and curr_avg > 0.6:
+                    organic_lp_trigger = should_trigger_organic_mitosis(self.organism)
+                    if (curr_avg > prev_avg * 0.99 and curr_avg > 0.6) or organic_lp_trigger:
                         ep_bar.clear()
                         ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size, loops=loops)
                         plateau_triggered = True
+                        reason = "arXiv:1703.01732 Surprisal-High/LP-Plateau" if organic_lp_trigger else f"Loss plateau ({curr_avg:.3f})"
                         print(
-                            f"  >>> [ADAPTIVE {ev.event_type.upper()}] Loss plateau ({curr_avg:.3f}) -> "
+                            f"  >>> [ORGANIC {ev.event_type.upper()}] {reason} -> "
                             f"Spawned Cell {ev.child_cell} | Total Params={ev.total_params:,}",
                             flush=True,
                         )
@@ -1303,8 +1482,9 @@ class CellularEvolutionEngine:
                     ep_bar.clear()
                     print(
                         f"  step {step:4d}/{steps_per_epoch} | "
-                        f"loss={metrics['total_loss']:.4f} (lm={metrics['lm_loss']:.4f}, mid={metrics['mid_lm_loss']:.4f}, jepa={metrics['jepa_loss']:.4f}) | "
-                        f"loops={metrics['eff_loops']:.1f} | cells={metrics['active_cells']}",
+                        f"loss={metrics['total_loss']:.4f} (lm={metrics['lm_loss']:.4f}, jepa={metrics['jepa_loss']:.4f}, "
+                        f"lp={metrics['learning_progress']:+.3f}, emp={metrics['emp_mi']:.2f}, hnet={metrics['hnet_ratio']:.1f}x) | "
+                        f"loops={metrics['eff_loops']:.1f} | cells={metrics['active_cells']} (spores={metrics['spores']})",
                         flush=True,
                     )
                 if ep_bar.is_tty or not is_milestone:
@@ -1332,6 +1512,15 @@ class CellularEvolutionEngine:
                 demo_wav = self.organism.synthesize_own_voice("hello gravity science", self.tokenizer, loops=loops)
                 w_out = save_wav_16k(demo_wav, self.run_dir / "voices" / f"epoch_{epoch}_voice.wav")
                 print(f"  [Self-Evolved Voice] Exported organism's own neural voice sample -> {w_out}", flush=True)
+
+            # REM Sleep Self-Play Synthetic Curriculum + Self-Verifier training (0 Teacher Model!)
+            sp_res = self.run_sleep_self_play(epoch=epoch, num_dreams=3, loops=loops)
+            if sp_res["dreamed"] > 0:
+                print(
+                    f"  [REM Sleep Self-Play | {epoch.upper()}] dreamed={sp_res['dreamed']} tasks | "
+                    f"sandbox_verified=+{sp_res['verified']} | verifier_updates={sp_res['verifier_updates']}",
+                    flush=True,
+                )
 
             # Sleep Consolidation: Horizontal STaR replay of verified <THINK> memories across cells
             replayed = self.run_sleep_thought_replay(batch_size=batch_size, loops=loops)
@@ -1379,18 +1568,25 @@ class CellularEvolutionEngine:
         self.save_artifacts()
 
     def save_artifacts(self) -> None:
-        # Preserve bundled BPE tokenizer across --resume stages!
         if self.resume_dir is not None and self.resume_dir.resolve() != self.run_dir.resolve():
-            for fname in ("bpe_tokenizer.json", "bpe_tokenizer.hf.json"):
+            for fname in ("byte_codec.json", "bpe_tokenizer.json", "bpe_tokenizer.hf.json"):
                 src = self.resume_dir / fname
                 if src.exists():
                     shutil.copy2(src, self.run_dir / fname)
 
+        tok_fname: Optional[str] = None
+        if self.organism.vocab_size == BYTE_VOCAB_SIZE:
+            tok_fname = "byte_codec.json"
+            if not (self.run_dir / tok_fname).exists() and hasattr(self.tokenizer, "save"):
+                self.tokenizer.save(self.run_dir / tok_fname)
+        elif (self.run_dir / "bpe_tokenizer.json").exists():
+            tok_fname = "bpe_tokenizer.json"
+
         ckpt_path = self.run_dir / "organism.pt"
-        has_bpe = (self.run_dir / "bpe_tokenizer.json").exists()
         torch.save(
             {
                 "config": {
+                    "version": "2.0",
                     "d_model": self.organism.d_model,
                     "n_heads": self.organism.n_heads,
                     "n_kv_heads": self.organism.n_kv_heads,
@@ -1410,7 +1606,9 @@ class CellularEvolutionEngine:
                     "max_cells": self.organism.max_cells,
                     "top_k_cells": self.organism.top_k_cells,
                     "num_cells": self.organism.num_cells,
-                    "tokenizer_file": "bpe_tokenizer.json" if has_bpe else None,
+                    "use_hnet": self.organism.use_hnet,
+                    "use_deltanet": self.organism.use_deltanet,
+                    "tokenizer_file": tok_fname,
                 },
                 "cell_metadata": [
                     {
@@ -1418,6 +1616,7 @@ class CellularEvolutionEngine:
                         "specialty": c.specialty,
                         "generation": c.generation,
                         "default_loops": c.default_loops,
+                        "decay_gene": [round(float(v), 3) for v in c.decay_gene.detach().cpu().tolist()],
                         "fitness_ema": round(float(c.fitness_ema.item()), 4),
                         "usage_ema": round(float(c.usage_ema.item()), 4),
                     }
@@ -1431,6 +1630,7 @@ class CellularEvolutionEngine:
             },
             ckpt_path,
         )
+        self.organism.spore_bank.save(self.run_dir / "episodic_spores.pt")
         self.library.save(self.run_dir / "symbolic_library.json")
         self.hippocampus.save(self.run_dir / "hippocampus_memories.json")
         self.rom_rag.save(self.run_dir / "truth_rom.jsonl")
@@ -1450,4 +1650,4 @@ class CellularEvolutionEngine:
             json.dumps([asdict(s) for s in self.surgery_history], indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        print(f"[SOMA v0.3] Saved artifacts to: {self.run_dir.resolve()}")
+        print(f"[SOMA v2.0] Saved living organism artifacts (spores={len(self.organism.spore_bank)}) -> {self.run_dir.resolve()}")

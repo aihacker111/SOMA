@@ -1,7 +1,9 @@
-# SOMA v1.0 Optimal Artificial Life Configuration (<= 5M Hard Cap!)
-#   - d_model=192 + GQA (6Q/2KV) + 1L Sensory Prelude + 1L Motor Coda + 2L LoopedCell
-#   - Starts at 1 cell (~1.99M) -> self-evolves to 5 specialist cells (~4.98M <= 5,000,000!)
-#   - 16 loops x 2 blocks + Prelude + Coda = 34 effective layers (or 24 loops = 50 layers!)
+# SOMA v2.0 True Living Organism Configuration (<= 5,000,000 Hard Cap, ZERO BPE!)
+#   - Tokenizer-Free Raw UTF-8 Byte Codec (280 raw symbols) + H-Net Dynamic Byte-Chunking (~4x compression!)
+#   - 3-Tier Infinite Memory: Local FlashAttention + Exact Chunkwise Gated DeltaNet + Unbounded Episodic Spores
+#   - Colony Global Workspace (parallel debate + per-token quorum) + Compositional PQ Visual Script (1M+ glyphs!)
+#   - Intrinsic Motivation Trinity: Gaussian Surprisal + k-step Learning Progress (1703.01732) + Empowerment
+#   - 1 stem cell (~1.72M) -> self-evolves to 5 multi-timescale specialist cells (~4.70M <= 5,000,000!)
 model:
   d_model: 192
   n_heads: 6
@@ -12,17 +14,20 @@ model:
   coda_layers: 1
   engram_buckets: 3584
   engram_dim: 32
-  jepa_hidden: 160
-  vocab_size: 128
-  max_seq_len: 384         # Full room for <MEM>/<CALC> + <THINK>...</THINK><ANS>...</ANS> (0 extra params!)
+  jepa_hidden: 144
+  vocab_size: 280          # 256 raw UTF-8 bytes + 24 biological tags (ZERO BPE!)
+  max_seq_len: 512         # Per-chunk local byte window (infinite total length via Gated DeltaNet + Spores!)
+  use_hnet: true
+  use_deltanet: true
+  hnet_target_ratio: 4.0
   image_size: 32
   image_channels: 3
   default_loops: 16
   max_loops: 64
-  max_cells: 5             # Optimal 5 specialist cells (Language, Math, Proof, Science, CS) <= 5M params!
+  max_cells: 5             # 5 multi-timescale specialist cells (~4.70M <= 5,000,000 hard cap!)
   top_k_cells: 2
   fsq_levels: [4, 4, 4]
-  msg_len: 4
+  msg_len: 8
 
 evolution:
   epochs: ["language", "math", "proof", "physics", "biology", "cs"]
@@ -43,7 +48,7 @@ evolution:
   use_native_lean: false
 
 runtime:
-  device: "auto"           # "cuda", "cpu", "mps", or "auto"
+  device: "auto"
   amp: false
   seed: 42
-  run_dir: "runs/default"
+  run_dir: "runs/soma_v2"

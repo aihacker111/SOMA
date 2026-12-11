@@ -232,8 +232,15 @@ class EvoBPETokenizer:
         return tok
 
 
-def load_any_tokenizer(tokenizer_path: Optional[Path], vocab_size: int = 128):
-    """Load saved BPE tokenizer if present, otherwise return compact 128-token SymbolTokenizer."""
+def load_any_tokenizer(tokenizer_path: Optional[Path], vocab_size: int = 280):
+    """Load RawByteCodec (SOMA v2.0 default), legacy BPE tokenizer, or compact SymbolTokenizer."""
+    from .byte_codec import BYTE_VOCAB_SIZE, RawByteCodec
+
     if tokenizer_path is not None and tokenizer_path.exists():
+        meta = json.loads(tokenizer_path.read_text(encoding="utf-8"))
+        if str(meta.get("backend", "")) == "raw_utf8_byte":
+            return RawByteCodec.load(tokenizer_path)
         return EvoBPETokenizer.load(tokenizer_path)
+    if int(vocab_size) == BYTE_VOCAB_SIZE:
+        return RawByteCodec(vocab_size=BYTE_VOCAB_SIZE)
     return SymbolTokenizer(vocab_size=128)

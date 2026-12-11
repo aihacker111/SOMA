@@ -131,7 +131,8 @@ def score_choice_logprob(
             plens = torch.tensor([len(ctx_ids)], dtype=torch.long, device=runtime.device)
             logits = organism.forward(images=img_t, input_ids=inp, loops=loops, prompt_lens=plens).logits
         else:
-            logits, _, _, _ = organism.forward_text_only(inp, loops=loops)
+            ft_out = organism.forward_text_only(inp, loops=loops)
+            logits = ft_out.logits if hasattr(ft_out, "logits") else ft_out[0]
     log_probs = F.log_softmax(logits.float(), dim=-1)  # (1, L-1, V)
 
     start_pos = len(ctx_ids) - 1

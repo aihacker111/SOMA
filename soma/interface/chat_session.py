@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from soma.core.byte_codec import BYTE_VOCAB_SIZE
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
 from soma.core.surgeon import apply_redo_neuron_surgery, measure_dormant_swiglu_ratio
@@ -30,6 +31,7 @@ from soma.env.sandbox import try_eval_user_math
 from soma.memory.evolving_lexicon import HebbianEvolvingLexicon
 from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
+from soma.memory.spores import EpisodicSporeBank
 from soma.memory.translator import CellularLanguageTranslator
 from soma.modalities.io import (
     capture_screen_tensor,
@@ -186,7 +188,11 @@ class InteractiveTerminalMind:
         print(f"  Device      : {self.runtime.description}")
         print(f"  Brain       : {stats['num_cells']} cell(s) | {stats['organism_total']:,} params (Engram RAM={stats['engram_ram']:,}) | loops={self.loops}")
         em_vocab = getattr(self.organism.fsq_bus, "num_active_symbols", self.organism.fsq_bus.vocab_size)
-        print(f"  Memory      : Hippocampus={len(self.hippocampus)} | Mini-RAG ROM={len(self.rom_rag)} facts | Lexicon={len(self.lexicon)} | Emergent Script={em_vocab} glyphs")
+        n_spores = len(getattr(self.organism, "spore_bank", []))
+        print(
+            f"  Memory      : Spores={n_spores} | Hippocampus={len(self.hippocampus)} | Mini-RAG ROM={len(self.rom_rag)} facts | "
+            f"Lexicon={len(self.lexicon)} | Emergent Script={em_vocab:,} glyphs"
+        )
         samp_desc = (
             "AUTO (self-regulated Entropy + Min-P — adapts to brain confidence!)"
             if self.temperature is None
@@ -296,9 +302,18 @@ class InteractiveTerminalMind:
 
     def save_state(self) -> None:
         ckpt_path = self.run_dir / "organism.pt"
+        tok_file = None
+        if self.organism.vocab_size == BYTE_VOCAB_SIZE:
+            tok_file = "byte_codec.json"
+            if not (self.run_dir / tok_file).exists() and hasattr(self.tokenizer, "save"):
+                self.tokenizer.save(self.run_dir / tok_file)
+        elif (self.run_dir / "bpe_tokenizer.json").exists():
+            tok_file = "bpe_tokenizer.json"
+
         torch.save(
             {
                 "config": {
+                    "version": "2.0",
                     "d_model": self.organism.d_model,
                     "n_heads": self.organism.n_heads,
                     "n_kv_heads": self.organism.n_kv_heads,
@@ -318,7 +333,9 @@ class InteractiveTerminalMind:
                     "max_cells": self.organism.max_cells,
                     "top_k_cells": self.organism.top_k_cells,
                     "num_cells": self.organism.num_cells,
-                    "tokenizer_file": "bpe_tokenizer.json" if (self.run_dir / "bpe_tokenizer.json").exists() else None,
+                    "use_hnet": self.organism.use_hnet,
+                    "use_deltanet": self.organism.use_deltanet,
+                    "tokenizer_file": tok_file,
                 },
                 "cell_metadata": [
                     {
@@ -326,6 +343,7 @@ class InteractiveTerminalMind:
                         "specialty": c.specialty,
                         "generation": c.generation,
                         "default_loops": c.default_loops,
+                        "decay_gene": [round(float(v), 3) for v in c.decay_gene.detach().cpu().tolist()],
                         "fitness_ema": round(float(c.fitness_ema.item()), 4),
                         "usage_ema": round(float(c.usage_ema.item()), 4),
                     }
@@ -339,6 +357,8 @@ class InteractiveTerminalMind:
             },
             ckpt_path,
         )
+        if hasattr(self.organism, "spore_bank"):
+            self.organism.spore_bank.save(self.run_dir / "episodic_spores.pt")
         self.hippocampus.save(self.run_dir / "hippocampus_memories.json")
         self.rom_rag.save(self.run_dir / "truth_rom.jsonl")
         self.lexicon.save(self.run_dir / "learned_lexicon.json")
@@ -615,22 +635,28 @@ class InteractiveTerminalMind:
             bus = self.organism.fsq_bus
             if hasattr(bus, "symbol_to_glyph_and_phonetic"):
                 n_act = bus.num_active_symbols
-                print(
-                    f"\n  {_ANSI_MAGENTA}[SOMA Self-Drawn Emergent Alphabet (Rosetta Stone) — "
-                    f"{n_act} active glyph(s) / max {bus.max_vocab}]{_ANSI_RESET}"
-                )
-                usage = bus.symbol_usage_ema[:n_act].detach().cpu().tolist()
-                ranked = sorted(range(n_act), key=lambda i: usage[i], reverse=True)
-                for sid in ranked[:32]:
-                    g, ph = bus.symbol_to_glyph_and_phonetic(sid)
-                    gloss = self.translator.get_symbol_gloss(sid)
-                    bar = "█" * max(1, int(min(usage[sid] * 40.0, 10)))
+                rads = getattr(bus, "active_radicals_list", None)
+                if rads is not None:
                     print(
-                        f"    #{sid:03d}  {_ANSI_MAGENTA}{g:<3}{_ANSI_RESET}  ({ph:<6})  "
-                        f"{_ANSI_CYAN}{gloss:<28}{_ANSI_RESET}  usage={usage[sid]:.3f} {bar}"
+                        f"\n  {_ANSI_MAGENTA}[SOMA v2.0 Compositional Visual Emergent Script — "
+                        f"radicals={rads} -> {n_act:,} active compositional glyphs / max {bus.vocab_size:,}]{_ANSI_RESET}"
                     )
-                if n_act > 32:
-                    print(f"    ... and {n_act - 32} more self-drawn symbols.")
+                    obs = getattr(bus, "_observed_glyph_counts", {})
+                    top_items = obs.most_common(24) if obs else self.translator.symbol_counts.most_common(24)
+                    if not top_items:
+                        top_items = [(i * 32 * 32, 0) for i in range(min(rads[0], 8))]
+                    for sid, cnt in top_items:
+                        g, ph = bus.symbol_to_glyph_and_phonetic(sid)
+                        gloss = self.translator.get_symbol_gloss(sid)
+                        rt = bus.unpack_radicals(sid)
+                        print(
+                            f"    [{rt[0]:02d}.{rt[1]:02d}.{rt[2]:02d}.{rt[3]:02d}]  {_ANSI_MAGENTA}{g:<3}{_ANSI_RESET}  "
+                            f"({ph:<6})  {_ANSI_CYAN}{gloss:<28}{_ANSI_RESET}  seen={cnt}x"
+                        )
+                else:
+                    print(
+                        f"\n  {_ANSI_MAGENTA}[SOMA Self-Drawn Emergent Alphabet — {n_act} active glyph(s)]{_ANSI_RESET}"
+                    )
                 if hasattr(bus, "export_alphabet_svg"):
                     svg_p = bus.export_alphabet_svg(self.run_dir / "emergent_alphabet.svg", translator=self.translator)
                     print(f"  [Rosetta SVG] Exported full calligraphic glyph chart -> {svg_p.resolve()}")
@@ -686,11 +712,19 @@ class InteractiveTerminalMind:
 
         if cmd == "/status":
             stats = self.organism.parameter_breakdown()
-            print(f"\n  [Status] Cells={stats['num_cells']} | Params={stats['organism_total']:,} (Engram RAM={stats['engram_ram']:,}) | Hippocampus={len(self.hippocampus)} | ROM={len(self.rom_rag)}")
+            n_sp = len(getattr(self.organism, "spore_bank", []))
+            print(
+                f"\n  [Status] Cells={stats['num_cells']} | Params={stats['organism_total']:,} (Engram RAM={stats['engram_ram']:,}) | "
+                f"Spores={n_sp} | Hippocampus={len(self.hippocampus)} | ROM={len(self.rom_rag)}"
+            )
             print(f"  [Homeostasis] {self.state.feeling_label()} | Energy={self.state.energy:.2f} | Curiosity={self.state.curiosity:.2f} | Comfort={self.state.comfort:.2f}")
             print(f"  [Vision] {self.current_image_desc} | [Neural Voice] {'ON' if self.voice_enabled else 'OFF'}")
             for i, c in enumerate(self.organism.cells):
-                print(f"    Cell {i}: specialty={c.specialty:<16} loops={c.default_loops} fitness={c.fitness_ema.item():.4f}")
+                dg = [round(float(v), 2) for v in getattr(c, "decay_gene", torch.zeros(1)).detach().cpu().tolist()]
+                print(
+                    f"    Cell {i}: specialty={c.specialty:<16} loops={c.default_loops} "
+                    f"decay_gene={dg} fitness={c.fitness_ema.item():.4f}"
+                )
             print()
             return True
 

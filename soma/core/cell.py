@@ -1,20 +1,24 @@
-"""Upgraded v0.3 ~426K-parameter Looped Transformer Cell:
-  - Multi-Head Self-Attention with RoPE + QK-Norm (stable across deep loops)
-  - SwiGLU FFN + Pre-RMSNorm + Post-Loop RMSNorm Stabilization (bounded dH)
-  - Gated Multi-Head Cross-Attention directly onto FSQ Discrete Inter-Cellular Language tokens
-  - PonderNet Geometric Halting KL Loss (prevents halt_prob collapse to 0)
-  - Deep Supervision intermediate hidden state + JEPA Latent World Predictor
+"""SOMA v2.0 Evolutionary LoopedCell (~744K params):
+  - Hybrid Local FlashAttention (RoPE + QK-Norm GQA) + Exact Chunkwise Gated DeltaNet (O(1) Infinite Context!)
+  - Multi-Timescale Decay Gene (`decay_gene`) mutated during Mitosis (Continuum Memory System / Nested Learning)
+  - mHC 2-Stream Manifold-Constrained Hyper-Connections (exact Sinkhorn-Knopp Birkhoff polytope, spectral norm <= 1)
+  - Colony Round-Split Execution (Parallel Round 1 -> Bidirectional Global Workspace -> Cross-Attended Round 2)
+  - Per-Token Confidence Head (Colony Quorum Voting) + Self-Verifier Head (P(correct) intuition) + Cell Persona
+  - Gaussian JEPA Dynamics + Non-Trainable EMA k-step Shadow (exact arXiv:1703.01732 Surprisal & Learning Progress!)
+  - PonderNet Geometric Halting KL + Deep Supervision + Huginn Truncated Loop BPTT
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .deltanet import gated_deltanet_chunkwise
 
 
 class RMSNorm(nn.Module):
@@ -44,6 +48,15 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
     return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
 
+def _sinkhorn_knopp_2x2(logits: torch.Tensor, iters: int = 3) -> torch.Tensor:
+    """Project raw 2x2 logits onto the Birkhoff polytope (doubly stochastic matrix, spectral norm <= 1)."""
+    p = torch.exp((logits - logits.max()).clamp(min=-20.0, max=0.0))
+    for _ in range(iters):
+        p = p / p.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        p = p / p.sum(dim=-2, keepdim=True).clamp(min=1e-6)
+    return p
+
+
 class SwiGLU(nn.Module):
     def __init__(self, d_model: int, hidden_dim: int) -> None:
         super().__init__()
@@ -56,14 +69,21 @@ class SwiGLU(nn.Module):
 
 
 class LoopedTransformerBlock(nn.Module):
-    """Grouped-Query Self-Attention (RoPE + QK-Norm) + SwiGLU with Pre-RMSNorm."""
+    """
+    Hybrid Local FlashAttention (RoPE + QK-Norm GQA) + Exact Chunkwise Gated DeltaNet + SwiGLU.
+      - Local branch: sharp positional attention inside the current segment/chunk.
+      - DeltaNet branch: RoPE-free content-addressable infinite-stream memory S_t (O(1) VRAM across T -> infinity!).
+      - Learned per-head `mem_mix_gate` blends short-term precision with infinite long-term memory.
+    """
 
     def __init__(
         self,
-        d_model: int = 128,
-        n_heads: int = 4,
-        mlp_hidden: int = 192,
+        d_model: int = 192,
+        n_heads: int = 6,
+        mlp_hidden: int = 256,
         n_kv_heads: Optional[int] = None,
+        use_deltanet: bool = True,
+        delta_chunk_size: int = 32,
     ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
@@ -76,6 +96,8 @@ class LoopedTransformerBlock(nn.Module):
         self.head_dim = d_model // n_heads
         if self.head_dim % 2 != 0:
             raise ValueError("head_dim must be even for RoPE.")
+        self.use_deltanet = bool(use_deltanet)
+        self.delta_chunk_size = int(delta_chunk_size)
 
         self.norm1 = RMSNorm(d_model)
         qkv_dim = (self.n_heads + 2 * self.n_kv_heads) * self.head_dim
@@ -83,6 +105,16 @@ class LoopedTransformerBlock(nn.Module):
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
         self.proj = nn.Linear(d_model, d_model, bias=False)
+
+        if self.use_deltanet:
+            # Tiny Gated DeltaNet gates (~778 params total per block!): reuses Q, K, V directly!
+            self.alpha_proj = nn.Linear(d_model, self.n_kv_heads, bias=True)
+            self.beta_proj = nn.Linear(d_model, self.n_kv_heads, bias=True)
+            nn.init.normal_(self.alpha_proj.weight, mean=0.0, std=0.02)
+            nn.init.constant_(self.alpha_proj.bias, 2.5)   # sigmoid(2.5) ~= 0.924 long memory retention at init
+            nn.init.normal_(self.beta_proj.weight, mean=0.0, std=0.02)
+            nn.init.constant_(self.beta_proj.bias, -1.0)   # gentle selective surgical write rate at init
+            self.mem_mix_gate = nn.Parameter(torch.full((self.n_heads,), -1.2))  # sigmoid(-1.2) ~= 0.23
 
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, mlp_hidden)
@@ -94,35 +126,68 @@ class LoopedTransformerBlock(nn.Module):
         sin: torch.Tensor,
         attn_mask: Optional[torch.Tensor] = None,
         residual_scale: float = 1.0,
-    ) -> torch.Tensor:
+        delta_state: Optional[torch.Tensor] = None,
+        decay_bias: Optional[torch.Tensor] = None,
+        return_state: bool = False,
+    ):
         bsz, seqlen, dim = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h)
         q_dim = self.n_heads * self.head_dim
         kv_dim = self.n_kv_heads * self.head_dim
-        q, k, v = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
-        q = self.q_norm(q.view(bsz, seqlen, self.n_heads, self.head_dim).transpose(1, 2))
-        k = self.k_norm(k.view(bsz, seqlen, self.n_kv_heads, self.head_dim).transpose(1, 2))
-        v = v.view(bsz, seqlen, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        q_raw, k_raw, v_raw = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
 
-        q = _apply_rope(q, cos, sin)
-        k = _apply_rope(k, cos, sin)
+        q = self.q_norm(q_raw.view(bsz, seqlen, self.n_heads, self.head_dim).transpose(1, 2))
+        k = self.k_norm(k_raw.view(bsz, seqlen, self.n_kv_heads, self.head_dim).transpose(1, 2))
+        v = v_raw.view(bsz, seqlen, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        # 1. Local Sharp Attention Branch (RoPE-positioned FlashAttention-2!)
+        q_rope = _apply_rope(q, cos, sin)
+        k_rope = _apply_rope(k, cos, sin)
         if self.n_rep > 1:
-            k = k.repeat_interleave(self.n_rep, dim=1)
-            v = v.repeat_interleave(self.n_rep, dim=1)
+            k_rep = k_rope.repeat_interleave(self.n_rep, dim=1)
+            v_rep = v.repeat_interleave(self.n_rep, dim=1)
+        else:
+            k_rep, v_rep = k_rope, v
+        attn_local = F.scaled_dot_product_attention(q_rope, k_rep, v_rep, attn_mask=attn_mask, is_causal=(attn_mask is None))
 
-        # When `attn_mask is None` (pure-text causal pretraining), `is_causal=True` unlocks hardware FlashAttention-2!
-        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=(attn_mask is None))
+        # 2. Infinite-Stream Gated DeltaNet Memory Branch (RoPE-free content-addressable O(1) RAM!)
+        next_state: Optional[torch.Tensor] = delta_state
+        if self.use_deltanet:
+            a_logits = self.alpha_proj(h).transpose(1, 2)  # (B, H_kv, T)
+            if decay_bias is not None:
+                a_logits = a_logits + decay_bias.view(1, self.n_kv_heads, 1).to(a_logits.dtype)
+            log_alpha = F.logsigmoid(a_logits)
+            beta = torch.sigmoid(self.beta_proj(h).transpose(1, 2))  # (B, H_kv, T)
+
+            q_mem = F.normalize(q, dim=-1, eps=1e-5)
+            k_mem = F.normalize(k, dim=-1, eps=1e-5)
+            attn_mem, next_state = gated_deltanet_chunkwise(
+                q=q_mem,
+                k=k_mem,
+                v=v,
+                log_alpha=log_alpha,
+                beta=beta,
+                init_state=delta_state,
+                chunk_size=self.delta_chunk_size,
+            )
+            mix = torch.sigmoid(self.mem_mix_gate).view(1, self.n_heads, 1, 1).to(attn_local.dtype)
+            attn_out = (1.0 - mix) * attn_local + mix * attn_mem
+        else:
+            attn_out = attn_local
+
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seqlen, dim)
         x = x + residual_scale * self.proj(attn_out)
         x = x + residual_scale * self.ffn(self.norm2(x))
+        if return_state:
+            return x, next_state
         return x
 
 
 class GatedBusCrossAttention(nn.Module):
-    """Gated GQA Cross-Attention letting a receiving cell selectively attend to emergent bus tokens."""
+    """Gated GQA Cross-Attention letting a cell selectively attend to Global Workspace & Episodic Spores."""
 
-    def __init__(self, d_model: int = 128, n_heads: int = 4, n_kv_heads: Optional[int] = None) -> None:
+    def __init__(self, d_model: int = 192, n_heads: int = 6, n_kv_heads: Optional[int] = None) -> None:
         super().__init__()
         self.n_heads = n_heads
         self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
@@ -162,53 +227,62 @@ class LoopStepTrace:
 
 @dataclass
 class CellOutput:
-    hidden: torch.Tensor          # (B, L, d_model) final output
-    mid_hidden: torch.Tensor      # (B, L, d_model) mid-loop state for Deep Supervision
-    jepa_pred: torch.Tensor       # (B, d_model)
-    halt_kl_loss: torch.Tensor    # scalar PonderNet geometric KL regularization
-    effective_loops: torch.Tensor # 0-d detached tensor (avoids torch.compile .item() graph break!)
-    cell_summary: torch.Tensor    # (B, d_model)
+    hidden: torch.Tensor                              # (B, L, d_model) final output
+    mid_hidden: torch.Tensor                          # (B, L, d_model) mid-loop state for Deep Supervision
+    jepa_pred: torch.Tensor                           # (B, d_model) Gaussian mean prediction
+    halt_kl_loss: torch.Tensor                        # scalar PonderNet geometric KL regularization
+    effective_loops: torch.Tensor                     # 0-d detached tensor (zero torch.compile graph break!)
+    cell_summary: torch.Tensor                        # (B, d_model) causal prefix summary for Global Workspace
     loop_trace: List[LoopStepTrace]
+    jepa_logvar: Optional[torch.Tensor] = None        # (B, d_model) Gaussian log-variance (arXiv:1703.01732)
+    confidence_logits: Optional[torch.Tensor] = None  # (B, L, 1) per-token Colony Quorum confidence c_i(t)
+    verifier_logit: Optional[torch.Tensor] = None     # (B,) Self-Verifier intuition logit
+    streams_out: Optional[torch.Tensor] = None        # (B, 2, L, d_model) mHC 2-stream state for Round 2
+    delta_states: Optional[List[Optional[torch.Tensor]]] = None  # Persistent Gated DeltaNet states per block
+    vis_summary: Optional[torch.Tensor] = None        # (B, d_model) pooled visual input for shadow LP eval
 
 
 class LoopedCell(nn.Module):
     """
-    v0.3 Evolutionary Cell (~426K parameters):
-      - 2 weight-shared Looped Transformer blocks (RoPE + QK-Norm Self-Attention + SwiGLU)
-      - Post-Loop RMSNorm + Residual Damping (keeps state_delta bounded across deep loops)
-      - Gated Multi-Head Cross-Attention onto FSQ discrete inter-cellular language sequence
-      - PonderNet Geometric Halting KL (adaptive compute without halt collapse)
-      - Deep Supervision mid-loop state + JEPA World Predictor + Zero-Init Mitosis Gate
+    SOMA v2.0 Evolutionary Cell (~744K parameters):
+      - 2 weight-shared Hybrid LoopedTransformerBlocks (FlashAttention + Exact Gated DeltaNet)
+      - mHC 2-Stream Manifold-Constrained Hyper-Connections (Birkhoff polytope via Sinkhorn-Knopp)
+      - Multi-Timescale `decay_gene` (mutates fast/medium/long memory timescales across daughter cells!)
+      - Per-Token `confidence_head` + `verifier_head` + `cell_persona` for Colony Global Workspace
+      - Gaussian JEPA Dynamics + non-trainable EMA shadow for exact arXiv:1703.01732 k-step Learning Progress
     """
 
     def __init__(
         self,
-        d_model: int = 128,
-        n_heads: int = 4,
-        mlp_hidden: int = 192,
+        d_model: int = 192,
+        n_heads: int = 6,
+        mlp_hidden: int = 256,
         n_blocks: int = 2,
-        jepa_hidden: int = 160,
+        jepa_hidden: int = 144,
         max_loops: int = 64,
-        default_loops: int = 6,
+        default_loops: int = 16,
         bptt_loops: int = 0,
         halt_prior_p: float = 0.25,
         specialty: str = "stem_root",
         generation: int = 0,
         zero_init_gate: bool = False,
         n_kv_heads: Optional[int] = None,
+        use_deltanet: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
         self.head_dim = d_model // n_heads
+        self.jepa_hidden = jepa_hidden
         self.max_loops = max_loops
         self.default_loops = default_loops
         self.bptt_loops = max(0, int(bptt_loops))
-        self.early_exit_tol: float = 0.0  # >0 enables dynamic inference early-exit when dH converges!
+        self.early_exit_tol: float = 0.0
         self.halt_prior_p = halt_prior_p
         self.specialty = specialty
         self.generation = generation
+        self.use_deltanet = bool(use_deltanet)
 
         self.blocks = nn.ModuleList(
             [
@@ -217,32 +291,56 @@ class LoopedCell(nn.Module):
                     n_heads=n_heads,
                     mlp_hidden=mlp_hidden,
                     n_kv_heads=self.n_kv_heads,
+                    use_deltanet=self.use_deltanet,
                 )
                 for _ in range(n_blocks)
             ]
         )
         self.bus_cross_attn = GatedBusCrossAttention(d_model=d_model, n_heads=n_heads, n_kv_heads=self.n_kv_heads)
-        self.loop_norm = RMSNorm(d_model)  # Stabilizes state norm after every recurrent step
+        self.loop_norm = RMSNorm(d_model)
 
         self.input_inject = nn.Linear(d_model, d_model, bias=False)
         self.inject_norm = RMSNorm(d_model)
-        # Learned per-channel anchor gate (sigmoid(-1.386) ~= 0.20 at init, adapts per cell via Hyper-Connection dynamics)
         self.anchor_gate = nn.Parameter(torch.full((d_model,), -1.386))
         self.loop_step_emb = nn.Embedding(max_loops, d_model)
         nn.init.normal_(self.loop_step_emb.weight, mean=0.0, std=0.02)
 
-        self.jepa_predictor = nn.Sequential(
-            nn.Linear(d_model, jepa_hidden),
-            nn.GELU(),
-            nn.Linear(jepa_hidden, d_model),
-        )
+        # mHC 2-Stream Manifold-Constrained Hyper-Connections (8 params total, spectral norm <= 1!)
+        self.mhc_logits = nn.Parameter(torch.tensor([[2.2, -2.2], [-2.2, 2.2]], dtype=torch.float32))
+        self.mhc_read = nn.Parameter(torch.tensor([0.3, 0.7], dtype=torch.float32))
+        self.mhc_write = nn.Parameter(torch.tensor([-0.6, 1.2], dtype=torch.float32))
+
+        # Biological Identity, Timescale Mutation Gene, Colony Quorum & Self-Verifier Heads (~580 params total!)
+        self.cell_persona = nn.Parameter(torch.randn(d_model) * 0.02)
+        self.decay_gene = nn.Parameter(torch.zeros(self.n_kv_heads))  # Mutated during Mitosis (fast/med/long memory!)
+        self.confidence_head = nn.Linear(d_model, 1)
+        nn.init.zeros_(self.confidence_head.weight)
+        nn.init.zeros_(self.confidence_head.bias)
+        self.verifier_head = nn.Linear(d_model, 1)
+        nn.init.normal_(self.verifier_head.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.verifier_head.bias)
+
+        # Gaussian JEPA World Dynamics (arXiv:1703.01732): predicts mean + 16-group log-variance
+        self._lv_groups = 16 if (d_model % 16 == 0) else 1
+        self.jepa_fc1 = nn.Linear(d_model, jepa_hidden)
+        self.jepa_mean_head = nn.Linear(jepa_hidden, d_model)
+        self.jepa_logvar_head = nn.Linear(jepa_hidden, self._lv_groups)
+        nn.init.zeros_(self.jepa_logvar_head.weight)
+        nn.init.constant_(self.jepa_logvar_head.bias, -0.5)
+
+        # Non-trainable EMA k-step shadow copy for EXACT k-step Learning Progress (0 trainable params!)
+        self.register_buffer("shadow_fc1_w", self.jepa_fc1.weight.detach().clone())
+        self.register_buffer("shadow_fc1_b", self.jepa_fc1.bias.detach().clone())
+        self.register_buffer("shadow_mean_w", self.jepa_mean_head.weight.detach().clone())
+        self.register_buffer("shadow_mean_b", self.jepa_mean_head.bias.detach().clone())
+        self.register_buffer("shadow_lv_w", self.jepa_logvar_head.weight.detach().clone())
+        self.register_buffer("shadow_lv_b", self.jepa_logvar_head.bias.detach().clone())
 
         self.halting_head = nn.Sequential(
             nn.Linear(d_model, 32),
             nn.GELU(),
             nn.Linear(32, 1),
         )
-        # Calibrate initial halting bias so deep-loop cells (e.g. 50 loops) start with healthy gradient flow across ALL loops!
         init_p = min(0.25, 2.0 / max(float(default_loops), 4.0))
         init_bias = math.log(init_p / max(1.0 - init_p, 1e-4))
         nn.init.constant_(self.halting_head[-1].bias, init_bias)
@@ -254,12 +352,74 @@ class LoopedCell(nn.Module):
 
         self.register_buffer("fitness_ema", torch.tensor(0.0))
         self.register_buffer("usage_ema", torch.tensor(0.0))
+        self.register_buffer("lp_ema", torch.tensor(0.0))
+        self.register_buffer("surprisal_ema", torch.tensor(1.0))
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    def _expand_logvar(self, lv_raw: torch.Tensor) -> torch.Tensor:
+        lv = lv_raw.clamp(-4.0, 2.0)
+        if self._lv_groups == self.d_model:
+            return lv
+        rep = self.d_model // self._lv_groups
+        return lv.repeat_interleave(rep, dim=-1)
+
+    def predict_gaussian_dynamics(self, vis_summary: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Predict online Gaussian transition distribution N(mu, diag(sigma^2))."""
+        h = F.gelu(self.jepa_fc1(vis_summary))
+        mu = self.jepa_mean_head(h)
+        logvar = self._expand_logvar(self.jepa_logvar_head(h))
+        return mu, logvar
+
+    @torch.no_grad()
+    def predict_shadow_dynamics(self, vis_summary: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Predict lagging k-step shadow distribution P_{phi_{t-k}} (0 trainable params!)."""
+        h = F.gelu(F.linear(vis_summary.float(), self.shadow_fc1_w.float(), self.shadow_fc1_b.float()))
+        mu = F.linear(h, self.shadow_mean_w.float(), self.shadow_mean_b.float())
+        lv_raw = F.linear(h, self.shadow_lv_w.float(), self.shadow_lv_b.float())
+        return mu, self._expand_logvar(lv_raw)
+
+    @torch.no_grad()
+    def update_jepa_shadow(self, tau: float = 0.99) -> None:
+        """Advance k-step EMA shadow (tau=0.99 ~= smooth 100-step lag for arXiv:1703.01732 Learning Progress)."""
+        self.shadow_fc1_w.mul_(tau).add_(self.jepa_fc1.weight.detach(), alpha=1.0 - tau)
+        self.shadow_fc1_b.mul_(tau).add_(self.jepa_fc1.bias.detach(), alpha=1.0 - tau)
+        self.shadow_mean_w.mul_(tau).add_(self.jepa_mean_head.weight.detach(), alpha=1.0 - tau)
+        self.shadow_mean_b.mul_(tau).add_(self.jepa_mean_head.bias.detach(), alpha=1.0 - tau)
+        self.shadow_lv_w.mul_(tau).add_(self.jepa_logvar_head.weight.detach(), alpha=1.0 - tau)
+        self.shadow_lv_b.mul_(tau).add_(self.jepa_logvar_head.bias.detach(), alpha=1.0 - tau)
+
+    def compute_surprisal_and_lp(
+        self,
+        vis_summary: torch.Tensor,
+        jepa_mean: torch.Tensor,
+        jepa_logvar: torch.Tensor,
+        jepa_target: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Exact arXiv:1703.01732 (Achiam & Sastry) Gaussian Surprisal & k-step Learning Progress:
+          - Surprisal = -log P_{phi_t}(z' | s) = 0.5 * mean((z' - mu)^2 * exp(-logvar) + logvar)
+          - k-step LP = log P_{phi_t}(z' | s) - log P_{phi_{t-k}}(z' | s) = nll_old - nll_now
+        Targets are unit-sphere scaled to sqrt(d) so coordinates stay O(1) with zero collapse!
+        """
+        scale = math.sqrt(float(self.d_model))
+        z_tgt = F.normalize(jepa_target.detach().float(), dim=-1) * scale
+        mu_now = F.normalize(jepa_mean.float(), dim=-1) * scale
+        lv_now = jepa_logvar.float().clamp(-4.0, 2.0)
+
+        nll_now = 0.5 * ((z_tgt - mu_now).pow(2) * torch.exp(-lv_now) + lv_now).mean(dim=-1)  # (B,)
+        with torch.no_grad():
+            mu_old_raw, lv_old = self.predict_shadow_dynamics(vis_summary)
+            mu_old = F.normalize(mu_old_raw, dim=-1) * scale
+            nll_old = 0.5 * ((z_tgt - mu_old).pow(2) * torch.exp(-lv_old) + lv_old).mean(dim=-1)  # (B,)
+            lp_per_sample = (nll_old - nll_now.detach()).clamp(-5.0, 5.0)
+            self.surprisal_ema.mul_(0.95).add_(0.05 * nll_now.detach().mean())
+            self.lp_ema.mul_(0.95).add_(0.05 * lp_per_sample.mean())
+        return nll_now, lp_per_sample
+
     def _pondernet_kl(self, halt_dist: torch.Tensor) -> torch.Tensor:
-        """KL(q_halt || Geometric(p)) keeps halting probability healthy and adapts smoothly up to 50+ loops."""
+        """KL(q_halt || Geometric(p)) keeps halting probability healthy and adapts smoothly up to 64 loops."""
         n_steps = halt_dist.shape[-1]
         p = min(self.halt_prior_p, 2.5 / max(float(n_steps), 4.0))
         prior_vals = [(1.0 - p) ** k * p for k in range(n_steps - 1)]
@@ -269,6 +429,75 @@ class LoopedCell(nn.Module):
         q = torch.clamp(halt_dist, min=1e-5)
         prior = torch.clamp(prior, min=1e-5)
         return (q * (q.log() - prior.log())).sum(dim=-1).mean()
+
+    def _mhc_step(
+        self,
+        streams: torch.Tensor,
+        step: int,
+        anchor: torch.Tensor,
+        a_gate: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        bus_tokens: Optional[torch.Tensor],
+        res_scale: float,
+        init_delta_states: Optional[List[Optional[torch.Tensor]]],
+        capture_states: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[List[Optional[torch.Tensor]]]]:
+        """Execute ONE mHC 2-stream recurrent thinking step with Sinkhorn-Knopp doubly stochastic mixing."""
+        dtype = streams.dtype
+        p_mix = _sinkhorn_knopp_2x2(self.mhc_logits.float()).to(dtype)      # (2, 2) doubly stochastic
+        r_w = F.softmax(self.mhc_read.float(), dim=0).to(dtype)              # (2,)
+        w_w = torch.sigmoid(self.mhc_write.float()).to(dtype)                # (2,)
+
+        # Mix streams on Birkhoff polytope (spectral norm <= 1 guarantees stability over 64 loops!)
+        s0 = p_mix[0, 0] * streams[:, 0] + p_mix[0, 1] * streams[:, 1]
+        s1 = p_mix[1, 0] * streams[:, 0] + p_mix[1, 1] * streams[:, 1]
+
+        # Read active thought vector from 2-stream highway
+        h_in = r_w[0] * s0 + r_w[1] * s1
+        step_vec = (0.22 * F.normalize(self.loop_step_emb.weight[step], dim=-1)).view(1, 1, -1)
+        h_work = h_in + a_gate * anchor + step_vec
+
+        if bus_tokens is not None:
+            h_work = self.bus_cross_attn(h_work, bus_tokens)
+
+        next_states: Optional[List[Optional[torch.Tensor]]] = [] if capture_states else None
+        h_blk = h_work
+        for b_idx, blk in enumerate(self.blocks):
+            st_in = init_delta_states[b_idx] if (init_delta_states is not None and b_idx < len(init_delta_states)) else None
+            if capture_states:
+                h_blk, st_out = blk(
+                    h_blk,
+                    cos=cos,
+                    sin=sin,
+                    attn_mask=attn_mask,
+                    residual_scale=res_scale,
+                    delta_state=st_in,
+                    decay_bias=self.decay_gene,
+                    return_state=True,
+                )
+                assert next_states is not None
+                next_states.append(st_out)
+            else:
+                h_blk = blk(
+                    h_blk,
+                    cos=cos,
+                    sin=sin,
+                    attn_mask=attn_mask,
+                    residual_scale=res_scale,
+                    delta_state=st_in,
+                    decay_bias=self.decay_gene,
+                    return_state=False,
+                )
+
+        delta_h = self.loop_norm(h_blk) - h_in
+        # Write back into both streams (stream 0 preserves context softly; stream 1 holds deep scratchpad)
+        new_s0 = self.loop_norm(s0 + w_w[0] * delta_h)
+        new_s1 = self.loop_norm(s1 + w_w[1] * delta_h)
+        new_streams = torch.stack([new_s0, new_s1], dim=1)                   # (B, 2, L, D)
+        h_view = r_w[0] * new_s0 + r_w[1] * new_s1
+        return new_streams, h_view, next_states
 
     def forward(
         self,
@@ -280,58 +509,79 @@ class LoopedCell(nn.Module):
         record_trace: bool = False,
         summary_token_idx: Optional[torch.Tensor] = None,
         use_step_res_scale: bool = False,
+        start_loop: int = 0,
+        end_loop: Optional[int] = None,
+        init_streams: Optional[torch.Tensor] = None,
+        add_persona: bool = False,
+        delta_states: Optional[List[Optional[torch.Tensor]]] = None,
+        return_delta_states: bool = False,
     ) -> CellOutput:
         bsz, seqlen, _ = x_in.shape
-        n_loops = min(loops if loops is not None else self.default_loops, self.max_loops)
+        total_loops = min(loops if loops is not None else self.default_loops, self.max_loops)
+        s_loop = max(0, min(int(start_loop), total_loops - 1))
+        e_loop = total_loops if end_loop is None else max(s_loop + 1, min(int(end_loop), total_loops))
+        run_steps = e_loop - s_loop
+
         cos, sin = _build_rope_cache(seqlen, self.head_dim, x_in.device, x_in.dtype)
 
-        # Anchor residual damping to the cell's trained `default_loops` so inference can safely run fewer loops
-        # (e.g. --loops 16 or early-exit on a 50-loop trained model) WITHOUT 2-3x scale shock!
-        # Short fixed-depth auxiliary decoders (e.g. 3-loop Broca translator) pass `use_step_res_scale=True`.
-        scale_loops = n_loops if use_step_res_scale else self.default_loops
+        scale_loops = total_loops if use_step_res_scale else self.default_loops
         res_scale = 1.0 / math.sqrt(max(scale_loops, 1))
-        anchor = self.inject_norm(self.input_inject(x_in))
+
+        x_eff = (x_in + self.cell_persona.view(1, 1, -1)) if add_persona else x_in
+        anchor = self.inject_norm(self.input_inject(x_eff))
         a_gate = torch.sigmoid(self.anchor_gate).view(1, 1, -1)
-        h = self.loop_norm(x_in)
+
+        if init_streams is not None:
+            streams = init_streams
+            r_w = F.softmax(self.mhc_read.float(), dim=0).to(x_in.dtype)
+            h = r_w[0] * streams[:, 0] + r_w[1] * streams[:, 1]
+        else:
+            h0 = self.loop_norm(x_eff)
+            streams = torch.stack([h0, h0], dim=1)  # (B, 2, L, D)
+            h = h0
 
         # Huginn-style Truncated Loop BPTT: run early loops in no_grad(), backprop through the last `bptt_loops`!
         eff_bptt = int(getattr(self, "bptt_loops", 0))
-        grad_start = max(0, n_loops - eff_bptt) if (self.training and eff_bptt > 0 and n_loops > eff_bptt) else 0
+        grad_start = max(s_loop, e_loop - eff_bptt) if (self.training and eff_bptt > 0 and run_steps > eff_bptt) else s_loop
 
         step_weights = []
         trace: List[LoopStepTrace] = []
-        acc_h = torch.zeros_like(h)
         mid_idx = (
-            max(grad_start, grad_start + ((n_loops - grad_start) // 2) - 1)
-            if grad_start > 0
-            else max(0, (n_loops // 2) - 1)
+            max(grad_start, grad_start + ((e_loop - grad_start) // 2) - 1)
+            if grad_start > s_loop
+            else max(s_loop, s_loop + (run_steps // 2) - 1)
         )
         mid_h = h
 
         remaining = torch.ones(bsz, seqlen, 1, device=x_in.device, dtype=x_in.dtype)
         expected_steps = torch.zeros(bsz, seqlen, device=x_in.device, dtype=x_in.dtype)
-
-        min_p = min(0.05, 0.5 / max(float(n_loops), 1.0))
+        min_p = min(0.05, 0.5 / max(float(run_steps), 1.0))
         p_span = 0.95 - min_p
+        final_delta_states: Optional[List[Optional[torch.Tensor]]] = delta_states
 
-        if grad_start > 0:
+        if grad_start > s_loop:
             anchor_ng = anchor.detach()
             a_gate_ng = a_gate.detach()
             bus_ng = bus_tokens.detach() if bus_tokens is not None else None
             with torch.no_grad():
-                for step in range(grad_start):
+                for step in range(s_loop, grad_start):
                     h_prev = h
-                    step_vec = (0.22 * F.normalize(self.loop_step_emb.weight[step], dim=-1)).view(1, 1, -1)
-                    h = h + a_gate_ng * anchor_ng + step_vec
-                    if bus_ng is not None:
-                        h = self.bus_cross_attn(h, bus_ng)
-                    for blk in self.blocks:
-                        h = blk(h, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=res_scale)
-                    h = self.loop_norm(h)
+                    streams, h, _ = self._mhc_step(
+                        streams=streams,
+                        step=step,
+                        anchor=anchor_ng,
+                        a_gate=a_gate_ng,
+                        cos=cos,
+                        sin=sin,
+                        attn_mask=attn_mask,
+                        bus_tokens=bus_ng,
+                        res_scale=res_scale,
+                        init_delta_states=delta_states,
+                        capture_states=False,
+                    )
                     p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
                     weight = remaining * p_halt
                     step_weights.append(weight)
-                    acc_h = acc_h + weight * h
                     expected_steps = expected_steps + remaining.squeeze(-1)
                     remaining = remaining * (1.0 - p_halt)
                     if record_trace:
@@ -343,35 +593,36 @@ class LoopedCell(nn.Module):
                                 state_delta=round(delta, 3),
                             )
                         )
+            streams = streams.detach()
             h = h.detach()
-            acc_h = acc_h.detach()
             remaining = remaining.detach()
             expected_steps = expected_steps.detach()
             mid_h = h
 
-        for step in range(grad_start, n_loops):
+        for step in range(grad_start, e_loop):
             h_prev = h
-            # Unit-norm bounded step cue (norm=0.22 matching init): prevents L41..L50 gradient explosion under Truncated BPTT!
-            step_vec = (0.22 * F.normalize(self.loop_step_emb.weight[step], dim=-1)).view(1, 1, -1)
-            h = h + a_gate * anchor + step_vec
-
-            if bus_tokens is not None:
-                h = self.bus_cross_attn(h, bus_tokens)
-
-            for blk in self.blocks:
-                h = blk(h, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=res_scale)
-
-            # Post-loop RMSNorm bounds state magnitude cleanly across arbitrarily deep loops
-            h = self.loop_norm(h)
+            is_last = step == (e_loop - 1)
+            streams, h, captured = self._mhc_step(
+                streams=streams,
+                step=step,
+                anchor=anchor,
+                a_gate=a_gate,
+                cos=cos,
+                sin=sin,
+                attn_mask=attn_mask,
+                bus_tokens=bus_tokens,
+                res_scale=res_scale,
+                init_delta_states=delta_states,
+                capture_states=(return_delta_states and is_last),
+            )
+            if captured is not None:
+                final_delta_states = captured
             if step == mid_idx:
                 mid_h = h
 
-            # Strictly causal per-token halting: adapts lower bound smoothly so deep loops (e.g. 50) get full gradient flow!
-            p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))  # (B, L, 1)
-
-            weight = remaining if step == n_loops - 1 else (remaining * p_halt)
-            step_weights.append(weight)  # (B, L, 1)
-            acc_h = acc_h + weight * h
+            p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
+            weight = remaining if is_last else (remaining * p_halt)
+            step_weights.append(weight)
             expected_steps = expected_steps + remaining.squeeze(-1)
             remaining = remaining * (1.0 - p_halt)
 
@@ -386,44 +637,56 @@ class LoopedCell(nn.Module):
                         )
                     )
 
-            # Dynamic Inference Early-Exit: stop looping early as soon as hidden state converges (dH < tol)!
             ee_tol = float(getattr(self, "early_exit_tol", 0.0))
-            if (not self.training) and ee_tol > 0.0 and (step + 1) >= 6:
+            if (not self.training) and ee_tol > 0.0 and (step - s_loop + 1) >= 6:
                 with torch.no_grad():
                     cur_delta = float((h - h_prev).norm(dim=-1).mean().item())
                 if cur_delta < ee_tol:
+                    if return_delta_states and final_delta_states is delta_states:
+                        _, _, final_delta_states = self._mhc_step(
+                            streams=streams, step=step, anchor=anchor, a_gate=a_gate,
+                            cos=cos, sin=sin, attn_mask=attn_mask, bus_tokens=bus_tokens,
+                            res_scale=res_scale, init_delta_states=delta_states, capture_states=True,
+                        )
                     break
 
-        halt_dist = torch.cat(step_weights, dim=-1)  # (B, L, n_loops), sums to 1
+        halt_dist = torch.cat(step_weights, dim=-1)
         halt_kl = self._pondernet_kl(halt_dist)
 
         gate = self.out_gate.view(1, 1, -1)
-        # Use the final converged deep-loop state `h` directly (Huginn-style) so truncated BPTT
-        # never dilutes the refined loop-50 output with detached shallow early loops!
         out_hidden = x_in + gate * (h - x_in)
         mid_out_hidden = x_in + gate * (mid_h - x_in)
 
-        vis_summary = out_hidden[:, :num_visual_tokens, :].mean(dim=1)
-        jepa_pred = self.jepa_predictor(vis_summary)
-        # Strictly causal prompt-semantic + visual summary: averages ONLY tokens inside `[num_visual_tokens .. prompt_end]`
-        # (ZERO future leakage, ZERO <PAD> pollution, and avoids being dominated by the shared trailing `|` delimiter!)
+        vis_n = max(1, min(num_visual_tokens, seqlen))
+        vis_summary = out_hidden[:, :vis_n, :].mean(dim=1)
+        jepa_pred, jepa_logvar = self.predict_gaussian_dynamics(vis_summary)
+
+        # Strictly causal prompt-semantic + visual summary
         if summary_token_idx is not None:
-            pos = torch.arange(seqlen, device=out_hidden.device).unsqueeze(0)  # (1, L)
-            end_pos = summary_token_idx.long().clamp(min=num_visual_tokens, max=seqlen - 1).unsqueeze(1)  # (B, 1)
-            # Exclude final delimiter token when prompt has >= 2 tokens so content words drive the emergent message
-            eff_end = torch.where(end_pos > num_visual_tokens, end_pos - 1, end_pos)
-            p_mask = ((pos >= num_visual_tokens) & (pos <= eff_end)).to(out_hidden.dtype).unsqueeze(-1)  # (B, L, 1)
+            pos = torch.arange(seqlen, device=out_hidden.device).unsqueeze(0)
+            end_pos = summary_token_idx.long().clamp(min=vis_n, max=seqlen - 1).unsqueeze(1)
+            eff_end = torch.where(end_pos > vis_n, end_pos - 1, end_pos)
+            p_mask = ((pos >= vis_n) & (pos <= eff_end)).to(out_hidden.dtype).unsqueeze(-1)
             prompt_mean = (out_hidden * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
             cell_summary = self.bus_out_proj(0.20 * vis_summary + 0.80 * prompt_mean)
         else:
             cell_summary = self.bus_out_proj(vis_summary)
 
+        conf_logits = self.confidence_head(out_hidden)  # (B, L, 1)
+        ver_logit = self.verifier_head(out_hidden[:, -1, :]).squeeze(-1)  # (B,)
+
         return CellOutput(
             hidden=out_hidden,
             mid_hidden=mid_out_hidden,
             jepa_pred=jepa_pred,
+            jepa_logvar=jepa_logvar,
             halt_kl_loss=halt_kl,
             effective_loops=expected_steps.mean().detach(),
             cell_summary=cell_summary,
             loop_trace=trace,
+            confidence_logits=conf_logits,
+            verifier_logit=ver_logit,
+            streams_out=streams,
+            delta_states=final_delta_states,
+            vis_summary=vis_summary,
         )

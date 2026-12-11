@@ -1,9 +1,22 @@
-"""EvoOrganism v0.3: Multicellular VLM (500K->5M) with:
-  - RoPE + QK-Norm Self-Attention + Gated FSQ Cross-Attention + Loop Stabilization
-  - Deep Supervision logits (mid-loop + final-loop)
-  - Switch-MoE Auxiliary Load-Balancing Loss (prevents router collapse)
-  - Cached Visual Token Inference (2-3x faster generation on CPU)
-  - 2-Pass Self-Reflection & Shared Hippocampus <MEM> injection
+"""EvoOrganism v2.0 — True Living Multicellular Organism (<= 5,000,000 hard cap, ZERO BPE!):
+
+Unified Artificial-Life Architecture:
+  1. Tokenizer-Free Raw UTF-8 Byte Sensory Cortex + H-Net Dynamic Byte-Chunking (~4x dynamic compression, 0 <UNK>!)
+  2. 3-Tier Infinite-Context Memory:
+       - Tier 1: Local Chunk FlashAttention (exact syntax, arithmetic & code precision)
+       - Tier 2: Exact Chunkwise Gated DeltaNet O(1) RAM (multi-timescale mutated `decay_gene` per cell!)
+       - Tier 3: Unbounded Episodic Spore Bank (0 trainable params, Top-K recall across infinite lifetime!)
+  3. Colony Global Workspace (Multicellular Parallel Debate):
+       - Round 1 (0..L/2): Parallel independent thought (`x + cell_persona`) + Niche Diversity Loss
+       - Mid-Point: Bidirectional Compositional PQ Visual Self-Reading Bus (32^4 = 1,048,576+ glyphs!)
+       - Round 2 (L/2..L): Cross-attended debate + Per-Token Confidence Quorum Fusion
+  4. Unified Intrinsic Motivation Trinity:
+       - Gaussian Surprisal + EMA k-step Learning Progress (arXiv:1703.01732, 0 extra trainable params!)
+       - Variational Empowerment (Social, Memory, Evolutionary & Tool causal control!)
+  5. Higher-Order Cognition:
+       - mHC 2-stream residual inside every LoopedCell + MTP 2-step lookahead
+       - COCONUT Silent Continuous Latent Thought steps (`0` extra params!)
+       - Self-Verifier Head (`P(correct)` intuition for Test-Time Compute voting!)
 """
 
 from __future__ import annotations
@@ -11,31 +24,48 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .byte_codec import BYTE_VOCAB_SIZE
 from .cell import LoopedCell, LoopedTransformerBlock, LoopStepTrace, RMSNorm, _build_rope_cache
 from .emergent_bus import EmergentLanguageBus
+from .empowerment import VariationalEmpowermentOrgan
 from .engram import EngramConditionalMemory
-from .fsq_bus import FSQCommunicationBus
+from .hnet_sensory import HNetByteRouter
 from .surgeon import MetaSurgeonPolicy
 from .tokenizer import SymbolTokenizer
+from soma.memory.spores import EpisodicSporeBank
 from soma.modalities.vision import TinyVisionEncoder
 from soma.modalities.vocal_tract import DifferentiableVocalTract, text_to_target_controls
 
 
 @dataclass
+class TextPretrainOutput:
+    logits: torch.Tensor
+    mid_logits: torch.Tensor
+    mtp_logits: torch.Tensor                  # 2-step Multi-Token Prediction lookahead (x_{t+2})
+    halt_kl_loss: torch.Tensor
+    effective_loops: torch.Tensor
+    hnet_ratio_loss: torch.Tensor
+    compression_ratio: torch.Tensor
+    mem_emp_loss: torch.Tensor
+    mem_emp_mi: torch.Tensor
+    mem_states: Optional[Dict[str, Any]] = None
+
+
+@dataclass
 class OrganismForwardOutput:
     logits: torch.Tensor
-    mid_logits: torch.Tensor                  # Mid-loop logits for Deep Supervision
+    mid_logits: torch.Tensor
     jepa_pred: torch.Tensor
     jepa_target: Optional[torch.Tensor]
-    jepa_current: torch.Tensor                # Current visual latent (for Hippocampus lookup)
+    jepa_current: torch.Tensor
     router_weights: torch.Tensor
-    load_balance_loss: torch.Tensor           # Switch-MoE auxiliary load-balancing loss
+    load_balance_loss: torch.Tensor
     active_cell_indices: List[int]
     emergent_symbols: Optional[torch.Tensor]
     bus_tokens: Optional[torch.Tensor]
@@ -43,33 +73,51 @@ class OrganismForwardOutput:
     effective_loops: float
     bus_commit_loss: Optional[torch.Tensor] = None
     cell_traces: Dict[int, List[LoopStepTrace]] = field(default_factory=dict)
+    # SOMA v2.0 telemetry & auxiliary losses
+    mtp_logits: Optional[torch.Tensor] = None
+    hnet_ratio_loss: Optional[torch.Tensor] = None
+    compression_ratio: float = 1.0
+    niche_div_loss: Optional[torch.Tensor] = None
+    social_emp_loss: Optional[torch.Tensor] = None
+    social_emp_mi: float = 0.0
+    mem_emp_loss: Optional[torch.Tensor] = None
+    mem_emp_mi: float = 0.0
+    gaussian_surprisal: Optional[torch.Tensor] = None     # (B,) exact arXiv:1703.01732 NLL
+    learning_progress: Optional[torch.Tensor] = None      # (B,) exact arXiv:1703.01732 k-step LP
+    verifier_logit: Optional[torch.Tensor] = None         # (B,) Self-Verifier intuition logit
+    colony_primary_share: float = 1.0                     # Token-level quorum share of primary cell
+    spore_candidate: Optional[Tuple[torch.Tensor, torch.Tensor]] = None  # (key [B,D], summary_toks [B,2,D])
+    mem_states: Optional[Dict[str, Any]] = None
 
 
 class EvoOrganism(nn.Module):
-    """Self-evolving multicellular VLM (1 cell ~492K -> 10 cells ~4.32M <= 5M hard cap)."""
+    """SOMA v2.0 Self-Organizing Multicellular Living Organism (1 cell ~1.72M -> 5 cells ~4.70M <= 5M hard cap!)."""
 
     def __init__(
         self,
-        d_model: int = 128,
-        n_heads: int = 4,
-        mlp_hidden: int = 192,
+        d_model: int = 192,
+        n_heads: int = 6,
+        mlp_hidden: int = 256,
         n_blocks_per_cell: int = 2,
-        jepa_hidden: int = 160,
-        vocab_size: int = 128,
-        max_seq_len: int = 128,
+        jepa_hidden: int = 144,
+        vocab_size: int = BYTE_VOCAB_SIZE,
+        max_seq_len: int = 512,
         image_size: int = 32,
         image_channels: int = 3,
-        default_loops: int = 6,
+        default_loops: int = 16,
         max_loops: int = 64,
-        max_cells: int = 10,
+        max_cells: int = 5,
         top_k_cells: int = 2,
         fsq_levels: Sequence[int] = (4, 4, 4),
-        msg_len: int = 4,
-        n_kv_heads: Optional[int] = None,
-        prelude_layers: int = 0,
-        coda_layers: int = 0,
-        engram_buckets: int = 2048,
+        msg_len: int = 8,
+        n_kv_heads: Optional[int] = 2,
+        prelude_layers: int = 1,
+        coda_layers: int = 1,
+        engram_buckets: int = 3584,
         engram_dim: int = 32,
+        use_hnet: Optional[bool] = None,
+        use_deltanet: bool = True,
+        hnet_target_ratio: float = 4.0,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -92,31 +140,58 @@ class EvoOrganism(nn.Module):
         self.max_cells = max_cells
         self.top_k_cells = top_k_cells
         self.head_dim = d_model // n_heads
+        self.use_deltanet = bool(use_deltanet)
+        self.use_hnet = (vocab_size == BYTE_VOCAB_SIZE) if use_hnet is None else bool(use_hnet)
+        self.hnet_target_ratio = float(hnet_target_ratio)
 
+        # Vision Eye + EMA Target Eye (JEPA)
         self.vision_encoder = TinyVisionEncoder(image_channels, d_model, image_size)
         self.target_vision_encoder = copy.deepcopy(self.vision_encoder)
         for p in self.target_vision_encoder.parameters():
             p.requires_grad = False
 
+        # Raw Sensory Embeddings (280 raw UTF-8 bytes + bio tags = only 53,760 params, tied with LM head!)
         self.token_emb = nn.Embedding(vocab_size, d_model)
         nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
 
-        # Engram Conditional Memory (RAM Tier: O(1) hashed 2-gram + 3-gram context-gated lookup)
+        # Engram Conditional Memory (O(1) hashed 2-byte + 3-byte local RAM)
         self.engram_ram = EngramConditionalMemory(d_model=d_model, num_buckets=self.engram_buckets, engram_dim=self.engram_dim)
 
-        # Thin Sensory Prelude & Motor Coda (Ouro/Huginn 2025): frees LoopedCells for 100% pure iterative reasoning!
+        # Sensory Prelude & Motor Coda (with Gated DeltaNet for infinite byte-level stream memory!)
         self.prelude = nn.ModuleList(
             [
-                LoopedTransformerBlock(d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_kv_heads=self.n_kv_heads)
+                LoopedTransformerBlock(
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    mlp_hidden=mlp_hidden,
+                    n_kv_heads=self.n_kv_heads,
+                    use_deltanet=self.use_deltanet,
+                )
                 for _ in range(self.prelude_layers)
             ]
         )
         self.coda = nn.ModuleList(
             [
-                LoopedTransformerBlock(d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_kv_heads=self.n_kv_heads)
+                LoopedTransformerBlock(
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    mlp_hidden=mlp_hidden,
+                    n_kv_heads=self.n_kv_heads,
+                    use_deltanet=self.use_deltanet,
+                )
                 for _ in range(self.coda_layers)
             ]
         )
+
+        # H-Net Dynamic Byte-Chunking Router (~24.9K params): replaces frozen BPE!
+        self.hnet_router = HNetByteRouter(d_model=d_model, router_dim=64, target_ratio=self.hnet_target_ratio)
+
+        # MTP 2-Step Lookahead Head (~24.7K params): forces planning x_{t+2} on tiny models!
+        self.mtp_norm = RMSNorm(d_model)
+        self.mtp_down = nn.Linear(d_model, 64, bias=False)
+        self.mtp_up = nn.Linear(64, d_model, bias=False)
+        nn.init.normal_(self.mtp_down.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.mtp_up.weight)
 
         self.router = nn.Sequential(
             nn.Linear(d_model, 64),
@@ -124,11 +199,24 @@ class EvoOrganism(nn.Module):
             nn.Linear(64, max_cells),
         )
 
-        # Open-Ended Emergent Cellular Language Bus (starts at 4 primordial symbols -> self-invents up to 256+)
-        self.fsq_bus = EmergentLanguageBus(d_model=d_model, code_dim=24, init_vocab=4, max_vocab=256, max_msg_len=10)
+        # Unbounded Compositional Visual Self-Reading Emergent Language Bus (32^4 = 1,048,576+ glyphs!)
+        self.fsq_bus = EmergentLanguageBus(
+            d_model=d_model,
+            code_dim=24,
+            init_vocab=4,
+            max_vocab=32,
+            max_msg_len=max(6, int(msg_len)),
+            num_factors=4,
+        )
+        # Variational Empowerment Organ (~12.4K params)
+        self.empowerment = VariationalEmpowermentOrgan(d_model=d_model, proj_dim=32)
+
         self.vocal_tract = DifferentiableVocalTract(d_model=d_model)
         self.meta_surgeon = MetaSurgeonPolicy(hidden_dim=48)
         self.final_norm = RMSNorm(d_model)
+
+        # Tier-3 Unbounded Episodic Spore Bank (0 trainable params!)
+        self.spore_bank = EpisodicSporeBank(d_model=d_model, tokens_per_spore=2)
 
         root_cell = self._make_cell(specialty="broca_language", generation=0, zero_init_gate=False)
         self.cells = nn.ModuleList([root_cell])
@@ -153,27 +241,52 @@ class EvoOrganism(nn.Module):
             specialty=specialty,
             generation=generation,
             zero_init_gate=zero_init_gate,
+            use_deltanet=self.use_deltanet,
         )
 
-    def _run_shell_blocks(self, blocks: nn.ModuleList, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+    def _run_shell_blocks(
+        self,
+        blocks: nn.ModuleList,
+        x: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        delta_states: Optional[List[Optional[torch.Tensor]]] = None,
+        return_states: bool = False,
+    ):
         if len(blocks) == 0:
-            return x
+            return (x, []) if return_states else x
         cos, sin = _build_rope_cache(x.shape[1], self.head_dim, x.device, x.dtype)
-        for blk in blocks:
-            x = blk(x, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=1.0)
-        return x
+        next_states: List[Optional[torch.Tensor]] = []
+        for idx, blk in enumerate(blocks):
+            st_in = delta_states[idx] if (delta_states is not None and idx < len(delta_states)) else None
+            if return_states:
+                x, st_out = blk(x, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=1.0, delta_state=st_in, return_state=True)
+                next_states.append(st_out)
+            else:
+                x = blk(x, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=1.0, delta_state=st_in, return_state=False)
+        return (x, next_states) if return_states else x
+
+    def _compute_mtp_logits(self, h_coda: torch.Tensor) -> torch.Tensor:
+        """Multi-Token Prediction 2-step lookahead head (`x_{t+2}`): forces structural planning!"""
+        delta = self.mtp_up(F.gelu(self.mtp_down(self.mtp_norm(h_coda))))
+        return F.linear(self.final_norm(h_coda + delta), self.token_emb.weight)
 
     def set_bptt_loops(self, bptt_loops: int) -> None:
-        """Enable/disable Huginn-style Truncated Loop BPTT across all current & future cells."""
         self.bptt_loops = max(0, int(bptt_loops))
         for cell in self.cells:
             cell.bptt_loops = self.bptt_loops
 
     def set_early_exit(self, tol: float) -> None:
-        """Enable dynamic inference early-exit (stops looping once state_delta dH < tol, e.g. 2.0)."""
         val = max(0.0, float(tol))
         for cell in self.cells:
             cell.early_exit_tol = val
+
+    @torch.no_grad()
+    def update_jepa_target(self, momentum: float = 0.98) -> None:
+        for p_online, p_target in zip(self.vision_encoder.parameters(), self.target_vision_encoder.parameters()):
+            p_target.data.mul_(momentum).add_(p_online.data, alpha=1.0 - momentum)
+        for cell in self.cells:
+            if hasattr(cell, "update_jepa_shadow"):
+                cell.update_jepa_shadow(tau=0.99)
 
     @property
     def num_cells(self) -> int:
@@ -184,20 +297,33 @@ class EvoOrganism(nn.Module):
         token_p = self.token_emb.weight.numel()
         engram_p = sum(p.numel() for p in self.engram_ram.parameters())
         shell_p = sum(p.numel() for p in self.prelude.parameters()) + sum(p.numel() for p in self.coda.parameters())
+        hnet_p = sum(p.numel() for p in self.hnet_router.parameters())
+        mtp_p = (
+            sum(p.numel() for p in self.mtp_norm.parameters())
+            + sum(p.numel() for p in self.mtp_down.parameters())
+            + sum(p.numel() for p in self.mtp_up.parameters())
+        )
         router_p = sum(p.numel() for p in self.router.parameters())
         fsq_p = sum(p.numel() for p in self.fsq_bus.parameters())
+        emp_p = sum(p.numel() for p in self.empowerment.parameters())
         vocal_p = sum(p.numel() for p in self.vocal_tract.parameters())
         surgeon_p = sum(p.numel() for p in self.meta_surgeon.parameters())
         norm_p = sum(p.numel() for p in self.final_norm.parameters())
         cells_p = sum(c.count_parameters() for c in self.cells)
-        shared_p = vision_p + token_p + engram_p + shell_p + router_p + fsq_p + vocal_p + surgeon_p + norm_p
+        shared_p = (
+            vision_p + token_p + engram_p + shell_p + hnet_p + mtp_p
+            + router_p + fsq_p + emp_p + vocal_p + surgeon_p + norm_p
+        )
         return {
             "vision_encoder": vision_p,
             "symbol_embeddings": token_p,
             "engram_ram": engram_p,
             "prelude_coda": shell_p,
+            "hnet_byte_router": hnet_p,
+            "mtp_lookahead": mtp_p,
             "sparse_router": router_p,
             "fsq_language_bus": fsq_p,
+            "empowerment_organ": emp_p,
             "neural_vocal_tract": vocal_p,
             "meta_surgeon": surgeon_p,
             "shared_total": shared_p,
@@ -209,13 +335,7 @@ class EvoOrganism(nn.Module):
         }
 
     @torch.no_grad()
-    def update_jepa_target(self, momentum: float = 0.98) -> None:
-        for p_online, p_target in zip(self.vision_encoder.parameters(), self.target_vision_encoder.parameters()):
-            p_target.data.mul_(momentum).add_(p_online.data, alpha=1.0 - momentum)
-
-    @torch.no_grad()
     def encode_visual_latent(self, image: torch.Tensor) -> torch.Tensor:
-        """Compute pooled visual latent vector (d_model,) for Hippocampus similarity lookup."""
         device = next(self.parameters()).device
         img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
         return self.vision_encoder(img).mean(dim=1).squeeze(0)
@@ -230,14 +350,156 @@ class EvoOrganism(nn.Module):
 
     @staticmethod
     def _compute_load_balance_loss(route_weights: torch.Tensor) -> torch.Tensor:
-        """Switch-MoE auxiliary load-balancing loss preventing router collapse onto 1 cell."""
         n_cells = route_weights.shape[-1]
         if n_cells <= 1:
             return torch.zeros((), device=route_weights.device, dtype=route_weights.dtype)
-        mean_prob = route_weights.mean(dim=0)  # (n_cells,)
+        mean_prob = route_weights.mean(dim=0)
         top1_idx = route_weights.argmax(dim=-1)
         frac = F.one_hot(top1_idx, num_classes=n_cells).float().mean(dim=0)
         return n_cells * (mean_prob * frac).sum()
+
+    def _run_colony_pair(
+        self,
+        primary_idx: int,
+        secondary_idx: int,
+        x_g: torch.Tensor,
+        n_vis: int,
+        loops: Optional[int],
+        attn_mask: torch.Tensor,
+        summary_idx: torch.Tensor,
+        w_a: torch.Tensor,
+        w_b: torch.Tensor,
+        spore_tokens: Optional[torch.Tensor],
+        record_trace: bool,
+        cell_traces: Dict[int, List[LoopStepTrace]],
+        jepa_target_g: Optional[torch.Tensor],
+        delta_states_pair: Optional[Dict[int, List[Optional[torch.Tensor]]]] = None,
+        return_states: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Colony Global Workspace (Multicellular Parallel Debate + Bidirectional Visual Bus + Per-Token Quorum):
+          - Round 1 (loops 0..L//2): Both cells independently analyze original `x_g + cell_persona` in parallel!
+          - Mid-point: Both emit compositional self-drawn visual glyphs -> shared Workspace W = [M_A; M_B; Spores]!
+          - Round 2 (loops L//2..L): Both refine via Cross-Attention onto W + Social Empowerment I(M; Delta h)!
+          - Per-Token Confidence Quorum: alpha_i(t) = softmax(log w_i + c_i(t)) dynamically hands the pen per token!
+        """
+        cell_a = self.cells[primary_idx]
+        cell_b = self.cells[secondary_idx]
+        total_l = loops if loops is not None else max(cell_a.default_loops, cell_b.default_loops)
+        mid_l = max(1, total_l // 2)
+
+        st_a_in = delta_states_pair.get(primary_idx) if delta_states_pair else None
+        st_b_in = delta_states_pair.get(secondary_idx) if delta_states_pair else None
+
+        # Round 1: Parallel Independent Reasoning (zero sequential overwrite!)
+        out_a1 = cell_a(
+            x_g, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
+            bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
+            start_loop=0, end_loop=mid_l, add_persona=True, delta_states=st_a_in, return_delta_states=False,
+        )
+        out_b1 = cell_b(
+            x_g, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
+            bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
+            start_loop=0, end_loop=mid_l, add_persona=True, delta_states=st_b_in, return_delta_states=False,
+        )
+
+        # Gentle Ecological Niche Diversity Loss: prevents specialist cells from collapsing to sim = 1.00!
+        cos_ab = F.cosine_similarity(out_a1.cell_summary.float(), out_b1.cell_summary.float(), dim=-1)
+        niche_div = F.relu(cos_ab - 0.88).pow(2).mean().to(x_g.dtype)
+
+        # Bidirectional Compositional Visual Global Workspace
+        bt_a, sym_a, bc_a, _ = self.fsq_bus(out_a1.cell_summary, vision_encoder=self.vision_encoder)
+        bt_b, sym_b, bc_b, _ = self.fsq_bus(out_b1.cell_summary, vision_encoder=self.vision_encoder)
+        ws_parts = [bt_a, bt_b]
+        if spore_tokens is not None:
+            ws_parts.append(spore_tokens)
+        workspace = torch.cat(ws_parts, dim=1)
+
+        # Round 2: Cross-Attended Mutual Debate (loops mid_l..total_l)
+        if total_l > mid_l:
+            out_a2 = cell_a(
+                x_g, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
+                bus_tokens=workspace, record_trace=record_trace, summary_token_idx=summary_idx,
+                start_loop=mid_l, end_loop=total_l, init_streams=out_a1.streams_out,
+                add_persona=True, delta_states=st_a_in, return_delta_states=return_states,
+            )
+            out_b2 = cell_b(
+                x_g, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
+                bus_tokens=workspace, record_trace=record_trace, summary_token_idx=summary_idx,
+                start_loop=mid_l, end_loop=total_l, init_streams=out_b1.streams_out,
+                add_persona=True, delta_states=st_b_in, return_delta_states=return_states,
+            )
+            if record_trace:
+                cell_traces[primary_idx] = out_a1.loop_trace + out_a2.loop_trace
+                cell_traces[secondary_idx] = out_b1.loop_trace + out_b2.loop_trace
+        else:
+            out_a2, out_b2 = out_a1, out_b1
+            if record_trace:
+                cell_traces[primary_idx] = out_a1.loop_trace
+                cell_traces[secondary_idx] = out_b1.loop_trace
+
+        # Bidirectional Social Empowerment: I(M_A; Delta h_B) + I(M_B; Delta h_A)
+        se_ab, mi_ab = self.empowerment.social_empowerment(bt_a, out_b1.hidden, out_b2.hidden)
+        se_ba, mi_ba = self.empowerment.social_empowerment(bt_b, out_a1.hidden, out_a2.hidden)
+        social_emp_loss = 0.5 * (se_ab + se_ba)
+        social_emp_mi = float(0.5 * (mi_ab.item() + mi_ba.item()))
+
+        # Per-Token Confidence Quorum Fusion: alpha_i(t) = softmax(log w_i + c_i(t))
+        w_sum = torch.clamp(w_a + w_b, min=1e-6)
+        wa_norm = (w_a / w_sum).clamp(min=1e-5)  # (B, 1)
+        wb_norm = (w_b / w_sum).clamp(min=1e-5)  # (B, 1)
+        ca = out_a2.confidence_logits if out_a2.confidence_logits is not None else torch.zeros_like(out_a2.hidden[..., :1])
+        cb = out_b2.confidence_logits if out_b2.confidence_logits is not None else torch.zeros_like(out_b2.hidden[..., :1])
+        q_logits = torch.cat([torch.log(wa_norm).unsqueeze(-1) + ca, torch.log(wb_norm).unsqueeze(-1) + cb], dim=-1)
+        q_w = F.softmax(q_logits, dim=-1)
+        alpha_a = q_w[..., 0:1]
+        alpha_b = q_w[..., 1:2]
+
+        final_h = alpha_a * out_a2.hidden + alpha_b * out_b2.hidden
+        mid_h = alpha_a * out_a1.hidden + alpha_b * out_b1.hidden
+        jepa_pred = wa_norm * out_a2.jepa_pred + wb_norm * out_b2.jepa_pred
+        ver_a = out_a2.verifier_logit if out_a2.verifier_logit is not None else torch.zeros(x_g.shape[0], device=x_g.device)
+        ver_b = out_b2.verifier_logit if out_b2.verifier_logit is not None else torch.zeros(x_g.shape[0], device=x_g.device)
+        verifier_logit = wa_norm.squeeze(-1) * ver_a + wb_norm.squeeze(-1) * ver_b
+
+        # Exact arXiv:1703.01732 Gaussian Surprisal & k-step Learning Progress
+        surp_g: Optional[torch.Tensor] = None
+        lp_g: Optional[torch.Tensor] = None
+        if jepa_target_g is not None and out_a2.jepa_logvar is not None and out_a2.vis_summary is not None:
+            s_a, lp_a = cell_a.compute_surprisal_and_lp(out_a2.vis_summary, out_a2.jepa_pred, out_a2.jepa_logvar, jepa_target_g)
+            s_b, lp_b = cell_b.compute_surprisal_and_lp(out_b2.vis_summary, out_b2.jepa_pred, out_b2.jepa_logvar, jepa_target_g)
+            surp_g = wa_norm.squeeze(-1) * s_a + wb_norm.squeeze(-1) * s_b
+            lp_g = wa_norm.squeeze(-1) * lp_a + wb_norm.squeeze(-1) * lp_b
+
+        primary_share = float(alpha_a[:, n_vis:, 0].mean().item()) if alpha_a.shape[1] > n_vis else 0.5
+        halt_kl = 0.25 * (out_a1.halt_kl_loss + out_b1.halt_kl_loss + out_a2.halt_kl_loss + out_b2.halt_kl_loss)
+        eff_l = 0.5 * (
+            float(out_a1.effective_loops.item()) + float(out_a2.effective_loops.item())
+            + float(out_b1.effective_loops.item()) + float(out_b2.effective_loops.item())
+        )
+        next_cell_states = (
+            {primary_idx: out_a2.delta_states, secondary_idx: out_b2.delta_states}
+            if return_states
+            else None
+        )
+        return {
+            "final_h": final_h,
+            "mid_h": mid_h,
+            "jepa_pred": jepa_pred,
+            "bus_tokens": bt_a,
+            "emergent_symbols": sym_a,
+            "bus_commit": 0.5 * (bc_a + bc_b),
+            "halt_kl": halt_kl,
+            "eff_loops": eff_l,
+            "niche_div": niche_div,
+            "social_emp_loss": social_emp_loss,
+            "social_emp_mi": social_emp_mi,
+            "surprisal": surp_g,
+            "lp": lp_g,
+            "verifier_logit": verifier_logit,
+            "primary_share": primary_share,
+            "cell_states": next_cell_states,
+        }
 
     def forward(
         self,
@@ -249,6 +511,10 @@ class EvoOrganism(nn.Module):
         record_trace: bool = False,
         cached_vis_tokens: Optional[torch.Tensor] = None,
         prompt_lens: Optional[torch.Tensor] = None,
+        use_spores: bool = True,
+        latent_steps: int = 0,
+        mem_states: Optional[Dict[str, Any]] = None,
+        return_states: bool = False,
     ) -> OrganismForwardOutput:
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -261,24 +527,60 @@ class EvoOrganism(nn.Module):
 
         jepa_current = vis_tokens.mean(dim=1)
         n_vis = vis_tokens.shape[1]
+
+        jepa_target: Optional[torch.Tensor] = None
+        if next_images is not None:
+            with torch.no_grad():
+                jepa_target = self.target_vision_encoder(next_images).mean(dim=1)
+
+        # Sensory Cortex: Raw UTF-8 Bytes + Engram O(1) RAM + Causal Prelude (with Gated DeltaNet!)
         base_txt = self.token_emb(input_ids)
-        # Inject O(1) Engram RAM conditional memory residual into text tokens before Looped CPU reasoning
-        txt_tokens = base_txt + self.engram_ram(input_ids, base_txt)
-        x = torch.cat([vis_tokens, txt_tokens], dim=1)
-        attn_mask = self._build_multimodal_mask(n_vis, seq_len, device)
-        # Sensory Prelude encodes syntax & cross-modal context once before LoopedCells reason!
-        x = self._run_shell_blocks(self.prelude, x, attn_mask)
-
-        # Strictly causal prompt-content summary (averages actual prompt tokens `[n_vis .. summary_idx-1]`
-        # instead of the shared `|` delimiter!) so the Sparse Router truly reads domain tags & topic words!
-        if prompt_lens is not None:
-            p_end_txt = (prompt_lens.to(device).long() - 1).clamp(min=0, max=seq_len - 1)
+        txt_in = base_txt + self.engram_ram(input_ids, base_txt)
+        pre_in = mem_states.get("prelude") if mem_states else None
+        if return_states:
+            h_byte, pre_out = self._run_shell_blocks(self.prelude, txt_in, attn_mask=None, delta_states=pre_in, return_states=True)
         else:
-            p_end_txt = torch.full((bsz,), seq_len - 1, dtype=torch.long, device=device)
-        summary_idx = n_vis + p_end_txt
+            h_byte = self._run_shell_blocks(self.prelude, txt_in, attn_mask=None, delta_states=pre_in, return_states=False)
+            pre_out = None
 
-        total_len = n_vis + seq_len
-        pos_grid = torch.arange(total_len, device=device).unsqueeze(0)  # (1, total_len)
+        # H-Net Dynamic Byte-Chunking (~4x semantic patch compression, strictly causal!)
+        pack = None
+        hnet_ratio_loss = torch.zeros((), device=device, dtype=h_byte.dtype)
+        comp_ratio = 1.0
+        if self.use_hnet:
+            pack = self.hnet_router.chunk(h_byte)
+            core_txt = pack.chunks
+            hnet_ratio_loss = pack.ratio_loss
+            comp_ratio = float(pack.compression_ratio.item())
+        else:
+            core_txt = h_byte
+
+        # COCONUT Continuous Latent Thought Steps (0 extra params — silent parallel hypothesis vectors!)
+        n_lat = max(0, min(int(latent_steps), 4))
+        if n_lat > 0:
+            lat_seed = core_txt[:, -1:, :].expand(-1, n_lat, -1)
+            core_txt_run = torch.cat([core_txt, lat_seed], dim=1)
+        else:
+            core_txt_run = core_txt
+
+        m_len = core_txt_run.shape[1]
+        x = torch.cat([vis_tokens, core_txt_run], dim=1)
+        attn_mask = self._build_multimodal_mask(n_vis, m_len, device)
+
+        # Map byte-level prompt boundary cleanly onto chunk index (strictly causal!)
+        if prompt_lens is not None:
+            p_end_byte = (prompt_lens.to(device).long() - 1).clamp(min=0, max=seq_len - 1)
+        else:
+            p_end_byte = torch.full((bsz,), seq_len - 1, dtype=torch.long, device=device)
+
+        if pack is not None:
+            p_end_chunk = pack.chunk_idx.gather(1, p_end_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=m_len - 1)
+        else:
+            p_end_chunk = p_end_byte.clamp(min=0, max=m_len - 1)
+        summary_idx = n_vis + p_end_chunk
+
+        total_len = n_vis + m_len
+        pos_grid = torch.arange(total_len, device=device).unsqueeze(0)
         eff_end = torch.where(summary_idx > n_vis, summary_idx - 1, summary_idx).unsqueeze(1)
         p_mask = ((pos_grid >= n_vis) & (pos_grid <= eff_end)).to(x.dtype).unsqueeze(-1)
         prompt_ctx_mean = (x * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
@@ -288,160 +590,160 @@ class EvoOrganism(nn.Module):
         route_weights = F.softmax(route_logits, dim=-1)
         lb_loss = self._compute_load_balance_loss(route_weights)
 
+        # Tier-3 Unbounded Episodic Spore Retrieval (0 trainable params!)
+        spore_tokens = (
+            self.spore_bank.retrieve_spores(route_feat, top_k=2, min_sim=0.30)
+            if (use_spores and len(self.spore_bank) > 0)
+            else None
+        )
+
         emergent_symbols: Optional[torch.Tensor] = None
         bus_tokens: Optional[torch.Tensor] = None
-        bus_commit_loss: torch.Tensor = torch.zeros((), device=device, dtype=x.dtype)
+        bus_commit_loss = torch.zeros((), device=device, dtype=x.dtype)
+        niche_div_loss = torch.zeros((), device=device, dtype=x.dtype)
+        social_emp_loss = torch.zeros((), device=device, dtype=x.dtype)
+        social_emp_mi = 0.0
+        gaussian_surprisal: Optional[torch.Tensor] = None
+        learning_progress: Optional[torch.Tensor] = None
+        verifier_logit: Optional[torch.Tensor] = None
+        colony_primary_share = 1.0
         active_indices: List[int] = []
         cell_traces: Dict[int, List[LoopStepTrace]] = {}
+        next_cell_states: Optional[Dict[int, List[Optional[torch.Tensor]]]] = {} if return_states else None
+        in_cell_states = mem_states.get("cells") if mem_states else None
 
-        if forced_cell_idx is not None:
-            out = self.cells[forced_cell_idx](
-                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
+        if forced_cell_idx is not None or self.num_cells == 1:
+            c_idx = forced_cell_idx if forced_cell_idx is not None else 0
+            st_in = in_cell_states.get(c_idx) if in_cell_states else None
+            out = self.cells[c_idx](
+                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
+                bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
+                add_persona=True, delta_states=st_in, return_delta_states=return_states,
             )
             bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
-            eff_loops_val = out.effective_loops
-            active_indices = [forced_cell_idx]
-            eff_loops = float(eff_loops_val.item()) if isinstance(eff_loops_val, torch.Tensor) else float(eff_loops_val)
+            verifier_logit = out.verifier_logit
+            eff_loops = float(out.effective_loops.item()) if isinstance(out.effective_loops, torch.Tensor) else float(out.effective_loops)
+            active_indices = [c_idx]
             if record_trace:
-                cell_traces[forced_cell_idx] = out.loop_trace
-        elif self.num_cells == 1:
-            out = self.cells[0](
-                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
-            )
-            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
-            final_hidden, mid_hidden = out.hidden, out.mid_hidden
-            jepa_pred = out.jepa_pred
-            halt_kl = out.halt_kl_loss
-            eff_loops_val = out.effective_loops
-            active_indices = [0]
-            eff_loops = float(eff_loops_val.item()) if isinstance(eff_loops_val, torch.Tensor) else float(eff_loops_val)
-            if record_trace:
-                cell_traces[0] = out.loop_trace
-            with torch.no_grad():
-                self.cells[0].usage_ema.mul_(0.95).add_(0.05)
+                cell_traces[c_idx] = out.loop_trace
+            if jepa_target is not None and out.jepa_logvar is not None and out.vis_summary is not None:
+                gaussian_surprisal, learning_progress = self.cells[c_idx].compute_surprisal_and_lp(
+                    out.vis_summary, out.jepa_pred, out.jepa_logvar, jepa_target
+                )
+            if return_states and next_cell_states is not None:
+                next_cell_states[c_idx] = out.delta_states
+            if forced_cell_idx is None:
+                with torch.no_grad():
+                    self.cells[0].usage_ema.mul_(0.95).add_(0.05)
         else:
-            # True Per-Sample Group-Dispatched Top-K Routing:
-            # Each sample routes to its OWN specialist cells (never collapsing mixed batches onto 1 global pair!).
             k = min(self.top_k_cells, self.num_cells)
-            per_sample_top = torch.topk(route_weights, k=k, dim=-1).indices  # (B, k)
+            per_sample_top = torch.topk(route_weights, k=k, dim=-1).indices
             top_lists = per_sample_top.detach().cpu().tolist()
             groups: Dict[Tuple[int, ...], List[int]] = {}
             for b_i, pair in enumerate(top_lists):
-                key = tuple(int(c) for c in pair)
-                groups.setdefault(key, []).append(b_i)
+                groups.setdefault(tuple(int(c) for c in pair), []).append(b_i)
 
-            # Most frequent pair reported in active_indices for clean telemetry
             dominant_pair = max(groups.keys(), key=lambda g: len(groups[g]))
             active_indices = list(dominant_pair)
 
             if len(groups) == 1:
-                # Fast path: single group -> zero scatter overhead
                 primary_idx = dominant_pair[0]
-                out_a = self.cells[primary_idx](
-                    x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
-                )
-                if record_trace:
-                    cell_traces[primary_idx] = out_a.loop_trace
-                bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary, vision_encoder=self.vision_encoder)
-
                 if k >= 2:
                     secondary_idx = dominant_pair[1]
-                    out_b = self.cells[secondary_idx](
-                        out_a.hidden,
-                        num_visual_tokens=n_vis,
-                        loops=loops,
-                        attn_mask=attn_mask,
-                        bus_tokens=bus_tokens,
-                        record_trace=record_trace,
+                    res = self._run_colony_pair(
+                        primary_idx, secondary_idx, x, n_vis, loops, attn_mask, summary_idx,
+                        route_weights[:, primary_idx : primary_idx + 1],
+                        route_weights[:, secondary_idx : secondary_idx + 1],
+                        spore_tokens, record_trace, cell_traces, jepa_target,
+                        delta_states_pair=in_cell_states, return_states=return_states,
                     )
-                    if record_trace:
-                        cell_traces[secondary_idx] = out_b.loop_trace
-                    w_a = route_weights[:, primary_idx : primary_idx + 1]
-                    w_b = route_weights[:, secondary_idx : secondary_idx + 1]
-                    w_sum = torch.clamp(w_a + w_b, min=1e-6)
-                    w_a_n = (w_a / w_sum).unsqueeze(-1)
-                    w_b_n = (w_b / w_sum).unsqueeze(-1)
-                    final_hidden = w_a_n * out_a.hidden + w_b_n * out_b.hidden
-                    mid_hidden = w_a_n * out_a.mid_hidden + w_b_n * out_b.mid_hidden
-                    jepa_pred = (w_a / w_sum) * out_a.jepa_pred + (w_b / w_sum) * out_b.jepa_pred
-                    halt_kl = 0.5 * (out_a.halt_kl_loss + out_b.halt_kl_loss)
-                    eff_loops = 0.5 * (float(out_a.effective_loops.item()) + float(out_b.effective_loops.item()))
+                    final_hidden, mid_hidden = res["final_h"], res["mid_h"]
+                    jepa_pred = res["jepa_pred"]
+                    bus_tokens, emergent_symbols = res["bus_tokens"], res["emergent_symbols"]
+                    bus_commit_loss = res["bus_commit"]
+                    halt_kl, eff_loops = res["halt_kl"], res["eff_loops"]
+                    niche_div_loss = res["niche_div"]
+                    social_emp_loss, social_emp_mi = res["social_emp_loss"], res["social_emp_mi"]
+                    gaussian_surprisal, learning_progress = res["surprisal"], res["lp"]
+                    verifier_logit = res["verifier_logit"]
+                    colony_primary_share = res["primary_share"]
+                    if return_states and res["cell_states"] is not None:
+                        next_cell_states = res["cell_states"]
                 else:
-                    final_hidden, mid_hidden = out_a.hidden, out_a.mid_hidden
-                    jepa_pred = out_a.jepa_pred
-                    halt_kl = out_a.halt_kl_loss
-                    eff_loops = float(out_a.effective_loops.item())
+                    out_a = self.cells[primary_idx](
+                        x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
+                        bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx, add_persona=True,
+                    )
+                    bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary, vision_encoder=self.vision_encoder)
+                    final_hidden, mid_hidden, jepa_pred = out_a.hidden, out_a.mid_hidden, out_a.jepa_pred
+                    halt_kl, eff_loops, verifier_logit = out_a.halt_kl_loss, float(out_a.effective_loops.item()), out_a.verifier_logit
             else:
-                # Per-sample multi-group dispatch: genuinely isolates specialists within mixed batches!
                 final_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
                 mid_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
                 jepa_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
                 bus_tok_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
                 sym_parts: List[torch.Tensor] = [torch.empty(0, device=device, dtype=torch.long)] * bsz
+                ver_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
+                surp_parts: List[Optional[torch.Tensor]] = [None] * bsz
+                lp_parts: List[Optional[torch.Tensor]] = [None] * bsz
                 halt_acc = torch.zeros((), device=device, dtype=x.dtype)
                 commit_acc = torch.zeros((), device=device, dtype=x.dtype)
-                eff_acc = 0.0
+                niche_acc = torch.zeros((), device=device, dtype=x.dtype)
+                semp_acc = torch.zeros((), device=device, dtype=x.dtype)
+                eff_acc, mi_acc, share_acc = 0.0, 0.0, 0.0
 
                 for pair, idxs in groups.items():
                     idx_t = torch.tensor(idxs, dtype=torch.long, device=device)
                     frac = len(idxs) / float(bsz)
                     x_g = x.index_select(0, idx_t)
                     sum_g = summary_idx.index_select(0, idx_t)
+                    sp_g = spore_tokens.index_select(0, idx_t) if spore_tokens is not None else None
+                    jt_g = jepa_target.index_select(0, idx_t) if jepa_target is not None else None
                     rec_g = record_trace and (0 in idxs)
-                    primary_idx = pair[0]
-                    out_a = self.cells[primary_idx](
-                        x_g, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=rec_g, summary_token_idx=sum_g
-                    )
-                    if rec_g:
-                        cell_traces[primary_idx] = out_a.loop_trace
-                    bt_g, sym_g, bc_g, _ = self.fsq_bus(out_a.cell_summary, vision_encoder=self.vision_encoder)
-                    commit_acc = commit_acc + frac * bc_g
+                    rw_g = route_weights.index_select(0, idx_t)
 
-                    if k >= 2:
-                        secondary_idx = pair[1]
-                        out_b = self.cells[secondary_idx](
-                            out_a.hidden,
-                            num_visual_tokens=n_vis,
-                            loops=loops,
-                            attn_mask=attn_mask,
-                            bus_tokens=bt_g,
-                            record_trace=rec_g,
-                        )
-                        if rec_g:
-                            cell_traces[secondary_idx] = out_b.loop_trace
-                        rw_g = route_weights.index_select(0, idx_t)
-                        w_a = rw_g[:, primary_idx : primary_idx + 1]
-                        w_b = rw_g[:, secondary_idx : secondary_idx + 1]
-                        w_sum = torch.clamp(w_a + w_b, min=1e-6)
-                        w_a_n = (w_a / w_sum).unsqueeze(-1)
-                        w_b_n = (w_b / w_sum).unsqueeze(-1)
-                        fh_g = w_a_n * out_a.hidden + w_b_n * out_b.hidden
-                        mh_g = w_a_n * out_a.mid_hidden + w_b_n * out_b.mid_hidden
-                        jp_g = (w_a / w_sum) * out_a.jepa_pred + (w_b / w_sum) * out_b.jepa_pred
-                        halt_acc = halt_acc + frac * 0.5 * (out_a.halt_kl_loss + out_b.halt_kl_loss)
-                        eff_acc += frac * 0.5 * (float(out_a.effective_loops.item()) + float(out_b.effective_loops.item()))
-                    else:
-                        fh_g, mh_g, jp_g = out_a.hidden, out_a.mid_hidden, out_a.jepa_pred
-                        halt_acc = halt_acc + frac * out_a.halt_kl_loss
-                        eff_acc += frac * float(out_a.effective_loops.item())
+                    res = self._run_colony_pair(
+                        pair[0], pair[1], x_g, n_vis, loops, attn_mask, sum_g,
+                        rw_g[:, pair[0] : pair[0] + 1], rw_g[:, pair[1] : pair[1] + 1],
+                        sp_g, rec_g, cell_traces, jt_g,
+                    )
+                    commit_acc = commit_acc + frac * res["bus_commit"]
+                    halt_acc = halt_acc + frac * res["halt_kl"]
+                    niche_acc = niche_acc + frac * res["niche_div"]
+                    semp_acc = semp_acc + frac * res["social_emp_loss"]
+                    eff_acc += frac * res["eff_loops"]
+                    mi_acc += frac * res["social_emp_mi"]
+                    share_acc += frac * res["primary_share"]
 
                     for local_i, orig_i in enumerate(idxs):
-                        final_parts[orig_i] = fh_g[local_i]
-                        mid_parts[orig_i] = mh_g[local_i]
-                        jepa_parts[orig_i] = jp_g[local_i]
-                        bus_tok_parts[orig_i] = bt_g[local_i]
-                        sym_parts[orig_i] = sym_g[local_i]
+                        final_parts[orig_i] = res["final_h"][local_i]
+                        mid_parts[orig_i] = res["mid_h"][local_i]
+                        jepa_parts[orig_i] = res["jepa_pred"][local_i]
+                        bus_tok_parts[orig_i] = res["bus_tokens"][local_i]
+                        sym_parts[orig_i] = res["emergent_symbols"][local_i]
+                        ver_parts[orig_i] = res["verifier_logit"][local_i]
+                        if res["surprisal"] is not None:
+                            surp_parts[orig_i] = res["surprisal"][local_i]
+                            lp_parts[orig_i] = res["lp"][local_i]
 
                 final_hidden = torch.stack(final_parts, dim=0)
                 mid_hidden = torch.stack(mid_parts, dim=0)
                 jepa_pred = torch.stack(jepa_parts, dim=0)
                 bus_tokens = torch.stack(bus_tok_parts, dim=0)
                 emergent_symbols = torch.stack(sym_parts, dim=0)
+                verifier_logit = torch.stack(ver_parts, dim=0)
+                if all(p is not None for p in surp_parts):
+                    gaussian_surprisal = torch.stack([p for p in surp_parts if p is not None], dim=0)
+                    learning_progress = torch.stack([p for p in lp_parts if p is not None], dim=0)
                 bus_commit_loss = commit_acc
                 halt_kl = halt_acc
+                niche_div_loss = niche_acc
+                social_emp_loss = semp_acc
+                social_emp_mi = mi_acc
+                colony_primary_share = share_acc
                 eff_loops = eff_acc
 
             mean_probs = route_weights.mean(dim=0)
@@ -449,15 +751,51 @@ class EvoOrganism(nn.Module):
                 for idx, c in enumerate(self.cells):
                     c.usage_ema.mul_(0.95).add_(0.05 * float(mean_probs[idx].item()))
 
-        jepa_target: Optional[torch.Tensor] = None
-        if next_images is not None:
-            with torch.no_grad():
-                jepa_target = self.target_vision_encoder(next_images).mean(dim=1)
+        # Strip optional trailing COCONUT latent slots before mapping chunks back to byte positions
+        txt_chunks_final = final_hidden[:, n_vis : n_vis + core_txt.shape[1], :]
+        txt_chunks_mid = mid_hidden[:, n_vis : n_vis + core_txt.shape[1], :]
+        if n_lat > 0:
+            # Blend converged COCONUT latent summary into the final chunk before speaking!
+            lat_summary = final_hidden[:, n_vis + core_txt.shape[1] :, :].mean(dim=1, keepdim=True)
+            txt_chunks_final = torch.cat(
+                [txt_chunks_final[:, :-1, :], 0.5 * (txt_chunks_final[:, -1:, :] + lat_summary)], dim=1
+            )
 
-        # Motor Coda translates converged cellular thought into fluent language logits!
-        final_hidden = self._run_shell_blocks(self.coda, final_hidden, attn_mask)
-        logits = F.linear(self.final_norm(final_hidden[:, n_vis:, :]), self.token_emb.weight)
-        mid_logits = F.linear(self.final_norm(mid_hidden[:, n_vis:, :]), self.token_emb.weight)
+        # H-Net Dechunking back to full byte resolution (100% strictly causal!)
+        if pack is not None:
+            dec_in = self.hnet_router.dechunk(h_byte, txt_chunks_final, pack)
+            mid_byte = self.hnet_router.dechunk(h_byte, txt_chunks_mid, pack)
+        else:
+            dec_in = txt_chunks_final
+            mid_byte = txt_chunks_mid
+
+        # Motor Coda (Causal FlashAttention + Gated DeltaNet!)
+        coda_in = mem_states.get("coda") if mem_states else None
+        if return_states:
+            coda_out, coda_out_states = self._run_shell_blocks(self.coda, dec_in, attn_mask=None, delta_states=coda_in, return_states=True)
+        else:
+            coda_out = self._run_shell_blocks(self.coda, dec_in, attn_mask=None, delta_states=coda_in, return_states=False)
+            coda_out_states = None
+
+        logits = F.linear(self.final_norm(coda_out), self.token_emb.weight)
+        mid_logits = F.linear(self.final_norm(mid_byte), self.token_emb.weight)
+        mtp_logits = self._compute_mtp_logits(coda_out)
+
+        # Memory Empowerment I(M_write; h_future) + Spore Candidate vector
+        half_t = max(1, seq_len // 2)
+        mem_sum = dec_in[:, :half_t, :].mean(dim=1)
+        fut_sum = coda_out[:, half_t:, :].mean(dim=1) if seq_len > 1 else coda_out[:, 0, :]
+        mem_emp_loss, mem_mi_t, _ = self.empowerment.memory_empowerment(mem_sum, fut_sum)
+        spore_cand = (
+            route_feat.detach(),
+            torch.stack([mem_sum.detach(), fut_sum.detach()], dim=1),  # (B, 2, D)
+        )
+
+        out_states = (
+            {"prelude": pre_out, "cells": next_cell_states, "coda": coda_out_states}
+            if return_states
+            else None
+        )
 
         return OrganismForwardOutput(
             logits=logits,
@@ -474,6 +812,20 @@ class EvoOrganism(nn.Module):
             effective_loops=eff_loops,
             bus_commit_loss=bus_commit_loss,
             cell_traces=cell_traces,
+            mtp_logits=mtp_logits,
+            hnet_ratio_loss=hnet_ratio_loss,
+            compression_ratio=comp_ratio,
+            niche_div_loss=niche_div_loss,
+            social_emp_loss=social_emp_loss,
+            social_emp_mi=social_emp_mi,
+            mem_emp_loss=mem_emp_loss,
+            mem_emp_mi=float(mem_mi_t.item()),
+            gaussian_surprisal=gaussian_surprisal,
+            learning_progress=learning_progress,
+            verifier_logit=verifier_logit,
+            colony_primary_share=colony_primary_share,
+            spore_candidate=spore_cand,
+            mem_states=out_states,
         )
 
     def forward_text_only(
@@ -481,22 +833,135 @@ class EvoOrganism(nn.Module):
         input_ids: torch.Tensor,
         loops: Optional[int] = None,
         use_eager_cell: bool = False,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        fixed_chunks: Optional[int] = None,
+        mem_states: Optional[Dict[str, Any]] = None,
+        return_states: bool = False,
+    ) -> TextPretrainOutput:
         """
-        Ultra-fast pure-text pretraining forward pass (skips Vision & Voice during Stage 1 Language Pretraining).
-        Trains the exact same `token_emb`, `engram_ram`, `prelude`, `cells[0]`, `coda`, and `final_norm`!
+        Blazing-Fast Tokenizer-Free Stage 1 Pretraining Forward Pass:
+          - Raw UTF-8 Bytes -> Engram O(1) RAM -> Causal Prelude (FlashAttn + Gated DeltaNet)
+          - H-Net Dynamic Byte-Chunking (~4x compression with optional `fixed_chunks` for ZERO torch.compile recompiles!)
+          - Deep LoopedCell (mHC 2-stream + Gated DeltaNet + Truncated Loop BPTT)
+          - Strictly-Causal H-Net Dechunking -> Motor Coda -> Next-Byte Logits + MTP 2-Step Lookahead!
         """
-        base_txt = self.token_emb(input_ids)
-        x = base_txt + self.engram_ram(input_ids, base_txt)
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
 
-        # Pass `attn_mask=None` so SDPA uses hardware FlashAttention `is_causal=True` (2-3x faster & ~40% less VRAM on H200!)
-        x = self._run_shell_blocks(self.prelude, x, None)
+        base_txt = self.token_emb(input_ids)
+        x_in = base_txt + self.engram_ram(input_ids, base_txt)
+
+        pre_in = mem_states.get("prelude") if mem_states else None
+        if return_states:
+            h_byte, pre_out = self._run_shell_blocks(self.prelude, x_in, attn_mask=None, delta_states=pre_in, return_states=True)
+        else:
+            h_byte = self._run_shell_blocks(self.prelude, x_in, attn_mask=None, delta_states=pre_in, return_states=False)
+            pre_out = None
+
         cell0 = getattr(self.cells[0], "_orig_mod", self.cells[0]) if use_eager_cell else self.cells[0]
-        out = cell0(x, num_visual_tokens=1, loops=loops, attn_mask=None, record_trace=False)
-        final_h = self._run_shell_blocks(self.coda, out.hidden, None)
-        logits = F.linear(self.final_norm(final_h), self.token_emb.weight)
-        mid_logits = F.linear(self.final_norm(out.mid_hidden), self.token_emb.weight)
-        return logits, mid_logits, out.halt_kl_loss, out.effective_loops
+        cell_in = mem_states.get("cell0") if mem_states else None
+
+        if self.use_hnet:
+            pack = self.hnet_router.chunk(h_byte, fixed_chunks=fixed_chunks)
+            out = cell0(
+                pack.chunks,
+                num_visual_tokens=1,
+                loops=loops,
+                attn_mask=None,
+                record_trace=False,
+                delta_states=cell_in,
+                return_delta_states=return_states,
+            )
+            dec_in = self.hnet_router.dechunk(h_byte, out.hidden, pack)
+            mid_byte = self.hnet_router.dechunk(h_byte, out.mid_hidden, pack)
+            hnet_ratio_loss = pack.ratio_loss
+            comp_ratio = pack.compression_ratio
+        else:
+            out = cell0(
+                h_byte,
+                num_visual_tokens=1,
+                loops=loops,
+                attn_mask=None,
+                record_trace=False,
+                delta_states=cell_in,
+                return_delta_states=return_states,
+            )
+            dec_in = out.hidden
+            mid_byte = out.mid_hidden
+            hnet_ratio_loss = torch.zeros((), device=device, dtype=h_byte.dtype)
+            comp_ratio = torch.ones((), device=device, dtype=torch.float32)
+
+        coda_in = mem_states.get("coda") if mem_states else None
+        if return_states:
+            coda_out, coda_out_states = self._run_shell_blocks(self.coda, dec_in, attn_mask=None, delta_states=coda_in, return_states=True)
+        else:
+            coda_out = self._run_shell_blocks(self.coda, dec_in, attn_mask=None, delta_states=coda_in, return_states=False)
+            coda_out_states = None
+
+        logits = F.linear(self.final_norm(coda_out), self.token_emb.weight)
+        mid_logits = F.linear(self.final_norm(mid_byte), self.token_emb.weight)
+        mtp_logits = self._compute_mtp_logits(coda_out)
+
+        half_t = max(1, seq_len // 2)
+        mem_sum = dec_in[:, :half_t, :].mean(dim=1)
+        fut_sum = coda_out[:, half_t:, :].mean(dim=1) if seq_len > 1 else coda_out[:, 0, :]
+        mem_emp_loss, mem_mi_t, _ = self.empowerment.memory_empowerment(mem_sum, fut_sum)
+
+        out_states = (
+            {"prelude": pre_out, "cell0": out.delta_states, "coda": coda_out_states}
+            if return_states
+            else None
+        )
+        return TextPretrainOutput(
+            logits=logits,
+            mid_logits=mid_logits,
+            mtp_logits=mtp_logits,
+            halt_kl_loss=out.halt_kl_loss,
+            effective_loops=out.effective_loops,
+            hnet_ratio_loss=hnet_ratio_loss,
+            compression_ratio=comp_ratio,
+            mem_emp_loss=mem_emp_loss,
+            mem_emp_mi=mem_mi_t,
+            mem_states=out_states,
+        )
+
+    @torch.no_grad()
+    def stream_infinite_text(
+        self,
+        token_ids: torch.Tensor,
+        segment_len: int = 512,
+        loops: Optional[int] = None,
+        bud_spores: bool = True,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """
+        Process an ARBITRARILY LONG raw UTF-8 sequence (T = 10,000 .. 1,000,000+ bytes!) with CONSTANT O(1) VRAM:
+          - Carries exact Gated DeltaNet FP32 memory states across segments.
+          - Buds high-Empowerment Episodic Spores into `self.spore_bank` (0 trainable params!).
+        Returns `(last_segment_logits, persistent_mem_states)`.
+        """
+        self.eval()
+        total_len = token_ids.shape[1]
+        states: Optional[Dict[str, Any]] = None
+        last_logits = None
+        for seg_idx, start in enumerate(range(0, total_len, segment_len)):
+            seg = token_ids[:, start : start + segment_len]
+            out = self.forward_text_only(seg, loops=loops, use_eager_cell=True, mem_states=states, return_states=True)
+            states = out.mem_states
+            last_logits = out.logits
+            if bud_spores and seg.shape[1] >= 16:
+                emb = self.token_emb(seg)
+                k_vec = emb.mean(dim=1)[0]
+                t_toks = torch.stack([emb[:, : seg.shape[1] // 2].mean(dim=1)[0], emb[:, seg.shape[1] // 2 :].mean(dim=1)[0]], dim=0)
+                self.spore_bank.maybe_bud_spore(
+                    key_vec=k_vec,
+                    summary_tokens=t_toks,
+                    lp_score=0.5,
+                    emp_score=float(out.mem_emp_mi.item()),
+                    step=seg_idx,
+                    epoch="stream",
+                    snippet=f"stream_seg_{seg_idx}",
+                )
+        assert last_logits is not None and states is not None
+        return last_logits, states
 
     def compute_response_log_probs(
         self,
@@ -506,23 +971,25 @@ class EvoOrganism(nn.Module):
         pad_id: int,
         loops: Optional[int] = None,
         return_tokens: bool = False,
+        return_verifier: bool = False,
     ):
-        """Compute mean per-token log-probability and entropy over generated response tokens (for Darwinian GRPO)."""
         inp = full_ids[:, :-1]
         tgt = full_ids[:, 1:]
         out = self.forward(images=images, input_ids=inp, loops=loops, prompt_lens=prompt_lens)
         log_p = F.log_softmax(out.logits.float(), dim=-1)
-        tok_lp = log_p.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)  # (B, L-1)
+        tok_lp = log_p.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
 
         bsz, seq_m1 = tgt.shape
         pos = torch.arange(seq_m1, device=tgt.device).unsqueeze(0)
         start = (prompt_lens.to(tgt.device).long() - 1).clamp(min=0).unsqueeze(1)
-        resp_mask = ((pos >= start) & (tgt != pad_id)).float()  # (B, L-1)
+        resp_mask = ((pos >= start) & (tgt != pad_id)).float()
 
         seq_lp = (tok_lp * resp_mask).sum(dim=1) / resp_mask.sum(dim=1).clamp(min=1.0)
         probs = log_p.exp()
         tok_ent = -(probs * log_p).sum(dim=-1)
         mean_ent = (tok_ent * resp_mask).sum() / resp_mask.sum().clamp(min=1.0)
+        if return_verifier and return_tokens:
+            return seq_lp, mean_ent, tok_lp, resp_mask, out.verifier_logit
         if return_tokens:
             return seq_lp, mean_ent, tok_lp, resp_mask
         return seq_lp, mean_ent
@@ -532,12 +999,12 @@ class EvoOrganism(nn.Module):
         self,
         prompt: str,
         tokenizer,
-        max_new_tokens: int = 48,
+        max_new_tokens: int = 96,
         loops: Optional[int] = None,
         temperature: float = 0.75,
-        repetition_penalty: float = 1.2,
+        repetition_penalty: float = 1.15,
     ) -> str:
-        """Sample fluent text continuation during Stage 1 Language Pretraining to inspect language quality live."""
+        """Sample fluent UTF-8 continuation during Stage 1 Pretraining to watch language emerge live."""
         self.eval()
         device = next(self.parameters()).device
         raw_ids = (
@@ -551,10 +1018,9 @@ class EvoOrganism(nn.Module):
         for _ in range(max_new_tokens):
             ctx = seq[-self.max_seq_len :]
             inp = torch.tensor([ctx], dtype=torch.long, device=device)
-            # Use eager `_orig_mod` for 28-token eval previews so torch.compile NEVER recompiles 28 times!
-            logits, _, _, _ = self.forward_text_only(inp, loops=loops, use_eager_cell=True)
+            out = self.forward_text_only(inp, loops=loops, use_eager_cell=True)
             step_logits = self._apply_repetition_penalty(
-                logits[0, -1],
+                out.logits[0, -1],
                 seq[prompt_len:],
                 penalty=repetition_penalty,
                 block_tokens={tokenizer.PAD_ID, tokenizer.BOS_ID},
@@ -579,13 +1045,6 @@ class EvoOrganism(nn.Module):
         loops: Optional[int] = None,
         max_vocal_frames: int = 16,
     ) -> torch.Tensor:
-        """
-        End-to-end differentiable vocal evolution:
-          1. Cell 0 (Broca) encodes text sequence -> predicts 8 physical vocal-tract controls.
-          2. DifferentiableVocalTract renders real 16kHz audio waveform.
-          3. Organism's Ear computes Multi-Resolution STFT loss against target waveform
-             (real human WAV if provided, else canonical articulatory acoustic target) + articulatory guidance.
-        """
         device = next(self.parameters()).device
         ids_list = [tokenizer.encode(t[:max_vocal_frames], max_len=max_vocal_frames, add_bos=False, add_eos=False) for t in texts]
         inp = torch.tensor(ids_list, dtype=torch.long, device=device)
@@ -599,8 +1058,8 @@ class EvoOrganism(nn.Module):
             loops=min(3, loops if loops is not None else self.default_loops),
             attn_mask=causal_mask,
         )
-        pred_ctrl = self.vocal_tract.predict_controls(self.final_norm(out.hidden))  # (B, T, 8)
-        pred_wave = self.vocal_tract.synthesize_waveform(pred_ctrl)  # (B, S)
+        pred_ctrl = self.vocal_tract.predict_controls(self.final_norm(out.hidden))
+        pred_wave = self.vocal_tract.synthesize_waveform(pred_ctrl)
 
         tgt_ctrls = torch.stack(
             [text_to_target_controls(t[:max_vocal_frames], seq_len=seq_len, device=device) for t in texts],
@@ -608,7 +1067,6 @@ class EvoOrganism(nn.Module):
         )
         ctrl_loss = F.smooth_l1_loss(pred_ctrl, tgt_ctrls)
 
-        # Build target acoustic waveforms (prefer real human WAV recordings when available!)
         synth_tgt_wave = self.vocal_tract.synthesize_waveform(tgt_ctrls).detach()
         if real_target_waves is not None:
             s_len = pred_wave.shape[1]
@@ -616,10 +1074,7 @@ class EvoOrganism(nn.Module):
             for i, rw in enumerate(real_target_waves):
                 if rw is not None and rw.numel() >= 512:
                     w = rw.to(device)
-                    if w.numel() < s_len:
-                        w = F.pad(w, (0, s_len - w.numel()))
-                    else:
-                        w = w[:s_len]
+                    w = F.pad(w, (0, s_len - w.numel())) if w.numel() < s_len else w[:s_len]
                     tgt_waves_list.append(w)
                 else:
                     tgt_waves_list.append(synth_tgt_wave[i])
@@ -640,7 +1095,6 @@ class EvoOrganism(nn.Module):
         max_frames: int = 28,
         loops: Optional[int] = None,
     ) -> torch.Tensor:
-        """Synthesize a 16kHz audio waveform purely from the organism's own neural vocal tract (0 external TTS)."""
         self.eval()
         device = next(self.parameters()).device
         clean = text.strip()[:max_frames] or "a"
@@ -668,17 +1122,11 @@ class EvoOrganism(nn.Module):
         trans_input_ids: torch.Tensor,
         loops: Optional[int] = None,
     ) -> torch.Tensor:
-        """
-        Neural Broca Translator (0 extra parameters!):
-        Cell 0 (Broca Language Cell) attends via its Gated Cross-Attention directly onto
-        the 4 discrete FSQ bus_tokens emitted by any specialist cell, translating them into English.
-        """
         _, seq_len = trans_input_ids.shape
         device = trans_input_ids.device
         txt_tokens = self.token_emb(trans_input_ids)
         causal_mask = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
 
-        # Cell 0 cross-attends directly to the incoming FSQ discrete tokens
         out = self.cells[0](
             txt_tokens,
             num_visual_tokens=1,
@@ -697,7 +1145,6 @@ class EvoOrganism(nn.Module):
         penalty: float = 1.12,
         block_tokens: Optional[set[int]] = None,
     ) -> torch.Tensor:
-        """Apply frequency + repetition penalty and ban >2 consecutive identical tokens."""
         adjusted = logits_1d.clone()
         if block_tokens:
             for bt in block_tokens:
@@ -706,20 +1153,22 @@ class EvoOrganism(nn.Module):
         if not recent_tokens:
             return adjusted
 
-        window = recent_tokens[-16:]
+        # Gentle byte-friendly window (bytes naturally repeat letters like 'e','t',' ', so avoid crushing valid English!)
+        window = recent_tokens[-20:]
         counts: Dict[int, int] = {}
         for tok in window:
             counts[tok] = counts.get(tok, 0) + 1
         for tok, cnt in counts.items():
-            if 0 <= tok < adjusted.shape[0]:
+            if 0 <= tok < adjusted.shape[0] and cnt >= 3:
+                eff_cnt = min(cnt - 2, 4)
                 if adjusted[tok] > 0:
-                    adjusted[tok] = adjusted[tok] / (penalty ** min(cnt, 4))
+                    adjusted[tok] = adjusted[tok] / (penalty ** eff_cnt)
                 else:
-                    adjusted[tok] = adjusted[tok] * (penalty ** min(cnt, 4))
-                adjusted[tok] = adjusted[tok] - 0.15 * cnt
+                    adjusted[tok] = adjusted[tok] * (penalty ** eff_cnt)
+                adjusted[tok] = adjusted[tok] - 0.08 * eff_cnt
 
-        # Hard ban emitting the same token 3+ times in a row (kills '|||||' and '<THINK><THINK>' loops)
-        if len(recent_tokens) >= 2 and recent_tokens[-1] == recent_tokens[-2]:
+        # Ban 4+ identical consecutive bytes/tokens (allows valid 'll', 'oo', '1000' while killing runaway loops!)
+        if len(recent_tokens) >= 3 and recent_tokens[-1] == recent_tokens[-2] == recent_tokens[-3]:
             tok = recent_tokens[-1]
             if 0 <= tok < adjusted.shape[0]:
                 adjusted[tok] = float("-inf")
@@ -730,13 +1179,12 @@ class EvoOrganism(nn.Module):
         self,
         bus_tokens: Optional[torch.Tensor],
         tokenizer: SymbolTokenizer,
-        max_new_tokens: int = 44,
+        max_new_tokens: int = 80,
         loops: Optional[int] = None,
-        repetition_penalty: float = 1.25,
+        repetition_penalty: float = 1.15,
     ) -> str:
-        """Generate a free-form English explanation directly from discrete FSQ bus_tokens using Cell 0."""
         if bus_tokens is None:
-            return "(no FSQ bus tokens)"
+            return "(no emergent bus tokens)"
         self.eval()
         device = next(self.parameters()).device
         bt = bus_tokens[:1].to(device)
@@ -745,7 +1193,6 @@ class EvoOrganism(nn.Module):
         seq = [tok for tok in prompt_ids if tok != tokenizer.PAD_ID]
         prompt_len = len(seq)
 
-        # Broca is trained at <= 3 loops; running it at 50 loops wastes 16x compute and degrades gloss quality!
         broca_loops = min(3, loops if loops is not None else self.default_loops)
         for step_i in range(max_new_tokens):
             if len(seq) >= self.max_seq_len:
@@ -753,7 +1200,7 @@ class EvoOrganism(nn.Module):
             inp = torch.tensor([seq], dtype=torch.long, device=device)
             logits = self.forward_broca_translate(bt, inp, loops=broca_loops)
             block = {tokenizer.PAD_ID, tokenizer.BOS_ID}
-            if step_i < 4:
+            if step_i < 6:
                 block.add(tokenizer.EOS_ID)
             step_logits = self._apply_repetition_penalty(
                 logits[0, -1], seq[prompt_len:], penalty=repetition_penalty, block_tokens=block
@@ -767,55 +1214,38 @@ class EvoOrganism(nn.Module):
 
     @staticmethod
     def _sample_adaptive_token(logits_1d: torch.Tensor, phase: str = "ans") -> Tuple[int, float]:
-        """
-        Self-Regulated Adaptive Decoding (Confidence x Entropy Temperature + Min-P, 0 hardcoded temp!):
-          - Computes model's own certainty `p_max` and Shannon entropy `H` at each token.
-          - Effective temperature: T_eff = clamp(p_max * sqrt(H), 0.05, 0.80)
-              * Young/unsure model (low p_max, flat tail) -> T_eff automatically drops low (no gibberish drift!)
-              * Exact math/code/fact (p_max -> 1, low H) -> Min-P keeps only the exact winner (deterministic!)
-              * Mature model with 2-4 natural human phrasings -> T_eff breathes smoothly among valid choices only!
-        """
         raw_probs = F.softmax(logits_1d, dim=-1)
         p_max = float(raw_probs.max().item())
         safe_log = torch.where(raw_probs > 1e-9, raw_probs.clamp_min(1e-9).log(), torch.zeros_like(raw_probs))
         entropy = float(-(raw_probs * safe_log).sum().item())
+        h_sqrt = math.sqrt(max(entropy, 0.0))
 
-        t_eff = max(0.05, min(0.80, p_max * math.sqrt(max(entropy, 0.0))))
-        if phase == "think":
-            t_eff = max(0.05, t_eff * 0.50)
-
-        scaled_probs = F.softmax(logits_1d / t_eff, dim=-1)
-        # Adaptive Min-P: tighter noise cutoff when uncertain, relaxed slightly when confident
-        min_p_ratio = 0.12 + 0.18 * (1.0 - p_max)
-        threshold = min_p_ratio * scaled_probs.max()
-        filtered = scaled_probs.masked_fill(scaled_probs < threshold, 0.0)
-        denom = filtered.sum()
-        if float(denom.item()) <= 1e-8:
+        t_eff = max(0.05, min(0.75, p_max * h_sqrt * (0.45 if phase == "think" else 0.90)))
+        if t_eff <= 0.10 or p_max >= 0.92:
             return int(logits_1d.argmax(dim=-1).item()), t_eff
-        choice = int(torch.multinomial(filtered / denom, num_samples=1).item())
-        return choice, t_eff
+
+        probs = F.softmax(logits_1d / t_eff, dim=-1)
+        min_p = 0.12 if phase == "think" else 0.08
+        keep = probs >= (probs.max() * min_p)
+        if int(keep.sum().item()) <= 1:
+            return int(logits_1d.argmax(dim=-1).item()), t_eff
+        filtered = torch.where(keep, probs, torch.zeros_like(probs))
+        filtered = filtered / filtered.sum().clamp_min(1e-9)
+        return int(torch.multinomial(filtered, 1).item()), t_eff
 
     @staticmethod
-    def _sample_next_token(logits_1d: torch.Tensor, temperature: Optional[float] = 0.0, top_p: float = 0.90) -> int:
-        """Greedy argmax when temperature == 0, Adaptive Entropy+Min-P when None/<0, or Top-p when > 0."""
-        if temperature is None or temperature < 0.0:
-            tok, _ = EvoOrganism._sample_adaptive_token(logits_1d)
-            return tok
+    def _sample_next_token(logits_1d: torch.Tensor, temperature: float = 0.55, top_p: float = 0.90) -> int:
         if temperature <= 1e-4:
             return int(logits_1d.argmax(dim=-1).item())
-        scaled = logits_1d / temperature
-        probs = F.softmax(scaled, dim=-1)
-        if 0.0 < top_p < 1.0:
-            sorted_probs, sorted_idx = torch.sort(probs, descending=True)
-            cum_probs = torch.cumsum(sorted_probs, dim=-1)
-            remove_mask = cum_probs > top_p
-            remove_mask[..., 1:] = remove_mask[..., :-1].clone()
-            remove_mask[..., 0] = False
-            sorted_probs = sorted_probs.masked_fill(remove_mask, 0.0)
-            denom = sorted_probs.sum().clamp(min=1e-8)
-            choice = int(torch.multinomial(sorted_probs / denom, num_samples=1).item())
-            return int(sorted_idx[choice].item())
-        return int(torch.multinomial(probs, num_samples=1).item())
+        probs = F.softmax(logits_1d / temperature, dim=-1)
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        cutoff = cum_probs > top_p
+        cutoff[0] = False
+        sorted_probs[cutoff] = 0.0
+        sorted_probs = sorted_probs / sorted_probs.sum().clamp_min(1e-9)
+        choice = int(torch.multinomial(sorted_probs, 1).item())
+        return int(sorted_idx[choice].item())
 
     @torch.no_grad()
     def generate_with_reasoning(
@@ -823,16 +1253,17 @@ class EvoOrganism(nn.Module):
         image: torch.Tensor,
         prompt: str,
         tokenizer: SymbolTokenizer,
-        max_new_tokens: int = 96,
+        max_new_tokens: int = 180,
         loops: Optional[int] = None,
         forced_cell_idx: Optional[int] = None,
+        include_broca: bool = True,
         repetition_penalty: float = 1.12,
-        temperature: Optional[float] = 0.0,
+        temperature: Optional[float] = None,
         top_p: float = 0.90,
         stream_callback: Optional[Callable[[str, object], None]] = None,
-        include_broca: bool = True,
+        latent_steps: int = 2,
     ) -> Dict[str, object]:
-        """Fast autoregressive generation with cached visual tokens, Top-p sampling & live streaming callbacks."""
+        """Generate structured `<THINK>...</THINK><ANS>...</ANS>` with COCONUT latent steps + Self-Verifier intuition!"""
         self.eval()
         device = next(self.parameters()).device
         img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
@@ -840,63 +1271,61 @@ class EvoOrganism(nn.Module):
         cached_vis = self.vision_encoder(img)
         jepa_vec = cached_vis.mean(dim=1).squeeze(0).detach().cpu()
 
-        prompt_ids = tokenizer.encode(prompt, max_len=self.max_seq_len, add_bos=True, add_eos=False)
-        seq = [tok for tok in prompt_ids if tok != tokenizer.PAD_ID]
+        # Byte sequences are ~3.5-4x longer than BPE; scale max_new_tokens gracefully for byte codec
+        eff_max_new = max_new_tokens if self.vocab_size == BYTE_VOCAB_SIZE else min(max_new_tokens, 96)
+        prompt_ids = tokenizer.encode(prompt, max_len=max(32, self.max_seq_len - 32), add_bos=True, add_eos=False)
+        seq = [tok for tok in prompt_ids if tok != tokenizer.PAD_ID] or [tokenizer.BOS_ID]
         prompt_len = len(seq)
-        if not seq:
-            seq = [tokenizer.BOS_ID]
-            prompt_len = 1
-
-        last_symbols: Optional[List[int]] = None
-        last_bus_tokens: Optional[torch.Tensor] = None
-        first_jepa_pred: Optional[torch.Tensor] = None
-        active_cells: List[int] = [0]
-        first_step_traces: Dict[int, List[LoopStepTrace]] = {}
 
         think_id = tokenizer.special_tags["<THINK>"]
         end_think_id = tokenizer.special_tags["</THINK>"]
         ans_id = tokenizer.special_tags["<ANS>"]
         end_ans_id = tokenizer.end_ans_id
 
-        # Prompt-only structural tags must NEVER be emitted inside generated <THINK> or <ANS>
         base_block = {tokenizer.PAD_ID, tokenizer.BOS_ID, tokenizer.SEP_ID}
         for tag_name in (
             "<MEM>", "</MEM>", "<ERR>", "</ERR>", "<LANG>", "<MATH>", "<PHYS>",
-            "<BIO>", "<CS>", "<PROOF>", "<EQ>", "<CODE>", "<LEAN>", "<TRANS>",
+            "<BIO>", "<CS>", "<PROOF>", "<EQ>", "<CODE>", "<LEAN>", "<TRANS>", "<LATENT>",
         ):
             tid = tokenizer.special_tags.get(tag_name)
             if tid is not None:
                 base_block.add(tid)
 
-        phase = "pre"  # pre -> think -> between -> ans
+        first_step_traces: Dict[int, List[LoopStepTrace]] = {}
+        last_symbols: Optional[List[int]] = None
+        last_bus_tokens: Optional[torch.Tensor] = None
+        first_jepa_pred: Optional[torch.Tensor] = None
+        last_verifier_prob: float = 0.5
+        last_colony_share: float = 1.0
+        active_cells: List[int] = [0]
+
+        phase = "pre"
         think_tokens = 0
         ans_tokens = 0
+        avail_budget = max(16, min(eff_max_new, self.max_seq_len - prompt_len))
+        max_think_tokens = min(140 if self.vocab_size == BYTE_VOCAB_SIZE else 44, max(24, avail_budget // 2 - 4))
+        streamed_think_len = 0
+        streamed_ans_len = 0
         adaptive_temps: List[float] = []
-        # Reserve enough sequence room so <THINK> can never eat the whole context and leave <ANS> empty!
-        avail_budget = max(8, min(max_new_tokens, self.max_seq_len - prompt_len))
-        max_think_tokens = min(36, max(12, avail_budget // 2 - 4))
-        prev_think_str = ""
-        prev_ans_str = ""
 
         def _flush_stream() -> None:
-            nonlocal prev_think_str, prev_ans_str
+            nonlocal streamed_think_len, streamed_ans_len
             if stream_callback is None:
                 return
-            cur_raw = tokenizer.decode(seq[prompt_len:], skip_special=False)
-            cur_t, cur_a = tokenizer.split_reasoning_and_answer(cur_raw)
-            if phase == "think" and len(cur_t) > len(prev_think_str):
-                stream_callback("think", cur_t[len(prev_think_str) :])
-                prev_think_str = cur_t
-            elif phase == "ans" and len(cur_a) > len(prev_ans_str):
-                stream_callback("answer", cur_a[len(prev_ans_str) :])
-                prev_ans_str = cur_a
+            partial = tokenizer.decode(seq[prompt_len:], skip_special=False)
+            cur_think, cur_ans = tokenizer.split_reasoning_and_answer(partial)
+            if phase == "think" and len(cur_think) > streamed_think_len:
+                stream_callback("think", cur_think[streamed_think_len:])
+                streamed_think_len = len(cur_think)
+            elif phase == "ans" and len(cur_ans) > streamed_ans_len:
+                stream_callback("answer", cur_ans[streamed_ans_len:])
+                streamed_ans_len = len(cur_ans)
 
-        for step_i in range(max_new_tokens):
+        for step_i in range(eff_max_new):
             if len(seq) >= self.max_seq_len:
-                break
-
-            # If <THINK> hits its budget without closing, cleanly transition </THINK><ANS>
-            if phase == "think" and think_tokens >= max_think_tokens and len(seq) + 2 < self.max_seq_len:
+                # Sliding infinite-context fallback: carry recent window seamlessly!
+                seq = [tokenizer.BOS_ID] + seq[-(self.max_seq_len - 1) :]
+            if phase == "think" and think_tokens >= max_think_tokens:
                 _flush_stream()
                 seq.append(end_think_id)
                 if stream_callback is not None:
@@ -907,7 +1336,6 @@ class EvoOrganism(nn.Module):
                     stream_callback("phase", "answer")
                 continue
 
-            # If we just closed </THINK>, immediately open <ANS> (deterministic structural transition)
             if phase == "between":
                 seq.append(ans_id)
                 phase = "ans"
@@ -924,9 +1352,13 @@ class EvoOrganism(nn.Module):
                 forced_cell_idx=forced_cell_idx,
                 record_trace=(step_i == 0),
                 cached_vis_tokens=cached_vis,
-                prompt_lens=torch.tensor([prompt_len], dtype=torch.long, device=device),
+                prompt_lens=torch.tensor([min(prompt_len, len(seq))], dtype=torch.long, device=device),
+                latent_steps=(latent_steps if step_i == 0 else 0),
             )
             active_cells = out.active_cell_indices
+            last_colony_share = out.colony_primary_share
+            if out.verifier_logit is not None:
+                last_verifier_prob = float(torch.sigmoid(out.verifier_logit[0]).item())
             if out.emergent_symbols is not None:
                 raw_syms = out.emergent_symbols[0].detach().cpu().tolist()
                 last_symbols = [int(s) for s in raw_syms if int(s) >= 0]
@@ -946,7 +1378,6 @@ class EvoOrganism(nn.Module):
                         },
                     )
 
-            # Strict Tag State Machine: prevents malformed `</THINK><ANS>` leaks inside answers!
             block = set(base_block)
             if phase == "pre":
                 block.update({end_think_id, end_ans_id})
@@ -954,7 +1385,7 @@ class EvoOrganism(nn.Module):
                     block.add(tokenizer.EOS_ID)
             elif phase == "think":
                 block.update({think_id, ans_id, end_ans_id, tokenizer.EOS_ID})
-                if think_tokens < 2:
+                if think_tokens < 4:
                     block.add(end_think_id)
             elif phase == "ans":
                 block.update({think_id, end_think_id, ans_id})
@@ -968,14 +1399,12 @@ class EvoOrganism(nn.Module):
                 next_tok, eff_t = self._sample_adaptive_token(step_logits, phase=phase)
                 adaptive_temps.append(eff_t)
             else:
-                # Keep <THINK> crisp (low temp) and let <ANS> breathe slightly warmer when fixed sampling is set
                 step_temp = (temperature * 0.40) if (phase == "think" and temperature > 0.0) else temperature
                 next_tok = self._sample_next_token(step_logits, temperature=step_temp, top_p=top_p)
             if next_tok == tokenizer.EOS_ID:
                 break
             seq.append(next_tok)
 
-            # Always update phase state machine (even when stream_callback is None!)
             if next_tok == think_id:
                 phase = "think"
                 if stream_callback is not None:
@@ -1007,14 +1436,14 @@ class EvoOrganism(nn.Module):
         raw_tagged = tokenizer.decode(gen_ids, skip_special=False)
         thinking, answer = tokenizer.split_reasoning_and_answer(raw_tagged)
         broca_en = (
-            self.translate_fsq_with_broca(last_bus_tokens, tokenizer, max_new_tokens=36, loops=loops, repetition_penalty=repetition_penalty)
+            self.translate_fsq_with_broca(last_bus_tokens, tokenizer, max_new_tokens=72, loops=loops, repetition_penalty=repetition_penalty)
             if include_broca
             else ""
         )
         emergent_info = (
             self.fsq_bus.render_utterance(last_symbols or [])
             if hasattr(self.fsq_bus, "render_utterance")
-            else {"ids": last_symbols or [], "script": str(last_symbols), "phonetic": "", "active_vocab": 64}
+            else {"ids": last_symbols or [], "script": str(last_symbols), "phonetic": "", "active_vocab": 256}
         )
 
         return {
@@ -1025,12 +1454,14 @@ class EvoOrganism(nn.Module):
             "fsq_symbols": last_symbols or [],
             "emergent_script": emergent_info.get("script", ""),
             "emergent_phonetic": emergent_info.get("phonetic", ""),
-            "emergent_vocab": emergent_info.get("active_vocab", 4),
+            "emergent_vocab": emergent_info.get("active_vocab", 256),
             "broca_translation": broca_en,
             "active_cells": active_cells,
             "loop_traces": first_step_traces,
             "jepa_vec": jepa_vec,
             "jepa_pred": first_jepa_pred,
+            "verifier_prob": round(last_verifier_prob, 3),
+            "colony_primary_share": round(last_colony_share, 3),
             "avg_adaptive_temp": (sum(adaptive_temps) / len(adaptive_temps)) if adaptive_temps else None,
         }
 
@@ -1041,26 +1472,23 @@ class EvoOrganism(nn.Module):
         prompt: str,
         tokenizer: SymbolTokenizer,
         num_rollouts: int = 4,
-        max_new_tokens: int = 80,
+        max_new_tokens: int = 160,
         loops: Optional[int] = None,
         repetition_penalty: float = 1.10,
         temps: Optional[Sequence[float]] = None,
     ) -> List[Dict[str, object]]:
-        """
-        VRAM-Safe Batched Parallel Rollouts (4-16x faster on GPU, < 4 GB VRAM on H200!):
-          - Generates `num_rollouts` competing thought+answer candidates in ONE parallel tensor batch `(G, L)`.
-          - Powers BOTH Darwinian Batched GRPO and Best-of-N Test-Time Compute with 0 extra parameters!
-        """
+        """VRAM-Safe Batched Parallel Rollouts with Self-Verifier Confidence Scores (powers GRPO & Best-of-N!)."""
         self.eval()
-        g = max(1, min(int(num_rollouts), 16))  # Hard micro-batch cap <= 16 keeps VRAM well under 4 GB!
+        g = max(1, min(int(num_rollouts), 16))
         device = next(self.parameters()).device
         img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
 
-        cached_vis_1 = self.vision_encoder(img)  # (1, n_vis, d)
+        cached_vis_1 = self.vision_encoder(img)
         jepa_vec = cached_vis_1.mean(dim=1).squeeze(0).detach().cpu()
         cached_vis = cached_vis_1.expand(g, -1, -1).contiguous()
 
-        prompt_ids = tokenizer.encode(prompt, max_len=max(16, self.max_seq_len - 16), add_bos=True, add_eos=False)
+        eff_max_new = max_new_tokens if self.vocab_size == BYTE_VOCAB_SIZE else min(max_new_tokens, 80)
+        prompt_ids = tokenizer.encode(prompt, max_len=max(32, self.max_seq_len - 32), add_bos=True, add_eos=False)
         base_prompt = [tok for tok in prompt_ids if tok != tokenizer.PAD_ID] or [tokenizer.BOS_ID]
         prompt_len = len(base_prompt)
 
@@ -1072,13 +1500,12 @@ class EvoOrganism(nn.Module):
         base_block = {tokenizer.PAD_ID, tokenizer.BOS_ID, tokenizer.SEP_ID}
         for tag_name in (
             "<MEM>", "</MEM>", "<ERR>", "</ERR>", "<LANG>", "<MATH>", "<PHYS>",
-            "<BIO>", "<CS>", "<PROOF>", "<EQ>", "<CODE>", "<LEAN>", "<TRANS>",
+            "<BIO>", "<CS>", "<PROOF>", "<EQ>", "<CODE>", "<LEAN>", "<TRANS>", "<LATENT>",
         ):
             tid = tokenizer.special_tags.get(tag_name)
             if tid is not None:
                 base_block.add(tid)
 
-        # Diverse temperatures across parallel group: rollout 0 crisp, siblings explore smoothly
         if temps is not None and len(temps) >= g:
             roll_temps = [float(temps[i]) for i in range(g)]
         else:
@@ -1089,14 +1516,15 @@ class EvoOrganism(nn.Module):
         phases = ["pre"] * g
         think_cnt = [0] * g
         ans_cnt = [0] * g
-        avail_budget = max(8, min(max_new_tokens, self.max_seq_len - prompt_len))
-        max_think_tokens = min(40, max(12, avail_budget // 2 - 4))
+        avail_budget = max(16, min(eff_max_new, self.max_seq_len - prompt_len))
+        max_think_tokens = min(120 if self.vocab_size == BYTE_VOCAB_SIZE else 40, max(20, avail_budget // 2 - 4))
         plens_t = torch.full((g,), prompt_len, dtype=torch.long, device=device)
 
         last_symbols: List[List[int]] = [[] for _ in range(g)]
+        verifier_probs: List[float] = [0.5] * g
         active_cells: List[int] = [0]
 
-        for step_i in range(max_new_tokens):
+        for step_i in range(eff_max_new):
             if all(finished) or (prompt_len + step_i) >= self.max_seq_len:
                 break
             inp = torch.tensor(seqs, dtype=torch.long, device=device)
@@ -1108,13 +1536,16 @@ class EvoOrganism(nn.Module):
                 record_trace=False,
                 cached_vis_tokens=cached_vis,
                 prompt_lens=plens_t,
+                latent_steps=(2 if step_i == 0 else 0),
             )
             active_cells = out.active_cell_indices
+            if out.verifier_logit is not None:
+                verifier_probs = torch.sigmoid(out.verifier_logit).detach().cpu().tolist()
             if step_i == 0 and out.emergent_symbols is not None:
                 sym_mat = out.emergent_symbols.detach().cpu().tolist()
                 last_symbols = [[int(s) for s in row if int(s) >= 0] for row in sym_mat]
 
-            step_logits_b = out.logits[:, -1, :]  # (G, V)
+            step_logits_b = out.logits[:, -1, :]
             for b_i in range(g):
                 if finished[b_i]:
                     seqs[b_i].append(tokenizer.PAD_ID)
@@ -1135,7 +1566,7 @@ class EvoOrganism(nn.Module):
                         blk.add(tokenizer.EOS_ID)
                 elif phases[b_i] == "think":
                     blk.update({think_id, ans_id, end_ans_id, tokenizer.EOS_ID})
-                    if think_cnt[b_i] < 2:
+                    if think_cnt[b_i] < 4:
                         blk.add(end_think_id)
                 elif phases[b_i] == "ans":
                     blk.update({think_id, end_think_id, ans_id})
@@ -1192,6 +1623,7 @@ class EvoOrganism(nn.Module):
                     "fsq_symbols": last_symbols[b_i],
                     "active_cells": active_cells,
                     "jepa_vec": jepa_vec,
+                    "verifier_prob": round(float(verifier_probs[b_i]), 3),
                 }
             )
         return results
@@ -1204,17 +1636,10 @@ class EvoOrganism(nn.Module):
         tokenizer: SymbolTokenizer,
         verify_fn: Callable[[str], Tuple[bool, str]],
         memory_hint: str = "",
-        max_new_tokens: int = 64,
+        max_new_tokens: int = 180,
         loops: Optional[int] = None,
         include_broca: bool = True,
     ) -> Dict[str, object]:
-        """
-        2-Pass Self-Reflection:
-          Pass 1: Solve (optionally enriched with <MEM> from neighboring cells in Hippocampus).
-          If Pass 1 fails sandbox verification:
-          Pass 2: Inject <ERR>prev_ans|sandbox_feedback</ERR> and route to a neighbor cell (or deeper loop)
-                  to self-correct!
-        """
         pass1_prompt = f"<MEM>{memory_hint}</MEM>{base_prompt}" if memory_hint else base_prompt
         gen1 = self.generate_with_reasoning(
             image, pass1_prompt, tokenizer, max_new_tokens=max_new_tokens, loops=loops, include_broca=include_broca
@@ -1230,13 +1655,11 @@ class EvoOrganism(nn.Module):
                 "memory_hint": memory_hint,
             }
 
-        # Pass 2: Feed Pass 1's attempt + sandbox error back into a neighbor cell (or +2 deeper loops)
-        prev_ans = str(gen1["answer"])[:18]
-        short_err = note1[:24]
+        prev_ans = str(gen1["answer"])[:24]
+        short_err = note1[:32]
         reflect_prompt = f"<ERR>{prev_ans}|{short_err}</ERR>{base_prompt}"
         deeper_loops = min(self.max_loops, (loops if loops is not None else self.default_loops) + 2)
 
-        # Invite a neighboring cell if multicellular, else self-reflect with deeper loops
         neighbor_idx: Optional[int] = None
         if self.num_cells >= 2:
             used = set(gen1["active_cells"])  # type: ignore[arg-type]
