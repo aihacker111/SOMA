@@ -480,10 +480,11 @@ class EvoOrganism(nn.Module):
         self,
         input_ids: torch.Tensor,
         loops: Optional[int] = None,
+        use_eager_cell: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Ultra-fast pure-text pretraining forward pass (skips Vision & Voice during Stage 1 Language Pretraining).
-        Trains the exact same `token_emb`, `engram_ram`, `cells[0]`, and `final_norm` inherited by Stages 2-3!
+        Trains the exact same `token_emb`, `engram_ram`, `prelude`, `cells[0]`, `coda`, and `final_norm`!
         """
         _, seq_len = input_ids.shape
         device = input_ids.device
@@ -492,7 +493,8 @@ class EvoOrganism(nn.Module):
         causal_mask = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
 
         x = self._run_shell_blocks(self.prelude, x, causal_mask)
-        out = self.cells[0](x, num_visual_tokens=1, loops=loops, attn_mask=causal_mask, record_trace=False)
+        cell0 = getattr(self.cells[0], "_orig_mod", self.cells[0]) if use_eager_cell else self.cells[0]
+        out = cell0(x, num_visual_tokens=1, loops=loops, attn_mask=causal_mask, record_trace=False)
         final_h = self._run_shell_blocks(self.coda, out.hidden, causal_mask)
         logits = F.linear(self.final_norm(final_h), self.token_emb.weight)
         mid_logits = F.linear(self.final_norm(out.mid_hidden), self.token_emb.weight)
@@ -537,13 +539,19 @@ class EvoOrganism(nn.Module):
         """Sample fluent text continuation during Stage 1 Language Pretraining to inspect language quality live."""
         self.eval()
         device = next(self.parameters()).device
-        seq = [tokenizer.BOS_ID] + tokenizer.encode_raw(prompt)
+        raw_ids = (
+            tokenizer.encode_raw(prompt)
+            if hasattr(tokenizer, "encode_raw")
+            else [t for t in tokenizer.encode(prompt, max_len=self.max_seq_len, add_bos=False, add_eos=False) if t != tokenizer.PAD_ID]
+        )
+        seq = [tokenizer.BOS_ID] + list(raw_ids)
         prompt_len = len(seq)
 
         for _ in range(max_new_tokens):
             ctx = seq[-self.max_seq_len :]
             inp = torch.tensor([ctx], dtype=torch.long, device=device)
-            logits, _, _, _ = self.forward_text_only(inp, loops=loops)
+            # Use eager `_orig_mod` for 28-token eval previews so torch.compile NEVER recompiles 28 times!
+            logits, _, _, _ = self.forward_text_only(inp, loops=loops, use_eager_cell=True)
             step_logits = self._apply_repetition_penalty(
                 logits[0, -1],
                 seq[prompt_len:],

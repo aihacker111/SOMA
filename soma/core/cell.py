@@ -28,23 +28,14 @@ class RMSNorm(nn.Module):
         return x * rms * self.weight
 
 
-_ROPE_CACHE: dict[tuple[int, int, str, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
-
-
 def _build_rope_cache(seq_len: int, head_dim: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
-    key = (seq_len, head_dim, str(device), dtype)
-    cached = _ROPE_CACHE.get(key)
-    if cached is not None:
-        return cached
+    """Pure-tensor RoPE cos/sin generator (100% torch.compile/Inductor friendly with zero Python dict shape guards!)."""
     half = head_dim // 2
     inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=device, dtype=torch.float32) / half))
     positions = torch.arange(seq_len, device=device, dtype=torch.float32)
     freqs = torch.outer(positions, inv_freq)
     cos = freqs.cos().to(dtype)[None, None, :, :]
     sin = freqs.sin().to(dtype)[None, None, :, :]
-    if len(_ROPE_CACHE) >= 32:
-        _ROPE_CACHE.clear()
-    _ROPE_CACHE[key] = (cos, sin)
     return cos, sin
 
 

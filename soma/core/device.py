@@ -51,6 +51,7 @@ def resolve_device(requested: str = "auto", use_amp: bool = False) -> RuntimeDev
                 f"Requested '--device {requested}', but only {n_gpus} CUDA GPU(s) available (valid: 0..{n_gpus - 1})."
             )
         torch.cuda.set_device(gpu_idx)
+        torch.set_float32_matmul_precision("high")
         device = torch.device(f"cuda:{gpu_idx}")
         gpu_name = torch.cuda.get_device_name(gpu_idx)
         amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16

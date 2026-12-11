@@ -219,7 +219,8 @@ class LanguagePretrainer:
             if is_log:
                 dt = max(time.time() - t0, 1e-4)
                 tok_s = (step * tokens_per_step) / dt
-                val_loss, val_ppl = self.evaluate_val(batch_size=min(batch_size, 32), eval_batches=4, loops=loops)
+                # Use same batch_size as training so torch.compile reuses the SINGLE compiled kernel (0 recompiles!)
+                val_loss, val_ppl = self.evaluate_val(batch_size=batch_size, eval_batches=2, loops=loops)
                 last_val_loss, last_val_ppl = val_loss, val_ppl
                 print(
                     f"  step {step:5d}/{total_steps} | lr={lr:.2e} | "
