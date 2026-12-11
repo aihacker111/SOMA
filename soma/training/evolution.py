@@ -958,7 +958,7 @@ class CellularEvolutionEngine:
         group_size: int = 4,
         loops: Optional[int] = None,
         max_new_tokens: int = 64,
-        kl_beta: float = 0.04,
+        kl_beta: float = 0.10,
     ) -> Dict[str, float]:
         """
         Darwinian GRPO / RLVR (Group Relative Policy Optimization with Real Sandbox Rewards + DeepSeek-R1 KL Anchor):
@@ -981,7 +981,8 @@ class CellularEvolutionEngine:
         for p in ref_org.parameters():
             p.requires_grad_(False)
 
-        grpo_opt = torch.optim.AdamW(self.organism.parameters(), lr=self.base_lr * 0.20, weight_decay=1e-4)
+        # RLVR uses a gentle learning rate (~4% of SFT LR) + KL beta=0.10 so KL stays <= 0.15 and accuracy climbs!
+        grpo_opt = torch.optim.AdamW(self.organism.parameters(), lr=self.base_lr * 0.04, weight_decay=1e-4)
         updates = 0
         total_rew = 0.0
         total_pass = 0
@@ -1021,6 +1022,8 @@ class CellularEvolutionEngine:
 
             rollout_seqs: List[List[int]] = []
             rewards: List[float] = []
+            group_passed = 0
+            group_max_score = 0.0
             # Batched Parallel Rollouts (4-8x faster on GPU, capped <= 12 rollouts so VRAM stays < 4 GB on H200!)
             gens = self.organism.generate_batch_rollouts(
                 image=sample.image,
@@ -1038,10 +1041,13 @@ class CellularEvolutionEngine:
                     thinking_text=str(gen["thinking"]),
                 )
                 has_fmt = bool(str(gen["thinking"]).strip() and str(gen["answer"]).strip())
-                rew = float(vr.mdl_score) + (0.08 if has_fmt else 0.0)
+                rew = float(vr.mdl_score) + (0.04 if has_fmt else 0.0)
+                if float(vr.mdl_score) > group_max_score:
+                    group_max_score = float(vr.mdl_score)
                 if vr.passed:
                     rew += 0.50
                     total_pass += 1
+                    group_passed += 1
                     src_cell = int(gen["active_cells"][0]) if gen["active_cells"] else 0  # type: ignore[index]
                     self.hippocampus.add_verified_thought(
                         epoch=epoch,
@@ -1063,9 +1069,17 @@ class CellularEvolutionEngine:
                 seq = (p_ids + g_ids + [eos_id])[: self.organism.max_seq_len]
                 rollout_seqs.append(seq)
 
+            # DAPO / DeepSeek-R1 Verifiable Signal Filter:
+            # On exact-answer Math/Proof tasks, NEVER update on 0-pass groups (avoids reinforcing wrong answers!).
+            # On continuous OOD physics/bio or multi-test MBPP Python, require at least one genuinely strong signal (>=0.30).
+            is_strict_exact = (sample.lean_task is not None) or (
+                sample.exact_label_target is not None and not sample.python_tests and sample.epoch in {"math", "proof"}
+            )
+            has_verifiable_signal = (group_passed > 0) if is_strict_exact else (group_passed > 0 or group_max_score >= 0.30)
+
             rew_t = torch.tensor(rewards, dtype=torch.float32, device=self.runtime.device)
             std_r = float(rew_t.std(unbiased=False).item())
-            if std_r >= 1e-4:
+            if has_verifiable_signal and std_r >= 1e-4:
                 adv = ((rew_t - rew_t.mean()) / (std_r + 1e-4)).clamp(-3.0, 3.0)
                 max_l = max(len(s) for s in rollout_seqs)
                 if max_l > len(p_ids) + 1:

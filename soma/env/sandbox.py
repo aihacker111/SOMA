@@ -6,6 +6,7 @@ import ast
 import json
 import math
 import re
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -135,7 +136,9 @@ def _is_safe_python_snippet(code: str) -> bool:
     if not code or len(code) > 512 or "__" in code:
         return False
     try:
-        tree = ast.parse(code, mode="exec")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(code, mode="exec")
     except SyntaxError:
         return False
     for node in ast.walk(tree):
@@ -166,7 +169,9 @@ def eval_pot_python(thinking_text: str) -> Optional[str]:
         return None
     env: Dict[str, object] = {"__builtins__": _SAFE_PY_BUILTINS, "math": math}
     try:
-        exec(compile(snippet, "<pot_sandbox>", "exec"), env, env)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            exec(compile(snippet, "<pot_sandbox>", "exec"), env, env)
     except Exception:
         return None
     val = env.get("ans")
@@ -194,7 +199,9 @@ def verify_python_mbpp_detailed(code_str: str, tests: List[str]) -> tuple[bool, 
         return False, False, 0.0, "invalid/unsafe python syntax"
     env: Dict[str, object] = {"__builtins__": _SAFE_PY_BUILTINS, "math": math}
     try:
-        exec(compile(code_str, "<mbpp_sandbox>", "exec"), env, env)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            exec(compile(code_str, "<mbpp_sandbox>", "exec"), env, env)
     except Exception as exc:
         return True, False, 0.18, f"runtime err: {type(exc).__name__}"
 
@@ -206,7 +213,9 @@ def verify_python_mbpp_detailed(code_str: str, tests: List[str]) -> tuple[bool, 
     last_err = ""
     for t in valid_tests:
         try:
-            exec(compile(t, "<mbpp_test>", "exec"), env, env)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                exec(compile(t, "<mbpp_test>", "exec"), env, env)
             passed_count += 1
         except Exception as exc:
             last_err = f"{type(exc).__name__}"
@@ -268,7 +277,8 @@ def verify_in_sandbox(
         ok = pred_clean == tgt_clean
         score = 1.0 if ok else 0.0
 
-        # Numeric & Program-of-Thoughts (`py: ...`) verification for Math (GSM8K / MetaMath / Orca-Math)
+        # Strict DeepSeek-R1 RLVR Numeric & Program-of-Thoughts (`py: ...`) verification for Math:
+        # NEVER reward wrong numeric guesses (proximity rewards cause GRPO to reinforce wrong answers & drift KL!).
         is_num_tgt = bool(re.fullmatch(r"-?\d+(?:\.\d+)?", tgt_clean))
         if not ok and is_num_tgt:
             pot_val = eval_pot_python(thinking_text) if thinking_text else None
@@ -281,16 +291,11 @@ def verify_in_sandbox(
                 if pred_num_s == tgt_clean:
                     ok = True
                     score = 1.0
-                elif pred_num_s:
-                    # Dense numeric proximity credit so GRPO gets smooth signal on near-misses!
-                    try:
-                        pv, tv = float(pred_num_s), float(tgt_clean)
-                        rel_err = abs(pv - tv) / max(abs(tv), 1.0)
-                        score = round(0.15 + 0.35 * math.exp(-min(rel_err, 20.0)), 3)
-                    except ValueError:
-                        score = 0.10
                 elif pot_val is not None:
-                    score = 0.15
+                    # Tiny structural credit only when valid executable Python PoT actually ran
+                    score = 0.05
+                else:
+                    score = 0.0
 
         # Dense Python AST + token overlap credit for Code SFT without explicit unit tests
         if not ok and sample.epoch == "cs" and "def " in sample.exact_label_target:
