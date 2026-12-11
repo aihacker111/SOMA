@@ -259,11 +259,15 @@ class EmergentLanguageBus(nn.Module):
         return msg_tokens, masked_ids, commit_loss, lengths
 
     def symbol_to_glyph_and_phonetic(self, sym_id: int) -> Tuple[str, str]:
-        """Deterministically derive an emergent written glyph & syllable from the symbol's OWN learned vector."""
+        """Deterministically derive an emergent written glyph & syllable from the symbol's OWN centered vector."""
         if sym_id < 0 or sym_id >= self.max_vocab:
             return "∎", ""
-        v = self.codebook.detach()[sym_id].float().cpu()
-        # 4 sign bits -> 16 geometric primary radicals (nearby vectors share strokes!)
+        n_act = max(2, min(int(self.active_vocab.item()), self.max_vocab))
+        cb = self.codebook.detach()[:n_act].float().cpu()
+        # Center against the living codebook mean so drifted orthants NEVER collapse distinct symbols to the same glyph!
+        center = cb.mean(dim=0)
+        v = self.codebook.detach()[sym_id].float().cpu() - center
+        # 4 sign bits -> 16 geometric primary radicals (nearby vectors still share strokes!)
         b0 = 1 if v[0].item() >= 0 else 0
         b1 = 1 if v[1].item() >= 0 else 0
         b2 = 1 if v[2].item() >= 0 else 0
