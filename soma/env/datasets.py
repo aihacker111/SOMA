@@ -1544,14 +1544,18 @@ class RealDatasetHub:
                         [
                             f"what is {key_name}?",
                             f"can you tell me about {key_name}?",
+                            f"can you explain {key_name}?",
                             f"explain {key_name}",
                             f"explain for me about {key_name}",
                             f"tell me about {key_name}",
+                            f"how does {key_name} work?",
                         ]
                     )
                 )
                 use_rom = rng.random() < 0.85
-                q_in, think_out = _maybe_mutate(q_clean, f"read ROM on {key_name}", allow_typo=(not use_rom))
+                # Always allow_typo=True even when use_rom=True so `<MEM> + typo` NEVER spuriously correlates
+                # with RAFT's `ignore unrelated memory`! SOMA must genuinely compare <MEM> vs <LANG> topic.
+                q_in, think_out = _maybe_mutate(q_clean, f"read ROM on {key_name}", allow_typo=True)
                 lead = rng.choice(["Sure! ", "Simply put, ", "Here is the key idea: ", ""])
                 ans = f"{lead}{fact_txt}"[:150]
                 p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{q_in}|" if use_rom else f"<LANG>{q_in}|"
