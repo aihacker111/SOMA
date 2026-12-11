@@ -919,7 +919,9 @@ class CellularEvolutionEngine:
                     f"val_lm: {s_rec.val_loss_before:.4f} -> {s_rec.val_loss_after:.4f} | "
                     f"reward={s_rec.reward:+.4f} | cells={s_rec.num_cells_after} ({s_rec.total_params_after:,} params)"
                 )
-            print()
+            # Save checkpoint after every completed epoch so progress is never lost on early stop!
+            self.save_artifacts()
+            print(f"  [Checkpoint] Saved epoch '{epoch}' -> {(self.run_dir / 'organism.pt').resolve()}\n")
 
         self.save_artifacts()
 
