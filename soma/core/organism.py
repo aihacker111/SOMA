@@ -59,7 +59,7 @@ class EvoOrganism(nn.Module):
         image_size: int = 32,
         image_channels: int = 3,
         default_loops: int = 6,
-        max_loops: int = 16,
+        max_loops: int = 64,
         max_cells: int = 10,
         top_k_cells: int = 2,
         fsq_levels: Sequence[int] = (4, 4, 4),

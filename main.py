@@ -44,6 +44,8 @@ def build_organism_from_cfg(
     max_seq_len: int | None = None,
 ) -> EvoOrganism:
     m = cfg.get("model", {})
+    eff_loops = loops if loops is not None else int(m.get("default_loops", 6))
+    eff_max_loops = max(int(m.get("max_loops", 64)), eff_loops + 8)
     return EvoOrganism(
         d_model=int(m.get("d_model", 128)),
         n_heads=int(m.get("n_heads", 4)),
@@ -54,8 +56,8 @@ def build_organism_from_cfg(
         max_seq_len=max_seq_len if max_seq_len is not None else int(m.get("max_seq_len", 128)),
         image_size=int(m.get("image_size", 32)),
         image_channels=int(m.get("image_channels", 3)),
-        default_loops=loops if loops is not None else int(m.get("default_loops", 6)),
-        max_loops=int(m.get("max_loops", 16)),
+        default_loops=eff_loops,
+        max_loops=eff_max_loops,
         max_cells=max_cells if max_cells is not None else int(m.get("max_cells", 10)),
         top_k_cells=int(m.get("top_k_cells", 2)),
         fsq_levels=tuple(m.get("fsq_levels", [4, 4, 4])),

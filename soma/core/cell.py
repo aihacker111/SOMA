@@ -165,7 +165,7 @@ class LoopedCell(nn.Module):
         mlp_hidden: int = 192,
         n_blocks: int = 2,
         jepa_hidden: int = 160,
-        max_loops: int = 32,
+        max_loops: int = 64,
         default_loops: int = 6,
         halt_prior_p: float = 0.25,
         specialty: str = "stem_root",
@@ -204,6 +204,10 @@ class LoopedCell(nn.Module):
             nn.GELU(),
             nn.Linear(32, 1),
         )
+        # Calibrate initial halting bias so deep-loop cells (e.g. 50 loops) start with healthy gradient flow across ALL loops!
+        init_p = min(0.25, 2.0 / max(float(default_loops), 4.0))
+        init_bias = math.log(init_p / max(1.0 - init_p, 1e-4))
+        nn.init.constant_(self.halting_head[-1].bias, init_bias)
 
         self.bus_out_proj = nn.Linear(d_model, d_model, bias=False)
 
@@ -217,9 +221,9 @@ class LoopedCell(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
     def _pondernet_kl(self, halt_dist: torch.Tensor) -> torch.Tensor:
-        """KL(q_halt || Geometric(p)) keeps halting probability healthy and input-adaptive."""
+        """KL(q_halt || Geometric(p)) keeps halting probability healthy and adapts smoothly up to 50+ loops."""
         n_steps = halt_dist.shape[-1]
-        p = self.halt_prior_p
+        p = min(self.halt_prior_p, 2.5 / max(float(n_steps), 4.0))
         prior_vals = [(1.0 - p) ** k * p for k in range(n_steps - 1)]
         prior_vals.append(max(1.0 - sum(prior_vals), 1e-4))
         view_shape = (1,) * (halt_dist.ndim - 1) + (n_steps,)
@@ -255,10 +259,12 @@ class LoopedCell(nn.Module):
         remaining = torch.ones(bsz, seqlen, 1, device=x_in.device, dtype=x_in.dtype)
         expected_steps = torch.zeros(bsz, seqlen, device=x_in.device, dtype=x_in.dtype)
 
+        min_p = min(0.05, 0.5 / max(float(n_loops), 1.0))
+        p_span = 0.95 - min_p
+
         for step in range(n_loops):
             h_prev = h
-            step_idx = torch.tensor(step, device=x_in.device, dtype=torch.long)
-            step_vec = self.loop_step_emb(step_idx).view(1, 1, -1)
+            step_vec = self.loop_step_emb.weight[step].view(1, 1, -1)
             h = h + 0.2 * anchor + step_vec
 
             if bus_tokens is not None:
@@ -272,8 +278,8 @@ class LoopedCell(nn.Module):
             if step == mid_idx:
                 mid_h = h
 
-            # Strictly causal per-token halting: token t NEVER peeks at future tokens or trailing <PAD>s!
-            p_halt = 0.05 + 0.90 * torch.sigmoid(self.halting_head(h))  # (B, L, 1)
+            # Strictly causal per-token halting: adapts lower bound smoothly so deep loops (e.g. 50) get full gradient flow!
+            p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))  # (B, L, 1)
 
             weight = remaining if step == n_loops - 1 else (remaining * p_halt)
             step_weights.append(weight)  # (B, L, 1)

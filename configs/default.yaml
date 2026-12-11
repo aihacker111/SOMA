@@ -10,8 +10,8 @@ model:
   image_size: 32
   image_channels: 3
   default_loops: 6
-  max_loops: 16
-  max_cells: 10            # Hard cap: 10 cells (~4.32M <= 5M params)
+  max_loops: 64
+  max_cells: 10            # Hard cap: 10 cells (<= 5M params)
   top_k_cells: 2
   fsq_levels: [4, 4, 4]    # 64 emergent inter-cellular symbols
   msg_len: 4

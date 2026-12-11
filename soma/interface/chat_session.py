@@ -387,7 +387,17 @@ class InteractiveTerminalMind:
                 print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Memory <MEM>        : '{cur_mem}' ({src_info})")
             traces = meta_gen.get("loop_traces", {})
             for c_idx, steps in traces.items():  # type: ignore[union-attr]
-                s_str = " -> ".join(f"L{s.loop_idx}(halt={s.halt_prob:.2f}, dH={s.state_delta:.2f})" for s in steps)
+                if len(steps) > 8:
+                    mid_i = len(steps) // 2
+                    shown = [steps[0], steps[1], steps[mid_i], steps[-1]]
+                    s_str = (
+                        f"L{shown[0].loop_idx}(h={shown[0].halt_prob:.2f}, dH={shown[0].state_delta:.2f}) -> "
+                        f"L{shown[1].loop_idx}(h={shown[1].halt_prob:.2f}, dH={shown[1].state_delta:.2f}) -> ... "
+                        f"L{shown[2].loop_idx}(h={shown[2].halt_prob:.2f}, dH={shown[2].state_delta:.2f}) -> ... -> "
+                        f"L{shown[3].loop_idx}(h={shown[3].halt_prob:.2f}, dH={shown[3].state_delta:.2f}) [{len(steps)} loops]"
+                    )
+                else:
+                    s_str = " -> ".join(f"L{s.loop_idx}(halt={s.halt_prob:.2f}, dH={s.state_delta:.2f})" for s in steps)
                 print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Loop [Cell {c_idx}-{specs.get(c_idx, 'cell')}]: {_ANSI_DIM}{s_str}{_ANSI_RESET}")
 
             em = meta_gen.get("emergent") or {}
