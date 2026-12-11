@@ -167,6 +167,7 @@ class LoopedCell(nn.Module):
         jepa_hidden: int = 160,
         max_loops: int = 64,
         default_loops: int = 6,
+        bptt_loops: int = 0,
         halt_prior_p: float = 0.25,
         specialty: str = "stem_root",
         generation: int = 0,
@@ -178,6 +179,7 @@ class LoopedCell(nn.Module):
         self.head_dim = d_model // n_heads
         self.max_loops = max_loops
         self.default_loops = default_loops
+        self.bptt_loops = max(0, int(bptt_loops))
         self.halt_prior_p = halt_prior_p
         self.specialty = specialty
         self.generation = generation
@@ -250,10 +252,18 @@ class LoopedCell(nn.Module):
         anchor = self.inject_norm(self.input_inject(x_in))
         h = self.loop_norm(x_in)
 
+        # Huginn-style Truncated Loop BPTT: run early loops in no_grad(), backprop through the last `bptt_loops`!
+        eff_bptt = int(getattr(self, "bptt_loops", 0))
+        grad_start = max(0, n_loops - eff_bptt) if (self.training and eff_bptt > 0 and n_loops > eff_bptt) else 0
+
         step_weights = []
         trace: List[LoopStepTrace] = []
         acc_h = torch.zeros_like(h)
-        mid_idx = max(0, (n_loops // 2) - 1)
+        mid_idx = (
+            max(grad_start, grad_start + ((n_loops - grad_start) // 2) - 1)
+            if grad_start > 0
+            else max(0, (n_loops // 2) - 1)
+        )
         mid_h = h
 
         remaining = torch.ones(bsz, seqlen, 1, device=x_in.device, dtype=x_in.dtype)
@@ -262,7 +272,41 @@ class LoopedCell(nn.Module):
         min_p = min(0.05, 0.5 / max(float(n_loops), 1.0))
         p_span = 0.95 - min_p
 
-        for step in range(n_loops):
+        if grad_start > 0:
+            anchor_ng = anchor.detach()
+            bus_ng = bus_tokens.detach() if bus_tokens is not None else None
+            with torch.no_grad():
+                for step in range(grad_start):
+                    h_prev = h
+                    step_vec = self.loop_step_emb.weight[step].view(1, 1, -1)
+                    h = h + 0.2 * anchor_ng + step_vec
+                    if bus_ng is not None:
+                        h = self.bus_cross_attn(h, bus_ng)
+                    for blk in self.blocks:
+                        h = blk(h, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=res_scale)
+                    h = self.loop_norm(h)
+                    p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
+                    weight = remaining * p_halt
+                    step_weights.append(weight)
+                    acc_h = acc_h + weight * h
+                    expected_steps = expected_steps + remaining.squeeze(-1)
+                    remaining = remaining * (1.0 - p_halt)
+                    if record_trace:
+                        delta = float((h - h_prev).norm(dim=-1).mean().item())
+                        trace.append(
+                            LoopStepTrace(
+                                loop_idx=step + 1,
+                                halt_prob=round(float(p_halt[0, -1, 0].item()), 3),
+                                state_delta=round(delta, 3),
+                            )
+                        )
+            h = h.detach()
+            acc_h = acc_h.detach()
+            remaining = remaining.detach()
+            expected_steps = expected_steps.detach()
+            mid_h = h
+
+        for step in range(grad_start, n_loops):
             h_prev = h
             step_vec = self.loop_step_emb.weight[step].view(1, 1, -1)
             h = h + 0.2 * anchor + step_vec

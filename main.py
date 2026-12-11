@@ -157,6 +157,9 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         vocab_size=tokenizer.vocab_size,
         max_seq_len=args.seq_len,
     )
+    if args.bptt_loops > 0:
+        organism.set_bptt_loops(args.bptt_loops)
+        print(f"[SOMA v0.9] Enabled Truncated Loop BPTT (forward={args.loops} loops, backward last {args.bptt_loops} loops)")
     if args.compile and runtime.mode == "cuda":
         try:
             organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
@@ -257,6 +260,10 @@ def cmd_evolve(args: argparse.Namespace) -> None:
     else:
         organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
         tokenizer = SymbolTokenizer(organism.vocab_size)
+
+    if args.bptt_loops > 0:
+        organism.set_bptt_loops(args.bptt_loops)
+        print(f"[SOMA v0.9] Enabled Truncated Loop BPTT (forward={args.loops} loops, backward last {args.bptt_loops} loops)")
 
     if args.compile and runtime.mode == "cuda":
         try:
@@ -530,6 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--grad-accum", type=int, default=2)
     p_pre.add_argument("--seq-len", type=int, default=256)
     p_pre.add_argument("--loops", type=int, default=6)
+    p_pre.add_argument("--bptt-loops", type=int, default=0, help="Huginn Truncated BPTT: backprop only last K loops (e.g. 10 for 3-4x faster 50-loop training!)")
     p_pre.add_argument("--max-cells", type=int, default=10)
     p_pre.add_argument("--lr", type=float, default=2.5e-3)
     p_pre.add_argument("--warmup-steps", type=int, default=300)
@@ -559,6 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--data-dir", default="data")
     p_evolve.add_argument("--resume", default=None, help="Resume evolution from an existing run directory (e.g. runs/stage1)")
     p_evolve.add_argument("--loops", type=int, default=6)
+    p_evolve.add_argument("--bptt-loops", type=int, default=0, help="Huginn Truncated BPTT: backprop only last K loops (e.g. 10 for 3-4x faster 50-loop evolution!)")
     p_evolve.add_argument("--max-cells", type=int, default=10)
     p_evolve.add_argument("--target-cells", type=int, default=0, help="Target cells to evolve up to in this run (e.g. 10 -> grows 1->10 via Mitosis Tournaments)")
     p_evolve.add_argument("--steps-per-epoch", type=int, default=60)

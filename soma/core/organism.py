@@ -77,6 +77,7 @@ class EvoOrganism(nn.Module):
         self.image_channels = image_channels
         self.default_loops = default_loops
         self.max_loops = max_loops
+        self.bptt_loops = 0
         self.max_cells = max_cells
         self.top_k_cells = top_k_cells
 
@@ -121,10 +122,17 @@ class EvoOrganism(nn.Module):
             jepa_hidden=self.jepa_hidden,
             max_loops=self.max_loops,
             default_loops=default_loops if default_loops is not None else self.default_loops,
+            bptt_loops=self.bptt_loops,
             specialty=specialty,
             generation=generation,
             zero_init_gate=zero_init_gate,
         )
+
+    def set_bptt_loops(self, bptt_loops: int) -> None:
+        """Enable/disable Huginn-style Truncated Loop BPTT across all current & future cells."""
+        self.bptt_loops = max(0, int(bptt_loops))
+        for cell in self.cells:
+            cell.bptt_loops = self.bptt_loops
 
     @property
     def num_cells(self) -> int:

@@ -15,6 +15,7 @@ set -euo pipefail
 DEVICE="${DEVICE:-cuda:0}"
 CORPUS_MB="${CORPUS_MB:-1200}"
 LOOPS="${LOOPS:-50}"
+BPTT_LOOPS="${BPTT_LOOPS:-10}"
 PRETRAIN_LOOPS="${PRETRAIN_LOOPS:-${LOOPS}}"
 
 echo "=== SOMA v0.9 Math + Code + Eloquent Mentor | DEVICE=${DEVICE} | CORPUS_MB=${CORPUS_MB} | LOOPS=${LOOPS} ==="
@@ -37,11 +38,12 @@ echo "=== [Step 3] Phase 1 Pretraining (~1.97B tokens, ${PRETRAIN_LOOPS} loops, 
 python main.py pretrain-lang \
   --corpus-dir data/corpus \
   --device "${DEVICE}" --amp --compile \
-  --steps 30000 \
-  --batch-size 128 \
-  --grad-accum 2 \
+  --steps 15000 \
+  --batch-size 256 \
+  --grad-accum 1 \
   --seq-len 256 \
   --loops "${PRETRAIN_LOOPS}" \
+  --bptt-loops "${BPTT_LOOPS}" \
   --max-cells 10 \
   --lr 2.5e-3 \
   --warmup-steps 600 \
@@ -58,6 +60,7 @@ python main.py evolve \
   --steps-per-epoch 4000 \
   --batch-size 32 \
   --loops "${LOOPS}" \
+  --bptt-loops "${BPTT_LOOPS}" \
   --run-dir runs/mentor_s2_eloquent
 
 echo "=== [Step 5] Phase 3 Cellular Evolution: Math (GSM8K+Feynman), Formal Lean 4 Proofs & Python/ARC CS (${LOOPS} loops, up to 10 cells) ==="
@@ -69,6 +72,7 @@ python main.py evolve \
   --steps-per-epoch 1500 \
   --batch-size 32 \
   --loops "${LOOPS}" \
+  --bptt-loops "${BPTT_LOOPS}" \
   --max-cells 10 \
   --target-cells 10 \
   --run-dir runs/mentor_final_v09
