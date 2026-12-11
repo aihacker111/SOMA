@@ -507,7 +507,8 @@ class EvoOrganism(nn.Module):
         prompt_lens: torch.Tensor,
         pad_id: int,
         loops: Optional[int] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return_tokens: bool = False,
+    ):
         """Compute mean per-token log-probability and entropy over generated response tokens (for Darwinian GRPO)."""
         inp = full_ids[:, :-1]
         tgt = full_ids[:, 1:]
@@ -524,6 +525,8 @@ class EvoOrganism(nn.Module):
         probs = log_p.exp()
         tok_ent = -(probs * log_p).sum(dim=-1)
         mean_ent = (tok_ent * resp_mask).sum() / resp_mask.sum().clamp(min=1.0)
+        if return_tokens:
+            return seq_lp, mean_ent, tok_lp, resp_mask
         return seq_lp, mean_ent
 
     @torch.no_grad()

@@ -30,6 +30,9 @@ from .prover import LeanTheoremTask, render_goal_graph_32
 
 DATASET_URLS: Dict[str, str] = {
     "sciq": "https://s3-us-west-2.amazonaws.com/ai2-website/data/SciQ.zip",
+    "daily_dialog": "hf://roskoN/dailydialog",
+    "everyday_chat": "hf://HuggingFaceTB/everyday-conversations-llama3.1-2k",
+    "no_robots": "hf://HuggingFaceH4/no_robots",
     "smoltalk": "hf://HuggingFaceTB/smol-smoltalk",
     "dolly": "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl",
     "oasst2": "hf://OpenAssistant/oasst2",
@@ -316,6 +319,140 @@ def _download_empathetic_sft(data_dir: Path, max_pairs: int = 12000) -> str:
                 if saved >= max_pairs:
                     break
     return f"OK ({saved:,} warm human empathetic dialogue turns -> {out.name})"
+
+
+def _download_daily_dialog_sft(data_dir: Path, max_pairs: int = 12000) -> str:
+    """Download real human everyday conversations (DailyDialog Parquet mirror — greetings, age, hobbies, daily life)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "daily_dialog_chat.jsonl"
+    ds = None
+    for loader in (
+        lambda: load_dataset("roskoN/dailydialog", split="train", streaming=True),
+        lambda: load_dataset(
+            "parquet",
+            data_files={"train": "https://huggingface.co/datasets/roskoN/dailydialog/resolve/main/full/train-00000-of-00001.parquet"},
+            split="train",
+            streaming=True,
+        ),
+        lambda: load_dataset("li2017dailydialog/daily_dialog", split="train", streaming=True),
+    ):
+        try:
+            ds = loader()
+            break
+        except Exception:
+            continue
+    if ds is None:
+        return "FAILED (could not load DailyDialog Parquet from HuggingFace)"
+
+    saved = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            turns = row.get("utterances") or row.get("utterance") or row.get("dialog") or []
+            if not isinstance(turns, list) or len(turns) < 2:
+                continue
+            for idx in range(0, len(turns) - 1, 2):
+                raw_u = str(turns[idx]).replace(" ,", ",").replace(" .", ".").replace(" ?", "?").replace(" !", "!").replace(" '", "'")
+                raw_a = str(turns[idx + 1]).replace(" ,", ",").replace(" .", ".").replace(" ?", "?").replace(" !", "!").replace(" '", "'")
+                u = _clean_chat_text(raw_u)
+                a = _clean_chat_text(raw_a)
+                if not (2 <= len(u) <= 110 and 3 <= len(a) <= 180):
+                    continue
+                key = u.lower()
+                if key in seen_users:
+                    continue
+                seen_users.add(key)
+                fout.write(json.dumps({"user": u, "assistant": a, "category": "daily_dialog"}, ensure_ascii=True) + "\n")
+                saved += 1
+                if saved >= max_pairs:
+                    break
+    return f"OK ({saved:,} real human DailyDialog everyday turns -> {out.name})"
+
+
+def _download_everyday_chat_sft(data_dir: Path, max_pairs: int = 5000) -> str:
+    """Download HuggingFaceTB everyday-conversations (designed specifically for small models like SmolLM)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "everyday_chat.jsonl"
+    ds = None
+    for split_name in ("train_sft", "train"):
+        try:
+            ds = load_dataset("HuggingFaceTB/everyday-conversations-llama3.1-2k", split=split_name, streaming=True)
+            break
+        except Exception:
+            continue
+    if ds is None:
+        return "FAILED (could not load everyday-conversations-llama3.1-2k)"
+
+    saved = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            msgs = row.get("messages") or []
+            if not isinstance(msgs, list) or len(msgs) < 2:
+                continue
+            for idx in range(len(msgs) - 1):
+                if msgs[idx].get("role") == "user" and msgs[idx + 1].get("role") == "assistant":
+                    u = _clean_chat_text(msgs[idx].get("content", ""))
+                    a = _clean_chat_text(msgs[idx + 1].get("content", ""))
+                    if not (2 <= len(u) <= 120 and 4 <= len(a) <= 200):
+                        continue
+                    key = u.lower()
+                    if key in seen_users:
+                        continue
+                    seen_users.add(key)
+                    fout.write(json.dumps({"user": u, "assistant": a, "category": "everyday"}, ensure_ascii=True) + "\n")
+                    saved += 1
+                    if saved >= max_pairs:
+                        break
+    return f"OK ({saved:,} natural everyday-conversation turns -> {out.name})"
+
+
+def _download_no_robots_sft(data_dir: Path, max_pairs: int = 6000) -> str:
+    """Download HuggingFaceH4/no_robots (100% human-written InstructGPT-style chat & Q&A dialogues)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "no_robots_chat.jsonl"
+    ds = load_dataset("HuggingFaceH4/no_robots", split="train", streaming=True)
+    saved = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            msgs = row.get("messages") or []
+            if not isinstance(msgs, list) or len(msgs) < 2:
+                continue
+            for idx in range(len(msgs) - 1):
+                if msgs[idx].get("role") == "user" and msgs[idx + 1].get("role") == "assistant":
+                    u = _clean_chat_text(msgs[idx].get("content", ""))
+                    a = _clean_chat_text(msgs[idx + 1].get("content", ""))
+                    if not (3 <= len(u) <= 130 and 4 <= len(a) <= 220):
+                        continue
+                    key = u.lower()
+                    if key in seen_users:
+                        continue
+                    seen_users.add(key)
+                    cat = str(row.get("category") or "no_robots").lower()[:24]
+                    fout.write(json.dumps({"user": u, "assistant": a, "category": cat}, ensure_ascii=True) + "\n")
+                    saved += 1
+                    if saved >= max_pairs:
+                        break
+    return f"OK ({saved:,} human-written No-Robots chat turns -> {out.name})"
 
 
 def _extract_python_code_block(raw: str, max_chars: int = 440, max_lines: int = 20) -> str:
@@ -647,6 +784,15 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
         url = DATASET_URLS[name]
         print(f"  [Downloading] {name} <- {url}")
         try:
+            if name == "daily_dialog":
+                status[name] = _download_daily_dialog_sft(data_dir)
+                continue
+            if name == "everyday_chat":
+                status[name] = _download_everyday_chat_sft(data_dir)
+                continue
+            if name == "no_robots":
+                status[name] = _download_no_robots_sft(data_dir)
+                continue
             if name == "smoltalk":
                 status[name] = _download_smoltalk_sft(data_dir)
                 continue
@@ -887,6 +1033,9 @@ class RealDatasetHub:
         self.data_dir = data_dir
         self.image_size = image_size
         self.sciq: List[SciqRecord] = []
+        self.daily_dialog_chat: List[ChatRecord] = []
+        self.everyday_chat: List[ChatRecord] = []
+        self.no_robots_chat: List[ChatRecord] = []
         self.smoltalk_chat: List[ChatRecord] = []
         self.dolly_chat: List[ChatRecord] = []
         self.oasst2_chat: List[ChatRecord] = []
@@ -906,6 +1055,9 @@ class RealDatasetHub:
 
     def summary(self) -> Dict[str, int]:
         return {
+            "daily_dialog_chat": len(self.daily_dialog_chat),
+            "everyday_chat": len(self.everyday_chat),
+            "no_robots_chat": len(self.no_robots_chat),
             "smoltalk_chat": len(self.smoltalk_chat),
             "dolly15k_chat": len(self.dolly_chat),
             "oasst2_human": len(self.oasst2_chat),
@@ -939,6 +1091,9 @@ class RealDatasetHub:
 
     def _load_chat_sft(self) -> None:
         for fname, target_list, src_label in (
+            ("daily_dialog_chat.jsonl", self.daily_dialog_chat, "DailyDialog"),
+            ("everyday_chat.jsonl", self.everyday_chat, "Everyday-Chat"),
+            ("no_robots_chat.jsonl", self.no_robots_chat, "No-Robots"),
             ("smoltalk_sft.jsonl", self.smoltalk_chat, "Smol-SmolTalk"),
             ("dolly15k_sft.jsonl", self.dolly_chat, "Dolly-15k"),
             ("oasst2_sft.jsonl", self.oasst2_chat, "OASST2-Human"),
@@ -1282,14 +1437,23 @@ class RealDatasetHub:
         from .universe import ScientificSample
         from soma.memory.mini_rag import MiniRAGTruthStore
 
-        # Prioritize crisp, clean short conversational turns for the 5M Artificial Life core (avoid noisy multi-style soup!)
-        if not hasattr(self, "_clean_chat_pool"):
-            raw_pool = self.smoltalk_chat + self.oasst2_chat + self.dolly_chat + self.empathetic_chat
-            self._clean_chat_pool = [c for c in raw_pool if len(c.user) <= 95 and len(c.assistant) <= 165]
-            if not self._clean_chat_pool:
-                self._clean_chat_pool = raw_pool
-        chat_pool = self._clean_chat_pool
-        if not chat_pool and not self.sciq:
+        # Balanced conversational pools: keep everyday human dialogue primary (80%) so emotional therapy rows
+        # in EmpatheticDialogues (20%) add warmth without drowning out normal greetings & Q&A!
+        if not hasattr(self, "_primary_chat_pool"):
+            raw_primary = (
+                self.daily_dialog_chat
+                + self.everyday_chat
+                + self.no_robots_chat
+                + self.smoltalk_chat
+                + self.oasst2_chat
+                + self.dolly_chat
+            )
+            self._primary_chat_pool = [c for c in raw_primary if len(c.user) <= 95 and len(c.assistant) <= 165] or raw_primary
+            self._empathy_chat_pool = [
+                c for c in self.empathetic_chat if len(c.user) <= 95 and len(c.assistant) <= 165
+            ] or self.empathetic_chat
+        has_chat = bool(self._primary_chat_pool or self._empathy_chat_pool)
+        if not has_chat and not self.sciq:
             return None
 
         if not hasattr(self, "_rom_drill_facts"):
@@ -1409,17 +1573,27 @@ class RealDatasetHub:
                 source_dataset=src_name,
             )
 
-        # 32% Unified Clean Conversational SFT (1 consistent <THINK> style — ZERO dataset-tag noise!)
-        if chat_pool and (not self.sciq or r < 0.80):
-            rec_c = rng.choice(chat_pool)
-            # Replace noisy per-dataset labels like `(empathy:surious)` / `(everyday-conversations)` with 1 clean voice!
+        # 36% Balanced Everyday Conversational SFT + RAFT/Self-RAG Negative-Memory Immunity (~12% distractor <MEM>)!
+        if has_chat and (not self.sciq or r < 0.84):
+            if self._primary_chat_pool and (not self._empathy_chat_pool or rng.random() < 0.80):
+                rec_c = rng.choice(self._primary_chat_pool)
+            else:
+                rec_c = rng.choice(self._empathy_chat_pool)
             clean_think = "answer clearly and warmly"
             u_in, think_out = _maybe_mutate(rec_c.user, clean_think, allow_typo=True)
+            # RAFT / Self-RAG Neural Immunity: occasionally inject an unrelated <MEM> distractor so SOMA's OWN brain
+            # evolves the ability to IGNORE irrelevant retrieved memories instead of hallucinating from them!
+            if self._rom_drill_facts and rng.random() < 0.12:
+                _, distractor_fact = rng.choice(self._rom_drill_facts)
+                p_str = f"<MEM>ROM:{distractor_fact[:100]}</MEM><LANG>{u_in}|"
+                think_out = f"ignore unrelated memory | {think_out}"
+            else:
+                p_str = f"<LANG>{u_in}|"
             img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
             nxt = render_text_structure_32(rec_c.assistant, accent_channel=2, size=self.image_size)
             return ScientificSample(
                 epoch="language",
-                prompt=f"<LANG>{u_in}|",
+                prompt=p_str,
                 thinking_trace=think_out,
                 target_expr=rec_c.assistant,
                 image=torch.from_numpy(img),

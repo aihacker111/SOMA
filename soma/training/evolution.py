@@ -520,6 +520,17 @@ class CellularEvolutionEngine:
                 best_idx = idx
         return best_idx
 
+    @torch.no_grad()
+    def _inherit_router_slot(self, mother_idx: int, child_idx: int, bias_offset: float = -0.15) -> None:
+        """Initialize a newborn cell's router logit from its mother (prevents random-weight routing hijacks)."""
+        router_out = self.organism.router[-1]
+        if isinstance(router_out, nn.Linear) and max(mother_idx, child_idx) < router_out.weight.shape[0]:
+            router_out.weight.data[child_idx].copy_(
+                router_out.weight.data[mother_idx] + torch.randn_like(router_out.weight.data[mother_idx]) * 0.02
+            )
+            if router_out.bias is not None:
+                router_out.bias.data[child_idx] = router_out.bias.data[mother_idx] + bias_offset
+
     def _select_apoptosis_victim(self) -> int:
         worst_idx = 1 if self.organism.num_cells > 1 else 0
         worst_score = float("inf")
@@ -624,6 +635,8 @@ class CellularEvolutionEngine:
             child_idx = victim_idx
             event_type = "apoptosis_replace"
 
+        # Inherit mother's learned Router weights (with a gentle negative bias) so newborn cells never hijack Cell 0 randomly!
+        self._inherit_router_slot(mother_idx, child_idx, bias_offset=-0.15)
         self.optimizer = self._build_optimizer(lr_mult=1.0)
         total_params = self.organism.parameter_breakdown()["organism_total"]
 
@@ -767,13 +780,14 @@ class CellularEvolutionEngine:
         recent_losses: List[float],
         jepa_surprise: float,
         loops: Optional[int] = None,
+        allow_cell_birth: bool = False,
     ) -> SurgeryRecord:
         """
         Level 1 + Level 2 Self-Directed Brain Surgery:
           1. MetaSurgeonPolicy reads internal brain telemetry & chooses a surgical op via Actor-Critic RL.
           2. Snapshots cells & router before cutting.
-          3. Executes surgery + 3 micro-adaptation steps, measures held-out val_loss.
-          4. AUTOMATIC ROLLBACK if val_loss worsens by >2%, while updating MetaSurgeonPolicy via real reward!
+          3. Executes surgery + micro-adaptation steps, measures held-out val_loss.
+          4. AUTOMATIC ROLLBACK if val_loss worsens (>0.2%), while updating MetaSurgeonPolicy via real reward!
         """
         telemetry = build_brain_telemetry(
             self.organism,
@@ -784,14 +798,15 @@ class CellularEvolutionEngine:
         )
         logits, value_est = self.organism.meta_surgeon(telemetry)
 
-        # Mask structurally invalid actions so MetaSurgeon only picks feasible operations
+        # Mask structurally invalid actions so MetaSurgeon only picks feasible operations.
+        # At epoch end (allow_cell_birth=False), block spawning brand-new 3-step-old baby cells right before saving!
         mask = torch.zeros_like(logits)
-        if self.organism.num_cells >= self.organism.max_cells:
-            mask[1] = -1e9  # MITOSIS blocked at cap
+        if (not allow_cell_birth) or self.organism.num_cells >= self.organism.max_cells:
+            mask[1] = -1e9  # MITOSIS belongs mid-epoch where newborn cells receive full training!
         if self.organism.num_cells < 3:
             mask[3] = -1e9  # MERGE_CELLS needs >= 3 cells
-        if self.organism.num_cells < 2:
-            mask[5] = -1e9  # APOPTOSIS_REBIRTH needs >= 2 cells
+        if (not allow_cell_birth) or self.organism.num_cells < 2:
+            mask[5] = -1e9  # APOPTOSIS_REBIRTH needs training steps after rebirth
 
         probs = F.softmax(logits + mask, dim=-1)
         dist = torch.distributions.Categorical(probs)
@@ -849,6 +864,7 @@ class CellularEvolutionEngine:
             m_idx = self._select_mother_cell()
             child = self._spawn_mutated_daughter(m_idx, specialty=f"{epoch}_surg{self.organism.num_cells}", loop_delta=0)
             self.organism.cells.append(child)
+            self._inherit_router_slot(m_idx, self.organism.num_cells - 1, bias_offset=-0.15)
             self.protected_cells.add(m_idx)
             details = f"self-mitosis Mother Cell {m_idx} -> Child Cell {self.organism.num_cells - 1}"
         elif action_name == "REDO_NEURONS":
@@ -864,6 +880,7 @@ class CellularEvolutionEngine:
             mother = self._select_mother_cell()
             rebirth = self._spawn_mutated_daughter(mother, specialty=f"{epoch}_rebirth", loop_delta=1)
             self.organism.cells[victim] = rebirth
+            self._inherit_router_slot(mother, victim, bias_offset=-0.15)
             self.protected_cells.discard(victim)
             details = f"apoptosis Cell {victim} -> rebirthed from Cell {mother}"
 
@@ -902,7 +919,7 @@ class CellularEvolutionEngine:
         # Compute real reward & enforce atomic rollback if surgery degraded brain quality
         delta = val_before - val_after
         compact_bonus = 0.05 if action_name == "MERGE_CELLS" else 0.0
-        committed = val_after <= (val_before * 1.02)
+        committed = val_after <= (val_before * 1.002)
         if not committed:
             restore_organism_snapshot(self.organism, snap, self.runtime.device)
             self.protected_cells = protected_backup
@@ -941,21 +958,35 @@ class CellularEvolutionEngine:
         group_size: int = 4,
         loops: Optional[int] = None,
         max_new_tokens: int = 64,
+        kl_beta: float = 0.04,
     ) -> Dict[str, float]:
         """
-        Darwinian GRPO / RLVR (Group Relative Policy Optimization with Real Sandbox Rewards):
-          - Pure Artificial Life survival-of-the-fittest thoughts (ZERO teacher distillation, 0 extra params!).
-          - Generates `G` competing thought+answer rollouts per task, evaluates every rollout in the real
-            Sandbox (Math OOD / GSM8K / Python unit tests / Lean 4 / Faithful ROM), and reinforces winning paths!
+        Darwinian GRPO / RLVR (Group Relative Policy Optimization with Real Sandbox Rewards + DeepSeek-R1 KL Anchor):
+          - Runs ONLY on verifiable domains (math, proof, cs, physics, biology) — NEVER hacks open-ended chat!
+          - Uses a frozen <=5M reference snapshot (~20 MB VRAM) with exact Schulman k3 per-token KL penalty
+            so RLVR sharpens reasoning without ever collapsing grammar or repeating gibberish.
         """
         if steps <= 0:
-            return {"updates": 0, "mean_reward": 0.0, "pass_rate": 0.0}
+            return {"updates": 0, "mean_reward": 0.0, "pass_rate": 0.0, "mean_kl": 0.0}
+        if epoch in {"language", "voice"}:
+            print(
+                f"  [Darwinian GRPO | {epoch.upper()}] Skipped on open-ended {epoch} to prevent reward hacking "
+                f"(SFT + Sleep STaR Replay keeps language fluent; RLVR runs on verifiable domains).",
+                flush=True,
+            )
+            return {"updates": 0, "mean_reward": 0.0, "pass_rate": 0.0, "mean_kl": 0.0}
+
+        # Frozen SFT reference policy for exact DeepSeek-R1 KL regularization (<= 5M params ~= 20 MB!)
+        ref_org = copy.deepcopy(self.organism).to(self.runtime.device).eval()
+        for p in ref_org.parameters():
+            p.requires_grad_(False)
 
         grpo_opt = torch.optim.AdamW(self.organism.parameters(), lr=self.base_lr * 0.20, weight_decay=1e-4)
         updates = 0
         total_rew = 0.0
         total_pass = 0
         total_rollouts = 0
+        total_kl = 0.0
         pad_id = self.tokenizer.PAD_ID
         eos_id = self.tokenizer.EOS_ID
         eff_group = max(2, min(int(group_size), 12))
@@ -963,7 +994,7 @@ class CellularEvolutionEngine:
 
         print(
             f"  [Darwinian GRPO | {epoch.upper()}] Starting {steps} RLVR steps "
-            f"(group={eff_group}, loops={eff_loops})...",
+            f"(group={eff_group}, loops={eff_loops}, kl_beta={kl_beta:.2f})...",
             flush=True,
         )
         grpo_bar = _LiveProgressBar(
@@ -990,7 +1021,7 @@ class CellularEvolutionEngine:
 
             rollout_seqs: List[List[int]] = []
             rewards: List[float] = []
-            # Batched Parallel Rollouts (4-8x faster on GPU, capped <= 16 rollouts so VRAM stays < 4 GB on H200!)
+            # Batched Parallel Rollouts (4-8x faster on GPU, capped <= 12 rollouts so VRAM stays < 4 GB on H200!)
             gens = self.organism.generate_batch_rollouts(
                 image=sample.image,
                 prompt=sample.prompt,
@@ -1043,38 +1074,58 @@ class CellularEvolutionEngine:
                     imgs_b = sample.image.unsqueeze(0).expand(len(rollout_seqs), -1, -1, -1).to(self.runtime.device)
                     plens_b = torch.full((len(rollout_seqs),), len(p_ids), dtype=torch.long, device=self.runtime.device)
 
+                    with torch.no_grad():
+                        with autocast_context(self.runtime):
+                            _, _, ref_tok_lp, _ = ref_org.compute_response_log_probs(
+                                images=imgs_b,
+                                full_ids=full_ids,
+                                prompt_lens=plens_b,
+                                pad_id=pad_id,
+                                loops=loops,
+                                return_tokens=True,
+                            )
+
                     self.organism.train()
                     grpo_opt.zero_grad(set_to_none=True)
                     with autocast_context(self.runtime):
-                        seq_lp, mean_ent = self.organism.compute_response_log_probs(
+                        seq_lp, mean_ent, tok_lp, resp_mask = self.organism.compute_response_log_probs(
                             images=imgs_b,
                             full_ids=full_ids,
                             prompt_lens=plens_b,
                             pad_id=pad_id,
                             loops=loops,
+                            return_tokens=True,
                         )
-                        grpo_loss = -(adv.detach() * seq_lp).mean() - 0.01 * mean_ent
+                        # Exact DeepSeek-R1 Schulman k3 unbiased per-token KL(pi || pi_ref) >= 0
+                        log_ratio = (ref_tok_lp.detach() - tok_lp).clamp(-10.0, 10.0)
+                        k3_kl_tok = torch.exp(log_ratio) - log_ratio - 1.0
+                        kl_loss = (k3_kl_tok * resp_mask).sum() / resp_mask.sum().clamp(min=1.0)
+                        grpo_loss = -(adv.detach() * seq_lp).mean() + kl_beta * kl_loss - 0.005 * mean_ent
                     self.scaler.scale(grpo_loss).backward()
                     self.scaler.unscale_(grpo_opt)
                     nn.utils.clip_grad_norm_(self.organism.parameters(), max_norm=0.5)
                     self.scaler.step(grpo_opt)
                     self.scaler.update()
                     updates += 1
+                    total_kl += float(kl_loss.item())
 
             grpo_bar.update(
                 grpo_step,
                 info=(
                     f"upd={updates} | rew={total_rew / max(total_rollouts, 1):.3f} | "
-                    f"pass={100.0 * total_pass / max(total_rollouts, 1):4.1f}% | hip={len(self.hippocampus)}"
+                    f"pass={100.0 * total_pass / max(total_rollouts, 1):4.1f}% | "
+                    f"kl={total_kl / max(updates, 1):.3f} | hip={len(self.hippocampus)}"
                 ),
             )
 
         grpo_bar.close(keep_final=False)
+        del ref_org
 
         return {
             "updates": updates,
             "mean_reward": total_rew / max(total_rollouts, 1),
             "pass_rate": total_pass / max(total_rollouts, 1),
+            "mean_kl": total_kl / max(updates, 1),
         }
 
     def evolve_curriculum(
@@ -1240,12 +1291,13 @@ class CellularEvolutionEngine:
                     group_size=grpo_group_size,
                     loops=loops,
                 )
-                print(
-                    f"  [Darwinian GRPO | {epoch.upper()}] updates={int(gr['updates'])}/{grpo_steps} | "
-                    f"mean_reward={gr['mean_reward']:.3f} | rollout_pass={gr['pass_rate']*100:.1f}% | "
-                    f"hippocampus={len(self.hippocampus)}",
-                    flush=True,
-                )
+                if epoch not in {"language", "voice"}:
+                    print(
+                        f"  [Darwinian GRPO | {epoch.upper()}] updates={int(gr['updates'])}/{grpo_steps} | "
+                        f"mean_reward={gr['mean_reward']:.3f} | rollout_pass={gr['pass_rate']*100:.1f}% | "
+                        f"mean_kl={gr.get('mean_kl', 0.0):.3f} | hippocampus={len(self.hippocampus)}",
+                        flush=True,
+                    )
 
             # Level 1 + Level 2 Self-Directed Brain Surgery (MetaSurgeon with automatic rollback!)
             if self.enable_self_surgery:
