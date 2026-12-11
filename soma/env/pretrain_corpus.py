@@ -46,6 +46,34 @@ def _stream_hf_source(source_name: str, max_bytes: int) -> Iterator[str]:
         except Exception:
             ds = load_dataset("HuggingFaceTB/cosmopedia", "stories", split="train", streaming=True)
         field = "text"
+    elif source_name == "finemath":
+        # HuggingFace SmolLM2 gold-standard step-by-step math reasoning & explanations
+        try:
+            ds = load_dataset("HuggingFaceTB/finemath", "finemath-4plus", split="train", streaming=True)
+        except Exception:
+            ds = load_dataset("HuggingFaceTB/finemath", "infiwebmath-4plus", split="train", streaming=True)
+        field = "text"
+    elif source_name == "python_code":
+        # Clean Python code & algorithmic explanations (open non-gated HuggingFace fallbacks)
+        ds = None
+        field = "content"
+        for hf_id, cfg_name, fld in (
+            ("bigcode/the-stack-smol", "data/python", "content"),
+            ("codeparrot/codeparrot-clean", None, "content"),
+            ("iamtarun/python_code_instructions_18k_alpaca", None, "prompt"),
+        ):
+            try:
+                ds = (
+                    load_dataset(hf_id, cfg_name, split="train", streaming=True)
+                    if cfg_name
+                    else load_dataset(hf_id, split="train", streaming=True)
+                )
+                field = fld
+                break
+            except Exception:
+                continue
+        if ds is None:
+            raise RuntimeError("Could not stream a Python code corpus from HuggingFace.")
     else:
         raise ValueError(f"Unknown HuggingFace corpus source: {source_name}")
 

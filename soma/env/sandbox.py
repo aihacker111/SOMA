@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -166,12 +167,18 @@ def verify_in_sandbox(
         mdl = max(0.0, (1.0 if ok else 0.0) - 0.003 * len(expr))
         return VerificationResult(valid_syntax=valid, ood_mae=0.0 if ok else 1.0, mdl_score=mdl, passed=ok, note=note)
 
-    # 3. Exact / conversational-F1 structured label verification (ARC-AGI / DNA / SciQ / Chat SFT)
+    # 3. Exact / numeric / conversational-F1 structured label verification (GSM8K / ARC / DNA / SciQ / Chat SFT)
     if sample.exact_label_target is not None:
         pred_clean = expr.strip().lower()
         tgt_clean = sample.exact_label_target.strip().lower()
         ok = pred_clean == tgt_clean
         score = 1.0 if ok else 0.0
+        # Numeric extraction for GSM8K math answers (matches final number even inside full prose explanations!)
+        if not ok and re.fullmatch(r"-?\d+(?:\.\d+)?", tgt_clean):
+            nums = re.findall(r"-?\d+(?:,\d+)*(?:\.\d+)?", pred_clean)
+            if nums and nums[-1].replace(",", "") == tgt_clean:
+                ok = True
+                score = 1.0
         if not ok and sample.epoch == "language":
             p_words = set(w.strip(".,!?;:\"'()") for w in pred_clean.split() if w.strip(".,!?;:\"'()"))
             t_words = set(w.strip(".,!?;:\"'()") for w in tgt_clean.split() if w.strip(".,!?;:\"'()"))

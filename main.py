@@ -20,6 +20,7 @@ from soma.env import (
     prepare_pretraining_corpus,
     verify_in_sandbox,
 )
+from soma.eval import ALL_BENCHMARK_TASKS, run_benchmark_suite
 from soma.interface import InteractiveTerminalMind
 from soma.memory import CellularLanguageTranslator, SharedHippocampus, format_reasoning_report
 from soma.training import CellularEvolutionEngine, LanguagePretrainer
@@ -464,6 +465,36 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     print("=====================================================\n")
 
 
+def cmd_benchmark(args: argparse.Namespace) -> None:
+    """Run official Qwen / DeepSeek / OpenAI Codex benchmarks + Test-Time Loop Scaling sweep."""
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    run_dir = Path(args.run_dir)
+    organism, _, tokenizer = load_organism_checkpoint(run_dir, runtime.device)
+
+    if args.tasks.strip().lower() == "all":
+        tasks = list(ALL_BENCHMARK_TASKS)
+    else:
+        tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+
+    if args.loop_sweep:
+        sweep = [int(x.strip()) for x in args.loop_sweep.split(",") if x.strip()]
+    else:
+        sweep = [int(args.loops)]
+
+    run_benchmark_suite(
+        organism=organism,
+        tokenizer=tokenizer,
+        runtime=runtime,
+        run_dir=run_dir,
+        data_dir=Path(args.data_dir),
+        tasks=tasks,
+        loop_sweep=sweep,
+        limit=args.limit,
+        seed=args.seed,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="soma",
@@ -477,7 +508,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.set_defaults(func=cmd_download_data)
 
     p_prep = sub.add_parser("prepare-corpus", help="Stream full pretraining corpora, train BPE tokenizer & pack train.bin/val.bin")
-    p_prep.add_argument("--sources", default="tinystories,fineweb_edu,simple_wiki", help="Sources: tinystories,fineweb_edu,simple_wiki,local_sciq")
+    p_prep.add_argument(
+        "--sources",
+        default="cosmopedia,fineweb_edu,finemath,python_code,tinystories",
+        help="Sources: cosmopedia,fineweb_edu,finemath,python_code,tinystories,simple_wiki,local_sciq",
+    )
     p_prep.add_argument("--max-mb", type=float, default=0.0, help="MB cap per source (0 = FULL dataset!)")
     p_prep.add_argument("--vocab-size", type=int, default=2048, help="BPE vocabulary size (2048 keeps 10-cell cap <= 5M)")
     p_prep.add_argument("--corpus-dir", default="data/corpus")
@@ -561,6 +596,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze = sub.add_parser("analyze", help="Analyze cells, Hippocampus memories, dictionary & metrics")
     p_analyze.add_argument("--run-dir", required=True)
     p_analyze.set_defaults(func=cmd_analyze)
+
+    p_bench = sub.add_parser("benchmark", help="Official Qwen/DeepSeek/Codex benchmarks (MMLU, ARC, SciQ, PIQA, HellaSwag, GSM8K, HumanEval, MBPP, MiniF2F)")
+    p_bench.add_argument("--run-dir", required=True, help="Checkpoint directory to evaluate")
+    p_bench.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx>")
+    p_bench.add_argument("--amp", action="store_true", help="Enable AMP mixed precision on CUDA")
+    p_bench.add_argument(
+        "--tasks",
+        default="arc_easy,sciq,piqa,mmlu_math,mmlu_cs,gsm8k,humaneval,mbpp,minif2f",
+        help=f"Comma-separated tasks or 'all'. Valid: {','.join(ALL_BENCHMARK_TASKS)}",
+    )
+    p_bench.add_argument("--loops", type=int, default=50, help="Thinking loops for evaluation")
+    p_bench.add_argument("--loop-sweep", default="", help="Optional comma-separated loop depths to compare (e.g. 6,16,32,50)")
+    p_bench.add_argument("--limit", type=int, default=200, help="Max examples per task (0 = FULL official split)")
+    p_bench.add_argument("--data-dir", default="data")
+    p_bench.add_argument("--seed", type=int, default=42)
+    p_bench.set_defaults(func=cmd_benchmark)
 
     return parser
 

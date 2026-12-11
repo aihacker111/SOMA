@@ -32,6 +32,8 @@ DATASET_URLS: Dict[str, str] = {
     "dolly": "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl",
     "oasst2": "hf://OpenAssistant/oasst2",
     "empathetic": "hf://Estwld/empathetic_dialogues_llm",
+    "gsm8k": "hf://openai/gsm8k",
+    "code_alpaca": "hf://iamtarun/python_code_instructions_18k_alpaca",
     "aifeynman": "https://space.mit.edu/home/tegmark/aifeynman/FeynmanEquations.csv",
     "minif2f": "https://github.com/yangky11/miniF2F-lean4/archive/refs/heads/main.zip",
     "arc_agi": "https://github.com/fchollet/ARC-AGI/archive/refs/heads/master.zip",
@@ -310,6 +312,77 @@ def _download_empathetic_sft(data_dir: Path, max_pairs: int = 12000) -> str:
                     break
     return f"OK ({saved:,} warm human empathetic dialogue turns -> {out.name})"
 
+
+def _download_gsm8k_sft(data_dir: Path, max_pairs: int = 7500) -> str:
+    """Download OpenAI GSM8K train split (step-by-step explained math problems -> <THINK>/<ANS>)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "gsm8k_train.jsonl"
+    ds = load_dataset("openai/gsm8k", "main", split="train")
+    saved = 0
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            q = " ".join(str(row.get("question", "")).split()).strip()
+            raw_a = str(row.get("answer", "")).strip()
+            if not q or "####" not in raw_a:
+                continue
+            steps_part, final_num = raw_a.rsplit("####", 1)
+            steps_clean = re.sub(r"<<[^>]+>>", "", steps_part)
+            steps_clean = " ".join(steps_clean.split()).strip()
+            final_clean = final_num.strip().replace(",", "")
+            if not steps_clean or not final_clean:
+                continue
+            fout.write(
+                json.dumps(
+                    {
+                        "question": q[:220],
+                        "steps": steps_clean[:240],
+                        "answer": final_clean[:32],
+                    },
+                    ensure_ascii=True,
+                )
+                + "\n"
+            )
+            saved += 1
+    return f"OK ({saved:,} step-by-step GSM8K math problems -> {out.name})"
+
+
+def _download_code_alpaca_sft(data_dir: Path, max_pairs: int = 10000) -> str:
+    """Download clean explained Python coding instructions & concise solutions."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "python_code_sft.jsonl"
+    ds = load_dataset("iamtarun/python_code_instructions_18k_alpaca", split="train", streaming=True)
+    saved = 0
+    seen: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            inst = " ".join(str(row.get("instruction", "")).split()).strip()
+            code = str(row.get("output", "")).strip()
+            if not inst or not code:
+                continue
+            if not (10 <= len(inst) <= 150 and 12 <= len(code) <= 260):
+                continue
+            if not all(9 <= ord(ch) < 127 for ch in inst + code):
+                continue
+            key = inst.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            fout.write(json.dumps({"instruction": inst, "code": code}, ensure_ascii=True) + "\n")
+            saved += 1
+    return f"OK ({saved:,} explained Python coding tasks -> {out.name})"
+
 DATASET_FALLBACK_URLS: Dict[str, str] = {
     "aifeynman": "https://raw.githubusercontent.com/florianBachinger/FeynmanEquations-Python-JDIQ/main/generate/src/FeynmanEquations.csv",
 }
@@ -370,6 +443,12 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
                 continue
             if name == "empathetic":
                 status[name] = _download_empathetic_sft(data_dir)
+                continue
+            if name == "gsm8k":
+                status[name] = _download_gsm8k_sft(data_dir)
+                continue
+            if name == "code_alpaca":
+                status[name] = _download_code_alpaca_sft(data_dir)
                 continue
             try:
                 raw = _http_download(url)
@@ -556,6 +635,19 @@ class ChatRecord:
 
 
 @dataclass
+class Gsm8kRecord:
+    question: str
+    steps: str
+    answer: str
+
+
+@dataclass
+class CodeInstructRecord:
+    instruction: str
+    code: str
+
+
+@dataclass
 class VoiceWavRecord:
     word: str
     wav_path: Path
@@ -572,6 +664,8 @@ class RealDatasetHub:
         self.dolly_chat: List[ChatRecord] = []
         self.oasst2_chat: List[ChatRecord] = []
         self.empathetic_chat: List[ChatRecord] = []
+        self.gsm8k: List[Gsm8kRecord] = []
+        self.code_instruct: List[CodeInstructRecord] = []
         self.speech_wavs: List[VoiceWavRecord] = []
         self.feynman: List[FeynmanRecord] = []
         self.minif2f: List[LeanTheoremTask] = []
@@ -587,6 +681,8 @@ class RealDatasetHub:
             "dolly15k_chat": len(self.dolly_chat),
             "oasst2_human": len(self.oasst2_chat),
             "empathetic_chat": len(self.empathetic_chat),
+            "gsm8k_math": len(self.gsm8k),
+            "python_code_sft": len(self.code_instruct),
             "sciq_language": len(self.sciq),
             "speech_wavs": len(self.speech_wavs),
             "aifeynman_physics": len(self.feynman),
@@ -601,6 +697,8 @@ class RealDatasetHub:
 
     def _load_all(self) -> None:
         self._load_chat_sft()
+        self._load_gsm8k()
+        self._load_code_instruct()
         self._load_sciq()
         self._load_speech_wavs()
         self._load_feynman()
@@ -633,6 +731,36 @@ class RealDatasetHub:
                     continue
                 think = f"respond clearly ({cat})"
                 target_list.append(ChatRecord(user=u[:120], thinking=think, assistant=a[:220], source=src_label))
+
+    def _load_gsm8k(self) -> None:
+        path = self.data_dir / "gsm8k_train.jsonl"
+        if not path.exists():
+            return
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+                q, st, a = str(r["question"]).strip(), str(r["steps"]).strip(), str(r["answer"]).strip()
+                if q and st and a:
+                    self.gsm8k.append(Gsm8kRecord(question=q[:180], steps=st[:220], answer=a[:32]))
+            except Exception:
+                continue
+
+    def _load_code_instruct(self) -> None:
+        path = self.data_dir / "python_code_sft.jsonl"
+        if not path.exists():
+            return
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+                inst, code = str(r["instruction"]).strip(), str(r["code"]).strip()
+                if inst and code:
+                    self.code_instruct.append(CodeInstructRecord(instruction=inst[:150], code=code[:240]))
+            except Exception:
+                continue
 
     def _load_speech_wavs(self) -> None:
         """Scan optional `data/speech_wavs/<word>/*.wav` (e.g. Google Speech Commands or LJSpeech clips)."""
@@ -987,8 +1115,8 @@ class RealDatasetHub:
                 source_dataset=src_name,
             )
 
-        # 40% Real Conversational Chat SFT (Smol-SmolTalk + Dolly-15k) with Neural `fix:` denoising
-        if chat_pool and (not self.sciq or r < 0.72):
+        # 36% Real Conversational & Eloquent Human Chat SFT (OASST2 + Empathetic + SmolTalk + Dolly)
+        if chat_pool and (not self.sciq or r < 0.68):
             rec_c = rng.choice(chat_pool)
             u_in, think_out = _maybe_mutate(rec_c.user, rec_c.thinking)
             img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
@@ -1005,6 +1133,46 @@ class RealDatasetHub:
                 concept_tags=("language", "conversation"),
                 exact_label_target=rec_c.assistant,
                 source_dataset=rec_c.source,
+            )
+
+        # 14% Step-by-Step Explained GSM8K Math & Explained Python Code right inside language epoch
+        # so Broca learns to explain math & code clearly in natural human prose!
+        if (self.gsm8k or self.code_instruct) and r < 0.82:
+            if self.gsm8k and (not self.code_instruct or rng.random() < 0.55):
+                rec_g = rng.choice(self.gsm8k)
+                q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps)
+                ans_text = f"Step by step: {rec_g.steps[:120]}. So the final answer is {rec_g.answer}."
+                img = render_text_structure_32(q_in, accent_channel=0, size=self.image_size)
+                nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
+                return ScientificSample(
+                    epoch="language",
+                    prompt=f"<LANG>{q_in}|",
+                    thinking_trace=think_out,
+                    target_expr=ans_text,
+                    image=torch.from_numpy(img),
+                    next_image=torch.from_numpy(nxt),
+                    ood_x=[],
+                    ood_y=[],
+                    concept_tags=("language", "math", "reasoning"),
+                    exact_label_target=rec_g.answer,
+                    source_dataset="GSM8K-Explained",
+                )
+            rec_p = rng.choice(self.code_instruct)
+            q_in, think_out = _maybe_mutate(rec_p.instruction, f"write clean Python solution for: {rec_p.instruction[:64]}")
+            img = render_text_structure_32(q_in, accent_channel=2, size=self.image_size)
+            nxt = render_text_structure_32(rec_p.code[:64], accent_channel=1, size=self.image_size)
+            return ScientificSample(
+                epoch="language",
+                prompt=f"<LANG>{q_in}|",
+                thinking_trace=think_out,
+                target_expr=rec_p.code,
+                image=torch.from_numpy(img),
+                next_image=torch.from_numpy(nxt),
+                ood_x=[],
+                ood_y=[],
+                concept_tags=("language", "cs", "python_code"),
+                exact_label_target=rec_p.code,
+                source_dataset="Python-Code-SFT",
             )
 
         # 28% Real Science Q&A (SciQ-AllenAI) with Neural `fix:` denoising & 40% ROM-grounded prefix
@@ -1031,6 +1199,25 @@ class RealDatasetHub:
     def sample_real_physics_or_math(self, epoch: str, rng: random.Random):
         from .sandbox import safe_eval_expression
         from .universe import ScientificSample
+
+        # In the `math` epoch, mix 55% step-by-step GSM8K word-problem math + 45% AI-Feynman symbolic equations!
+        if epoch == "math" and self.gsm8k and (not self.feynman or rng.random() < 0.55):
+            rec_g = rng.choice(self.gsm8k)
+            img = render_text_structure_32(rec_g.question, accent_channel=0, size=self.image_size)
+            nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
+            return ScientificSample(
+                epoch="math",
+                prompt=f"<MATH>{rec_g.question}|",
+                thinking_trace=rec_g.steps,
+                target_expr=rec_g.answer,
+                image=torch.from_numpy(img),
+                next_image=torch.from_numpy(nxt),
+                ood_x=[],
+                ood_y=[],
+                concept_tags=("math", "arithmetic", "reasoning"),
+                exact_label_target=rec_g.answer,
+                source_dataset="GSM8K-OpenAI",
+            )
 
         if not self.feynman:
             return None
@@ -1115,10 +1302,29 @@ class RealDatasetHub:
             choices.append("arc")
         if self.mbpp:
             choices.append("mbpp")
+        if self.code_instruct:
+            choices.append("code_instruct")
         if not choices:
             return None
 
         pick = rng.choice(choices)
+        if pick == "code_instruct":
+            rec_c = rng.choice(self.code_instruct)
+            img = render_text_structure_32(rec_c.instruction, accent_channel=2, size=self.image_size)
+            nxt = render_text_structure_32(rec_c.code[:64], accent_channel=1, size=self.image_size)
+            return ScientificSample(
+                epoch="cs",
+                prompt=f"<CS><CODE>{rec_c.instruction}|",
+                thinking_trace=f"plan clean Python algorithm: {rec_c.instruction[:64]}",
+                target_expr=rec_c.code,
+                image=torch.from_numpy(img),
+                next_image=torch.from_numpy(nxt),
+                ood_x=[],
+                ood_y=[],
+                concept_tags=("cs", "python_code", "algorithm"),
+                exact_label_target=rec_c.code,
+                source_dataset="Python-Code-SFT",
+            )
         if pick == "arc":
             rec = rng.choice(self.arc)
             # JEPA World Model directly predicts the ARC-AGI output 2D grid from the input 2D grid!
