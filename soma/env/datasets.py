@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import io
 import json
@@ -15,6 +16,7 @@ import math
 import random
 import re
 import urllib.request
+import warnings
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +35,10 @@ DATASET_URLS: Dict[str, str] = {
     "oasst2": "hf://OpenAssistant/oasst2",
     "empathetic": "hf://Estwld/empathetic_dialogues_llm",
     "gsm8k": "hf://openai/gsm8k",
+    "metamath": "hf://meta-math/MetaMathQA",
+    "orca_math": "hf://microsoft/orca-math-word-problems-200k",
     "code_alpaca": "hf://iamtarun/python_code_instructions_18k_alpaca",
+    "magicoder": "hf://ise-uiuc/Magicoder-OSS-Instruct-75K",
     "aifeynman": "https://space.mit.edu/home/tegmark/aifeynman/FeynmanEquations.csv",
     "minif2f": "https://github.com/yangky11/miniF2F-lean4/archive/refs/heads/main.zip",
     "arc_agi": "https://github.com/fchollet/ARC-AGI/archive/refs/heads/master.zip",
@@ -313,8 +318,50 @@ def _download_empathetic_sft(data_dir: Path, max_pairs: int = 12000) -> str:
     return f"OK ({saved:,} warm human empathetic dialogue turns -> {out.name})"
 
 
+def _extract_python_code_block(raw: str) -> str:
+    """Extract clean AST-validated Python code preserving newlines and 4-space indentation."""
+    text = str(raw).strip()
+    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    code = m.group(1).strip() if m else text
+    if not code or not all(ch in "\n\t" or (32 <= ord(ch) < 127) for ch in code):
+        return ""
+    # Normalize tabs to 4 spaces & strip trailing blanks
+    lines = [ln.replace("\t", "    ").rstrip() for ln in code.splitlines()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    code = "\n".join(lines)
+    if not (16 <= len(code) <= 420) or len(lines) > 18:
+        return ""
+    if "def " not in code:
+        return ""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            ast.parse(code, mode="exec")
+    except SyntaxError:
+        return ""
+    return code
+
+
+def _extract_gsm8k_pot(raw_steps: str) -> str:
+    """Extract executable Program-of-Thoughts Python lines from GSM8K `<<expr=val>>` annotations."""
+    annots = re.findall(r"<<([^>=]+)=([^>]+)>>", raw_steps)
+    if not annots or len(annots) > 5:
+        return ""
+    py_lines: List[str] = []
+    for idx, (lhs, _) in enumerate(annots):
+        expr = lhs.strip().replace("^", "**")
+        if not re.fullmatch(r"[\d.\s\+\-\*\/\(\)]+", expr):
+            return ""
+        var = "ans" if idx == len(annots) - 1 else f"s{idx + 1}"
+        py_lines.append(f"{var} = {expr}")
+    return "; ".join(py_lines)
+
+
 def _download_gsm8k_sft(data_dir: Path, max_pairs: int = 7500) -> str:
-    """Download OpenAI GSM8K train split (step-by-step explained math problems -> <THINK>/<ANS>)."""
+    """Download OpenAI GSM8K train split (step-by-step + executable Program-of-Thoughts `<PY>`!)."""
     try:
         from datasets import load_dataset  # type: ignore
     except ImportError:
@@ -332,6 +379,7 @@ def _download_gsm8k_sft(data_dir: Path, max_pairs: int = 7500) -> str:
             if not q or "####" not in raw_a:
                 continue
             steps_part, final_num = raw_a.rsplit("####", 1)
+            pot_py = _extract_gsm8k_pot(steps_part)
             steps_clean = re.sub(r"<<[^>]+>>", "", steps_part)
             steps_clean = " ".join(steps_clean.split()).strip()
             final_clean = final_num.strip().replace(",", "")
@@ -340,20 +388,123 @@ def _download_gsm8k_sft(data_dir: Path, max_pairs: int = 7500) -> str:
             fout.write(
                 json.dumps(
                     {
-                        "question": q[:220],
-                        "steps": steps_clean[:240],
+                        "question": q[:260],
+                        "steps": steps_clean[:280],
+                        "pot": pot_py[:160],
                         "answer": final_clean[:32],
+                        "category": "gsm8k",
                     },
                     ensure_ascii=True,
                 )
                 + "\n"
             )
             saved += 1
-    return f"OK ({saved:,} step-by-step GSM8K math problems -> {out.name})"
+    return f"OK ({saved:,} step-by-step + PoT GSM8K math problems -> {out.name})"
 
 
-def _download_code_alpaca_sft(data_dir: Path, max_pairs: int = 10000) -> str:
-    """Download clean explained Python coding instructions & concise solutions."""
+def _download_metamath_sft(data_dir: Path, max_pairs: int = 50000) -> str:
+    """Stream clean MetaMathQA (GSM8K + MATH branches) sized for 5M ctx=384 (~30-40 MB, zero large cache!)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "metamath_sft.jsonl"
+    ds = load_dataset("meta-math/MetaMathQA", split="train", streaming=True)
+    saved = 0
+    seen: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            q = " ".join(str(row.get("query", "")).split()).strip()
+            resp = str(row.get("response", "")).strip()
+            qtype = str(row.get("type", "math")).lower()
+            if not q or not resp or "The answer is:" not in resp:
+                continue
+            if not (15 <= len(q) <= 240):
+                continue
+            if not all(32 <= ord(ch) < 127 or ch in "\n\r\t" for ch in q + resp):
+                continue
+            steps_raw, ans_raw = resp.rsplit("The answer is:", 1)
+            steps_clean = " ".join(steps_raw.split()).strip()
+            ans_clean = ans_raw.strip().splitlines()[0].strip().rstrip(".").replace(",", "")
+            if not (10 <= len(steps_clean) <= 320 and 1 <= len(ans_clean) <= 36):
+                continue
+            key = q.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            cat = "math" if "math" in qtype else "gsm8k"
+            fout.write(
+                json.dumps(
+                    {
+                        "question": q,
+                        "steps": steps_clean,
+                        "pot": "",
+                        "answer": ans_clean,
+                        "category": cat,
+                    },
+                    ensure_ascii=True,
+                )
+                + "\n"
+            )
+            saved += 1
+    return f"OK ({saved:,} MetaMathQA GSM8K+MATH problems -> {out.name})"
+
+
+def _download_orca_math_sft(data_dir: Path, max_pairs: int = 30000) -> str:
+    """Stream concise step-by-step Microsoft Orca-Math word problems (~15-20 MB)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "orca_math_sft.jsonl"
+    ds = load_dataset("microsoft/orca-math-word-problems-200k", split="train", streaming=True)
+    saved = 0
+    seen: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            q = " ".join(str(row.get("question", "")).split()).strip()
+            raw_a = str(row.get("answer", "")).strip()
+            if not q or not raw_a or not (15 <= len(q) <= 230):
+                continue
+            if not all(32 <= ord(ch) < 127 or ch in "\n\r\t" for ch in q + raw_a):
+                continue
+            clean_steps = " ".join(raw_a.split()).strip()
+            if not (16 <= len(clean_steps) <= 320):
+                continue
+            # Extract clean final numeric answer from the closing sentence
+            nums = re.findall(r"-?\d+(?:,\d+)*(?:\.\d+)?", clean_steps[-80:])
+            if not nums:
+                continue
+            final_ans = nums[-1].replace(",", "")
+            key = q.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            fout.write(
+                json.dumps(
+                    {
+                        "question": q,
+                        "steps": clean_steps,
+                        "pot": "",
+                        "answer": final_ans[:32],
+                        "category": "orca_math",
+                    },
+                    ensure_ascii=True,
+                )
+                + "\n"
+            )
+            saved += 1
+    return f"OK ({saved:,} Orca-Math word problems -> {out.name})"
+
+
+def _download_code_alpaca_sft(data_dir: Path, max_pairs: int = 12000) -> str:
+    """Download clean explained Python coding instructions & multi-line AST-validated solutions."""
     try:
         from datasets import load_dataset  # type: ignore
     except ImportError:
@@ -368,20 +519,62 @@ def _download_code_alpaca_sft(data_dir: Path, max_pairs: int = 10000) -> str:
             if saved >= max_pairs:
                 break
             inst = " ".join(str(row.get("instruction", "")).split()).strip()
-            code = str(row.get("output", "")).strip()
-            if not inst or not code:
-                continue
-            if not (10 <= len(inst) <= 150 and 12 <= len(code) <= 260):
-                continue
-            if not all(9 <= ord(ch) < 127 for ch in inst + code):
+            code = _extract_python_code_block(str(row.get("output", "")))
+            if not inst or not code or not (10 <= len(inst) <= 180):
                 continue
             key = inst.lower()
             if key in seen:
                 continue
             seen.add(key)
-            fout.write(json.dumps({"instruction": inst, "code": code}, ensure_ascii=True) + "\n")
+            fout.write(json.dumps({"instruction": inst, "code": code, "source": "Code-Alpaca"}, ensure_ascii=True) + "\n")
             saved += 1
-    return f"OK ({saved:,} explained Python coding tasks -> {out.name})"
+    return f"OK ({saved:,} AST-verified multi-line Python tasks -> {out.name})"
+
+
+def _download_magicoder_python_sft(data_dir: Path, max_pairs: int = 25000) -> str:
+    """Stream clean AST-validated multi-line Python functions from Magicoder-OSS / Evol-Code (~15-20 MB)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "magicoder_python_sft.jsonl"
+    ds = None
+    src_name = "Magicoder-OSS"
+    q_field, a_field = "problem", "solution"
+    for hf_id, qf, af, lbl in (
+        ("ise-uiuc/Magicoder-OSS-Instruct-75K", "problem", "solution", "Magicoder-OSS"),
+        ("nickrosh/Evol-Instruct-Code-80k-v1", "instruction", "output", "Evol-Code"),
+    ):
+        try:
+            ds = load_dataset(hf_id, split="train", streaming=True)
+            q_field, a_field, src_name = qf, af, lbl
+            break
+        except Exception:
+            continue
+    if ds is None:
+        return "FAILED (could not stream Magicoder or Evol-Code)"
+
+    saved = 0
+    seen: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            inst = " ".join(str(row.get(q_field, "")).split()).strip()
+            raw_sol = str(row.get(a_field, ""))
+            if not inst or not (12 <= len(inst) <= 220):
+                continue
+            code = _extract_python_code_block(raw_sol)
+            if not code:
+                continue
+            key = inst.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            fout.write(json.dumps({"instruction": inst, "code": code, "source": src_name}, ensure_ascii=True) + "\n")
+            saved += 1
+    return f"OK ({saved:,} AST-verified {src_name} Python functions -> {out.name})"
 
 DATASET_FALLBACK_URLS: Dict[str, str] = {
     "aifeynman": "https://raw.githubusercontent.com/florianBachinger/FeynmanEquations-Python-JDIQ/main/generate/src/FeynmanEquations.csv",
@@ -447,8 +640,17 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
             if name == "gsm8k":
                 status[name] = _download_gsm8k_sft(data_dir)
                 continue
+            if name == "metamath":
+                status[name] = _download_metamath_sft(data_dir)
+                continue
+            if name == "orca_math":
+                status[name] = _download_orca_math_sft(data_dir)
+                continue
             if name == "code_alpaca":
                 status[name] = _download_code_alpaca_sft(data_dir)
+                continue
+            if name == "magicoder":
+                status[name] = _download_magicoder_python_sft(data_dir)
                 continue
             try:
                 raw = _http_download(url)
@@ -639,12 +841,15 @@ class Gsm8kRecord:
     question: str
     steps: str
     answer: str
+    pot: str = ""
+    category: str = "gsm8k"
 
 
 @dataclass
 class CodeInstructRecord:
     instruction: str
     code: str
+    source: str = "Code-Alpaca"
 
 
 @dataclass
@@ -670,9 +875,11 @@ class RealDatasetHub:
         self.feynman: List[FeynmanRecord] = []
         self.minif2f: List[LeanTheoremTask] = []
         self.arc: List[ArcRecord] = []
-        self.mbpp: List[MbppRecord] = []
+        self.mbpp: List[MbppRecord] = []       # Clean TRAIN-ONLY split (task_id < 11 or task_id > 510)
+        self.mbpp_test: List[MbppRecord] = []  # Official Google MBPP TEST split (11 <= task_id <= 510, ZERO train leak!)
         self.dna: List[DnaRecord] = []
         self.typo_curriculum_level: float = 0.35  # Adaptive [0..1] typo difficulty driven by cellular fitness
+        self.curriculum_progress: float = 1.0     # Adaptive [0..1] Easy -> Hard difficulty schedule for Math & Code!
         self._load_all()
 
     def summary(self) -> Dict[str, int]:
@@ -681,14 +888,15 @@ class RealDatasetHub:
             "dolly15k_chat": len(self.dolly_chat),
             "oasst2_human": len(self.oasst2_chat),
             "empathetic_chat": len(self.empathetic_chat),
-            "gsm8k_math": len(self.gsm8k),
+            "math_sft_total": len(self.gsm8k),
             "python_code_sft": len(self.code_instruct),
             "sciq_language": len(self.sciq),
             "speech_wavs": len(self.speech_wavs),
             "aifeynman_physics": len(self.feynman),
             "minif2f_lean4": len(self.minif2f),
             "arc_agi_visual_cs": len(self.arc),
-            "mbpp_python": len(self.mbpp),
+            "mbpp_train": len(self.mbpp),
+            "mbpp_test_clean": len(self.mbpp_test),
             "ecoli_dna_bio": len(self.dna),
         }
 
@@ -733,34 +941,55 @@ class RealDatasetHub:
                 target_list.append(ChatRecord(user=u[:120], thinking=think, assistant=a[:220], source=src_label))
 
     def _load_gsm8k(self) -> None:
-        path = self.data_dir / "gsm8k_train.jsonl"
-        if not path.exists():
-            return
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if not line.strip():
+        """Load GSM8K + MetaMathQA + Orca-Math into one curriculum-sorted Math SFT pool."""
+        for fname, default_cat in (
+            ("gsm8k_train.jsonl", "gsm8k"),
+            ("metamath_sft.jsonl", "metamath"),
+            ("orca_math_sft.jsonl", "orca_math"),
+        ):
+            path = self.data_dir / fname
+            if not path.exists():
                 continue
-            try:
-                r = json.loads(line)
-                q, st, a = str(r["question"]).strip(), str(r["steps"]).strip(), str(r["answer"]).strip()
-                if q and st and a:
-                    self.gsm8k.append(Gsm8kRecord(question=q[:260], steps=st[:220], answer=a[:32]))
-            except Exception:
-                continue
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                    q, st, a = str(r["question"]).strip(), str(r["steps"]).strip(), str(r["answer"]).strip()
+                    pot = str(r.get("pot", "")).strip()
+                    cat = str(r.get("category", default_cat)).strip()
+                    if q and st and a:
+                        self.gsm8k.append(
+                            Gsm8kRecord(question=q[:260], steps=st[:320], answer=a[:36], pot=pot[:160], category=cat)
+                        )
+                except Exception:
+                    continue
+        # Sort by step length so Easy -> Hard curriculum samples cleanly from prefix slices!
+        self.gsm8k.sort(key=lambda rec: len(rec.steps))
 
     def _load_code_instruct(self) -> None:
-        path = self.data_dir / "python_code_sft.jsonl"
-        if not path.exists():
-            return
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if not line.strip():
+        """Load AST-verified multi-line Python tasks (Code-Alpaca + Magicoder/Evol-Code), sorted Easy -> Hard."""
+        for fname, default_src in (
+            ("python_code_sft.jsonl", "Code-Alpaca"),
+            ("magicoder_python_sft.jsonl", "Magicoder-OSS"),
+        ):
+            path = self.data_dir / fname
+            if not path.exists():
                 continue
-            try:
-                r = json.loads(line)
-                inst, code = str(r["instruction"]).strip(), str(r["code"]).strip()
-                if inst and code:
-                    self.code_instruct.append(CodeInstructRecord(instruction=inst[:150], code=code[:240]))
-            except Exception:
-                continue
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                    inst, code = str(r["instruction"]).strip(), str(r["code"]).strip()
+                    src = str(r.get("source", default_src)).strip()
+                    if inst and code:
+                        self.code_instruct.append(
+                            CodeInstructRecord(instruction=inst[:220], code=code[:420], source=src)
+                        )
+                except Exception:
+                    continue
+        self.code_instruct.sort(key=lambda rec: (rec.code.count("\n"), len(rec.code)))
 
     def _load_speech_wavs(self) -> None:
         """Scan optional `data/speech_wavs/<word>/*.wav` (e.g. Google Speech Commands or LJSpeech clips)."""
@@ -940,6 +1169,11 @@ class RealDatasetHub:
                 continue
 
     def _load_mbpp(self) -> None:
+        """
+        Load full multi-line MBPP Python tasks with STRICT official split isolation (ZERO contamination!):
+          - `self.mbpp`      : Train + Valid split ONLY (`task_id < 11` or `task_id > 510`)
+          - `self.mbpp_test` : Official Google MBPP Test split ONLY (`11 <= task_id <= 510`)
+        """
         path = self.data_dir / "mbpp.jsonl"
         if not path.exists():
             return
@@ -948,32 +1182,35 @@ class RealDatasetHub:
                 continue
             try:
                 row = json.loads(line)
-                code = str(row.get("code", "")).strip()
-                text = str(row.get("text", "")).strip()
-                tests = [str(t).strip() for t in row.get("test_list", [])]
-                # Extract clean single-return expression when possible for compact 500K-5M synthesis
-                m_def = re.search(r"def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*:", code)
-                m_ret = re.search(r"return\s+([^\n#]+)", code)
-                if not m_def or not m_ret or not tests:
+                task_id = int(row.get("task_id", 0))
+                raw_code = str(row.get("code", "")).replace("\r\n", "\n").replace("\t", "    ").strip()
+                text = " ".join(str(row.get("text", "")).split()).strip()
+                tests = [str(t).strip() for t in row.get("test_list", []) if str(t).strip()]
+                if not raw_code or not text or not tests:
                     continue
-                fn_name = m_def.group(1)
-                args_str = m_def.group(2).strip()
-                ret_expr = m_ret.group(1).strip()
-                if len(ret_expr) > 40 or "\n" in ret_expr:
+                # Validate full multi-line Python syntax (NO truncation to 1-line!)
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        ast.parse(raw_code, mode="exec")
+                except SyntaxError:
                     continue
-                short_fn = f"def {fn_name}({args_str}): return {ret_expr}"
-                if len(short_fn) <= 68:
-                    self.mbpp.append(
-                        MbppRecord(
-                            task_id=int(row.get("task_id", 0)),
-                            prompt_text=text[:48],
-                            code=code,
-                            short_expr=short_fn,
-                            tests=tests[:3],
-                        )
-                    )
+                if len(raw_code) > 420:
+                    continue
+                rec = MbppRecord(
+                    task_id=task_id,
+                    prompt_text=text[:180],
+                    code=raw_code,
+                    short_expr=raw_code,
+                    tests=tests[:3],
+                )
+                if 11 <= task_id <= 510:
+                    self.mbpp_test.append(rec)
+                else:
+                    self.mbpp.append(rec)
             except Exception:
                 continue
+        self.mbpp.sort(key=lambda rec: (rec.code.count("\n"), len(rec.code)))
 
     def _load_dna(self) -> None:
         path = self.data_dir / "ecoli_promoters.data"
@@ -1214,28 +1451,93 @@ class RealDatasetHub:
             source_dataset="SciQ-AllenAI",
         )
 
+    def _sample_procedural_pot_math(self, rng: random.Random):
+        """Procedural multi-step Program-of-Thoughts (`<PY>...`) word problems (0 memorized lookup, pure reasoning!)."""
+        from .universe import ScientificSample
+
+        tpl = rng.choice(["rows", "shop", "speed", "split", "discount"])
+        if tpl == "rows":
+            r = rng.randint(4, 18)
+            c = rng.randint(5, 25)
+            res = rng.randint(1, min(4, r - 1))
+            ans = (r - res) * c
+            q = f"There are {r} rows of {c} chairs. The first {res} rows are reserved. How many chairs are left?"
+            py = f"total = {r} * {c}; reserved = {res} * {c}; ans = total - reserved"
+        elif tpl == "shop":
+            n = rng.randint(2, 12)
+            p = rng.randint(3, 25)
+            extra = rng.randint(4, 40)
+            ans = n * p + extra
+            q = f"Anna buys {n} books at ${p} each and a bag for ${extra}. How much does she spend in total?"
+            py = f"books = {n} * {p}; ans = books + {extra}"
+        elif tpl == "speed":
+            v = rng.randint(20, 90)
+            h1 = rng.randint(1, 5)
+            h2 = rng.randint(1, 4)
+            ans = v * (h1 + h2)
+            q = f"A train travels at {v} km/h for {h1} hours and then {h2} more hours. What total distance does it cover?"
+            py = f"hours = {h1} + {h2}; ans = {v} * hours"
+        elif tpl == "split":
+            g = rng.randint(2, 9)
+            each = rng.randint(4, 24)
+            rem = rng.randint(1, 15)
+            tot = g * each + rem
+            ans = each
+            q = f"A teacher has {tot} pencils, keeps {rem} for herself, and splits the rest equally among {g} students. How many does each student get?"
+            py = f"left = {tot} - {rem}; ans = left // {g}"
+        else:
+            p = rng.randint(5, 30) * 4
+            d = rng.choice([25, 50])
+            ans = p - (p * d) // 100
+            q = f"A jacket costs ${p} and is {d}% off. What is the sale price?"
+            py = f"disc = {p} * {d} // 100; ans = {p} - disc"
+
+        img = render_text_structure_32(q, accent_channel=0, size=self.image_size)
+        nxt = render_text_structure_32(str(ans), accent_channel=1, size=self.image_size)
+        return ScientificSample(
+            epoch="math",
+            prompt=f"<MATH>{q}|",
+            thinking_trace=f"py: {py} -> {ans}",
+            target_expr=str(ans),
+            image=torch.from_numpy(img),
+            next_image=torch.from_numpy(nxt),
+            ood_x=[],
+            ood_y=[],
+            concept_tags=("math", "arithmetic", "reasoning"),
+            exact_label_target=str(ans),
+            source_dataset="ProgramOfThoughts-Math",
+        )
+
     def sample_real_physics_or_math(self, epoch: str, rng: random.Random):
         from .sandbox import safe_eval_expression
         from .universe import ScientificSample
 
-        # In the `math` epoch, mix 55% step-by-step GSM8K word-problem math + 45% AI-Feynman symbolic equations!
-        if epoch == "math" and self.gsm8k and (not self.feynman or rng.random() < 0.55):
-            rec_g = rng.choice(self.gsm8k)
-            img = render_text_structure_32(rec_g.question, accent_channel=0, size=self.image_size)
-            nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
-            return ScientificSample(
-                epoch="math",
-                prompt=f"<MATH>{rec_g.question}|",
-                thinking_trace=rec_g.steps,
-                target_expr=rec_g.answer,
-                image=torch.from_numpy(img),
-                next_image=torch.from_numpy(nxt),
-                ood_x=[],
-                ood_y=[],
-                concept_tags=("math", "arithmetic", "reasoning"),
-                exact_label_target=rec_g.answer,
-                source_dataset="GSM8K-OpenAI",
-            )
+        # In the `math` epoch: Easy -> Hard curriculum + Program-of-Thoughts (`py: ...`) + GSM8K/MetaMath/Orca + Feynman!
+        if epoch == "math":
+            prog = max(0.15, min(1.0, float(getattr(self, "curriculum_progress", 1.0))))
+            r = rng.random()
+            if r < 0.22:
+                return self._sample_procedural_pot_math(rng)
+            if self.gsm8k and (not self.feynman or r < 0.80):
+                # Curriculum slice: start from the easiest/shortest problems and unlock the full pool smoothly!
+                pool_end = max(min(256, len(self.gsm8k)), int(len(self.gsm8k) * min(1.0, 0.25 + 0.75 * prog)))
+                rec_g = self.gsm8k[rng.randrange(pool_end)]
+                think = f"py: {rec_g.pot} -> {rec_g.answer}" if (rec_g.pot and rng.random() < 0.55) else rec_g.steps[:220]
+                img = render_text_structure_32(rec_g.question, accent_channel=0, size=self.image_size)
+                nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
+                return ScientificSample(
+                    epoch="math",
+                    prompt=f"<MATH>{rec_g.question}|",
+                    thinking_trace=think,
+                    target_expr=rec_g.answer,
+                    image=torch.from_numpy(img),
+                    next_image=torch.from_numpy(nxt),
+                    ood_x=[],
+                    ood_y=[],
+                    concept_tags=("math", "arithmetic", "reasoning"),
+                    exact_label_target=rec_g.answer,
+                    source_dataset=f"Math-{rec_g.category}",
+                )
 
         if not self.feynman:
             return None
@@ -1315,25 +1617,39 @@ class RealDatasetHub:
     def sample_real_cs(self, rng: random.Random):
         from .universe import ScientificSample
 
-        choices = []
-        if self.arc:
-            choices.append("arc")
-        if self.mbpp:
-            choices.append("mbpp")
-        if self.code_instruct:
-            choices.append("code_instruct")
-        if not choices:
-            return None
+        prog = max(0.15, min(1.0, float(getattr(self, "curriculum_progress", 1.0))))
+        r = rng.random()
 
-        pick = rng.choice(choices)
-        if pick == "code_instruct":
-            rec_c = rng.choice(self.code_instruct)
+        # 45% Multi-line AST-verified Python (Magicoder + Code-Alpaca), including Codex/HumanEval docstring->body drills!
+        if self.code_instruct and (r < 0.45 or (not self.mbpp and not self.arc)):
+            pool_end = max(min(256, len(self.code_instruct)), int(len(self.code_instruct) * min(1.0, 0.25 + 0.75 * prog)))
+            rec_c = self.code_instruct[rng.randrange(pool_end)]
+            # 35% of the time, format as HumanEval/Codex docstring->body completion so SOMA masters Codex style!
+            m_hdr = re.match(r"^(def\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)(?:\s*->\s*[^:]+)?\s*:)\n(.+)$", rec_c.code, flags=re.DOTALL)
+            if m_hdr and rng.random() < 0.35:
+                hdr, body = m_hdr.group(1), m_hdr.group(2)
+                doc_prompt = f'{hdr}\n    """{rec_c.instruction[:120]}"""\n'
+                img = render_text_structure_32(rec_c.instruction, accent_channel=2, size=self.image_size)
+                nxt = render_text_structure_32(body[:64], accent_channel=1, size=self.image_size)
+                return ScientificSample(
+                    epoch="cs",
+                    prompt=f"<CS><CODE>{doc_prompt}|",
+                    thinking_trace=f"implement body for {hdr[:48]}",
+                    target_expr=body,
+                    image=torch.from_numpy(img),
+                    next_image=torch.from_numpy(nxt),
+                    ood_x=[],
+                    ood_y=[],
+                    concept_tags=("cs", "python_code", "algorithm"),
+                    exact_label_target=body,
+                    source_dataset=f"{rec_c.source}-CodexStyle",
+                )
             img = render_text_structure_32(rec_c.instruction, accent_channel=2, size=self.image_size)
             nxt = render_text_structure_32(rec_c.code[:64], accent_channel=1, size=self.image_size)
             return ScientificSample(
                 epoch="cs",
                 prompt=f"<CS><CODE>{rec_c.instruction}|",
-                thinking_trace=f"plan clean Python algorithm: {rec_c.instruction[:64]}",
+                thinking_trace=f"plan clean Python: {rec_c.instruction[:64]}",
                 target_expr=rec_c.code,
                 image=torch.from_numpy(img),
                 next_image=torch.from_numpy(nxt),
@@ -1341,40 +1657,50 @@ class RealDatasetHub:
                 ood_y=[],
                 concept_tags=("cs", "python_code", "algorithm"),
                 exact_label_target=rec_c.code,
-                source_dataset="Python-Code-SFT",
+                source_dataset=rec_c.source,
             )
-        if pick == "arc":
-            rec = rng.choice(self.arc)
-            # JEPA World Model directly predicts the ARC-AGI output 2D grid from the input 2D grid!
-            img = render_arc_grid_32(rec.test_in, size=self.image_size)
-            nxt = render_arc_grid_32(rec.test_out, size=self.image_size)
+
+        # 38% Clean MBPP Train-Only multi-line Python with real executable unit tests (ZERO test-split leak!)
+        if self.mbpp and (r < 0.83 or not self.arc):
+            pool_end = max(min(64, len(self.mbpp)), int(len(self.mbpp) * min(1.0, 0.35 + 0.65 * prog)))
+            rec_m = self.mbpp[rng.randrange(pool_end)]
+            # Include function name hint from first test assert so the model knows exact signature (matches MBPP protocol!)
+            fn_hint = ""
+            m_fn = re.search(r"assert\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", rec_m.tests[0]) if rec_m.tests else None
+            if m_fn:
+                fn_hint = f" (fn: {m_fn.group(1)})"
+            img = render_text_structure_32(rec_m.prompt_text, accent_channel=2, size=self.image_size)
+            nxt = render_text_structure_32(rec_m.code[:64], accent_channel=1, size=self.image_size)
             return ScientificSample(
                 epoch="cs",
-                prompt=f"<CS>arc:{rec.task_id[:8]}|",
-                thinking_trace=rec.rule_summary,
-                target_expr=rec.target_signature,
+                prompt=f"<CS><CODE>{rec_m.prompt_text}{fn_hint}|",
+                thinking_trace=f"implement {m_fn.group(1) if m_fn else 'function'} cleanly",
+                target_expr=rec_m.code,
                 image=torch.from_numpy(img),
                 next_image=torch.from_numpy(nxt),
                 ood_x=[],
                 ood_y=[],
-                concept_tags=("cs", "symmetry", "arc_grid"),
-                exact_label_target=rec.target_signature,
-                source_dataset="ARC-AGI",
+                concept_tags=("cs", "linear_scan", "python_code"),
+                python_tests=rec_m.tests,
+                source_dataset="MBPP-TrainOnly",
             )
 
-        rec_m = rng.choice(self.mbpp)
-        img = render_text_structure_32(rec_m.prompt_text, accent_channel=2, size=self.image_size)
-        nxt = render_text_structure_32(rec_m.short_expr, accent_channel=1, size=self.image_size)
+        if not self.arc:
+            return None
+        rec = rng.choice(self.arc)
+        # JEPA World Model directly predicts the ARC-AGI output 2D grid from the input 2D grid!
+        img = render_arc_grid_32(rec.test_in, size=self.image_size)
+        nxt = render_arc_grid_32(rec.test_out, size=self.image_size)
         return ScientificSample(
             epoch="cs",
-            prompt=f"<CS><CODE>mbpp#{rec_m.task_id}|",
-            thinking_trace=rec_m.prompt_text[:34],
-            target_expr=rec_m.short_expr,
+            prompt=f"<CS>arc:{rec.task_id[:8]}|",
+            thinking_trace=rec.rule_summary,
+            target_expr=rec.target_signature,
             image=torch.from_numpy(img),
             next_image=torch.from_numpy(nxt),
             ood_x=[],
             ood_y=[],
-            concept_tags=("cs", "linear_scan", "python_code"),
-            python_tests=rec_m.tests,
-            source_dataset="MBPP-Python",
+            concept_tags=("cs", "symmetry", "arc_grid"),
+            exact_label_target=rec.target_signature,
+            source_dataset="ARC-AGI",
         )

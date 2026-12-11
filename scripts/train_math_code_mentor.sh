@@ -15,7 +15,8 @@ DEVICE="${DEVICE:-cuda:0}"
 CORPUS_MB="${CORPUS_MB:-1200}"
 LOOPS="${LOOPS:-24}"
 BPTT_LOOPS="${BPTT_LOOPS:-8}"
-GRPO_STEPS="${GRPO_STEPS:-40}"
+GRPO_STEPS="${GRPO_STEPS:-120}"
+GRPO_GROUP="${GRPO_GROUP:-6}"
 
 echo "=== SOMA v1.0 Artificial Life (<=5M Core) | DEVICE=${DEVICE} | LOOPS=${LOOPS} (Depth=$((2 + 2*LOOPS))L) | GRPO=${GRPO_STEPS} ==="
 
@@ -63,15 +64,16 @@ python main.py evolve \
   --max-cells 5 \
   --target-cells 5 \
   --grpo-steps "${GRPO_STEPS}" \
-  --grpo-group 4 \
+  --grpo-group "${GRPO_GROUP}" \
   --run-dir runs/alife_v10_5cells
 
-echo "=== [Step 5] Official Qwen/DeepSeek/Codex Benchmark Suite + Loop Scaling Sweep ==="
+echo "=== [Step 5] Official Claude/DeepSeek/Codex Benchmark Suite (Clean Splits + MATH-500) ==="
 python main.py benchmark \
   --run-dir runs/alife_v10_5cells \
   --device "${DEVICE}" --amp \
-  --tasks arc_easy,sciq,piqa,mmlu_math,mmlu_cs,gsm8k,humaneval,mbpp,minif2f \
+  --tasks arc_easy,sciq,mmlu_math,mmlu_cs,gsm8k,math500,humaneval,mbpp,minif2f \
   --loop-sweep "6,12,${LOOPS}" \
+  --best-of 1 \
   --limit 200
 
 echo "=== [Done] Launch adaptive chat: python main.py chat --run-dir runs/alife_v10_5cells --device ${DEVICE} --early-exit 2.0 ==="

@@ -21,6 +21,7 @@ Implements the EXACT evaluation protocols used by `EleutherAI/lm-evaluation-harn
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import random
 import re
@@ -38,6 +39,7 @@ from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
 from soma.env.datasets import RealDatasetHub, render_text_structure_32
 from soma.env.prover import verify_lean_tactic
+from soma.env.sandbox import eval_pot_python
 
 
 ALL_BENCHMARK_TASKS: Tuple[str, ...] = (
@@ -50,6 +52,7 @@ ALL_BENCHMARK_TASKS: Tuple[str, ...] = (
     "mmlu_cs",
     "mmlu_stem",
     "gsm8k",
+    "math500",
     "humaneval",
     "mbpp",
     "minif2f",
@@ -65,6 +68,7 @@ _RANDOM_BASELINES: Dict[str, float] = {
     "mmlu_cs": 25.0,
     "mmlu_stem": 25.0,
     "gsm8k": 0.0,
+    "math500": 0.0,
     "humaneval": 0.0,
     "mbpp": 0.0,
     "minif2f": 0.0,
@@ -279,6 +283,55 @@ def _load_mc_task(task: str, limit: int, seed: int) -> List[Tuple[str, List[str]
     return items
 
 
+def _extract_boxed(text: str) -> Optional[str]:
+    """Balanced-brace extractor for LaTeX `\\boxed{...}` (handles nested `\\frac{a}{b}`, `\\sqrt{x}`, etc.)."""
+    idx = text.rfind("\\boxed{")
+    if idx < 0:
+        return None
+    start = idx + len("\\boxed{")
+    depth = 1
+    for i in range(start, len(text)):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i]
+    return None
+
+
+def _normalize_math_ans(s: str) -> str:
+    txt = str(s).strip()
+    boxed = _extract_boxed(txt)
+    if boxed is not None:
+        txt = boxed
+    txt = txt.replace("$", "").replace(",", "").replace(" ", "").strip().rstrip(".")
+    return txt.lower()
+
+
+def _pick_math_prediction(gens: List[Dict[str, object]], numeric_only: bool = True) -> str:
+    """Extract & majority-vote across Best-of-N rollouts, preferring Sandbox-executed Program-of-Thoughts `<PY>`!"""
+    votes: Counter[str] = Counter()
+    for g in gens:
+        pot_val = eval_pot_python(str(g.get("thinking") or ""))
+        if pot_val is not None:
+            key = _normalize_math_ans(pot_val)
+            if key:
+                votes[key] += 2  # Verified Python Sandbox execution carries 2x weight
+                continue
+        raw_ans = str(g.get("answer") or "") or str(g.get("raw") or "")
+        if numeric_only:
+            pred = _extract_last_number(raw_ans)
+        else:
+            pred = _normalize_math_ans(raw_ans) or _extract_last_number(raw_ans)
+        if pred:
+            votes[_normalize_math_ans(pred)] += 1
+    if not votes:
+        return ""
+    return votes.most_common(1)[0][0]
+
+
 def _eval_gsm8k(
     organism: EvoOrganism,
     tokenizer: Any,
@@ -286,6 +339,7 @@ def _eval_gsm8k(
     loops: int,
     limit: int,
     seed: int,
+    best_of: int = 1,
 ) -> BenchmarkResult:
     t0 = time.time()
     ds = list(_load_hf_dataset("openai/gsm8k", "main", "test"))
@@ -297,27 +351,100 @@ def _eval_gsm8k(
     correct = 0
     organism.eval()
     for row in ds:
-        q = " ".join(str(row["question"]).split()).strip()[:180]
+        q = " ".join(str(row["question"]).split()).strip()[:240]
         raw_a = str(row["answer"])
-        gold = raw_a.rsplit("####", 1)[-1].strip().replace(",", "")
+        gold = _normalize_math_ans(raw_a.rsplit("####", 1)[-1])
         img = torch.from_numpy(render_text_structure_32(q, accent_channel=0, size=organism.image_size))
-        gen = organism.generate_with_reasoning(
-            image=img,
-            prompt=f"<MATH>{q}|",
-            tokenizer=tokenizer,
-            max_new_tokens=96,
-            loops=loops,
-            temperature=0.0,
-            include_broca=False,
-        )
-        pred_num = _extract_last_number(str(gen.get("answer") or "") or str(gen.get("raw") or ""))
+        if best_of > 1:
+            gens = organism.generate_batch_rollouts(
+                image=img,
+                prompt=f"<MATH>{q}|",
+                tokenizer=tokenizer,
+                num_rollouts=best_of,
+                max_new_tokens=96,
+                loops=loops,
+            )
+        else:
+            gens = [
+                organism.generate_with_reasoning(
+                    image=img,
+                    prompt=f"<MATH>{q}|",
+                    tokenizer=tokenizer,
+                    max_new_tokens=96,
+                    loops=loops,
+                    temperature=0.0,
+                    include_broca=False,
+                )
+            ]
+        pred_num = _pick_math_prediction(gens, numeric_only=True)
         if pred_num and pred_num == gold:
             correct += 1
     dt = max(time.time() - t0, 1e-4)
     total = len(ds)
     return BenchmarkResult(
         task="gsm8k",
-        metric="pass@1",
+        metric=f"maj@{best_of}" if best_of > 1 else "pass@1",
+        score_pct=round(100.0 * correct / max(total, 1), 2),
+        correct=correct,
+        total=total,
+        random_baseline_pct=0.0,
+        loops=loops,
+        elapsed_s=round(dt, 1),
+    )
+
+
+def _eval_math500(
+    organism: EvoOrganism,
+    tokenizer: Any,
+    runtime: RuntimeDevice,
+    loops: int,
+    limit: int,
+    seed: int,
+    best_of: int = 1,
+) -> BenchmarkResult:
+    """Official Hendrycks MATH-500 benchmark (Claude / DeepSeek / Qwen standard competition math)."""
+    t0 = time.time()
+    ds = list(_load_hf_dataset("HuggingFaceH4/MATH-500", None, "test"))
+    rng = random.Random(seed)
+    if limit > 0 and len(ds) > limit:
+        rng.shuffle(ds)
+        ds = ds[:limit]
+
+    correct = 0
+    organism.eval()
+    for row in ds:
+        q = " ".join(str(row["problem"]).split()).strip()[:240]
+        gold = _normalize_math_ans(str(row["answer"]))
+        img = torch.from_numpy(render_text_structure_32(q, accent_channel=0, size=organism.image_size))
+        if best_of > 1:
+            gens = organism.generate_batch_rollouts(
+                image=img,
+                prompt=f"<MATH>{q}|",
+                tokenizer=tokenizer,
+                num_rollouts=best_of,
+                max_new_tokens=96,
+                loops=loops,
+            )
+        else:
+            gens = [
+                organism.generate_with_reasoning(
+                    image=img,
+                    prompt=f"<MATH>{q}|",
+                    tokenizer=tokenizer,
+                    max_new_tokens=96,
+                    loops=loops,
+                    temperature=0.0,
+                    include_broca=False,
+                )
+            ]
+        pred = _pick_math_prediction(gens, numeric_only=False)
+        if pred and pred == gold:
+            correct += 1
+    dt = max(time.time() - t0, 1e-4)
+    total = len(ds)
+    return BenchmarkResult(
+        task="math500",
+        metric=f"maj@{best_of}" if best_of > 1 else "pass@1",
         score_pct=round(100.0 * correct / max(total, 1), 2),
         correct=correct,
         total=total,
@@ -334,8 +461,9 @@ def _eval_humaneval(
     loops: int,
     limit: int,
     seed: int,
+    best_of: int = 1,
 ) -> BenchmarkResult:
-    """Official OpenAI Codex HumanEval pass@1 benchmark (isolated subprocess execution)."""
+    """Official OpenAI Codex HumanEval benchmark (isolated subprocess execution, pass@1 or pass@N)."""
     t0 = time.time()
     ds = list(_load_hf_dataset("openai/openai_humaneval", None, "test"))
     rng = random.Random(seed)
@@ -350,29 +478,57 @@ def _eval_humaneval(
         test_code = str(row["test"])
         entry_point = str(row["entry_point"])
 
-        # Generate completion right from function header + docstring (pure Codex style)
-        completion = organism.generate_text_continuation(
-            prompt=prompt_code[-220:],
-            tokenizer=tokenizer,
-            max_new_tokens=96,
-            loops=loops,
-            temperature=0.0,
-            repetition_penalty=1.08,
-        )
-        # Stop at next top-level def/class if model over-generates
-        for stop_tok in ("\ndef ", "\nclass ", "\nif __name__"):
-            if stop_tok in completion:
-                completion = completion.split(stop_tok, 1)[0]
+        candidates: List[str] = []
+        # Try Codex-style `<CS><CODE>prompt|` completions (matches trained SOMA CodexStyle SFT!)
+        img = torch.from_numpy(render_text_structure_32(prompt_code[:120], accent_channel=2, size=organism.image_size))
+        if best_of > 1:
+            gens = organism.generate_batch_rollouts(
+                image=img,
+                prompt=f"<CS><CODE>{prompt_code[-240:]}|",
+                tokenizer=tokenizer,
+                num_rollouts=best_of,
+                max_new_tokens=112,
+                loops=loops,
+            )
+            candidates.extend(str(g.get("answer") or "") for g in gens)
+        else:
+            gen = organism.generate_with_reasoning(
+                image=img,
+                prompt=f"<CS><CODE>{prompt_code[-240:]}|",
+                tokenizer=tokenizer,
+                max_new_tokens=112,
+                loops=loops,
+                temperature=0.0,
+                include_broca=False,
+            )
+            candidates.append(str(gen.get("answer") or ""))
 
-        script = f"{prompt_code}{completion}\n\n{test_code}\n\ncheck({entry_point})\n"
-        if _run_python_code_subprocess(script, timeout_s=3.0):
+        passed_this = False
+        for raw_comp in candidates:
+            comp = raw_comp
+            for stop_tok in ("\ndef ", "\nclass ", "\nif __name__"):
+                if stop_tok in comp:
+                    comp = comp.split(stop_tok, 1)[0]
+            if not comp.strip():
+                continue
+            # Handle both full function body and indented continuation cleanly
+            if comp.lstrip().startswith(f"def {entry_point}"):
+                script = f"{comp}\n\n{test_code}\n\ncheck({entry_point})\n"
+            else:
+                if not comp.startswith((" ", "\t")):
+                    comp = "    " + comp.replace("\n", "\n    ")
+                script = f"{prompt_code}{comp}\n\n{test_code}\n\ncheck({entry_point})\n"
+            if _run_python_code_subprocess(script, timeout_s=3.0):
+                passed_this = True
+                break
+        if passed_this:
             correct += 1
 
     dt = max(time.time() - t0, 1e-4)
     total = len(ds)
     return BenchmarkResult(
         task="humaneval",
-        metric="pass@1",
+        metric=f"pass@{best_of}" if best_of > 1 else "pass@1",
         score_pct=round(100.0 * correct / max(total, 1), 2),
         correct=correct,
         total=total,
@@ -390,10 +546,12 @@ def _eval_mbpp(
     loops: int,
     limit: int,
     seed: int,
+    best_of: int = 1,
 ) -> BenchmarkResult:
+    """ZERO-CONTAMINATION Official Google MBPP Test Split (task_id 11..510 ONLY!)."""
     t0 = time.time()
     hub = RealDatasetHub(data_dir, image_size=organism.image_size)
-    records = list(hub.mbpp)
+    records = list(hub.mbpp_test)
     if not records:
         return BenchmarkResult("mbpp", "pass@1", 0.0, 0, 0, 0.0, loops, 0.0, note="run `download-data --datasets mbpp` first")
     rng = random.Random(seed)
@@ -404,33 +562,54 @@ def _eval_mbpp(
     correct = 0
     organism.eval()
     for rec in records:
+        fn_hint = ""
+        m_fn = re.search(r"assert\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", rec.tests[0]) if rec.tests else None
+        if m_fn:
+            fn_hint = f" (fn: {m_fn.group(1)})"
+        prompt_s = f"<CS><CODE>{rec.prompt_text}{fn_hint}|"
         img = torch.from_numpy(render_text_structure_32(rec.prompt_text, accent_channel=2, size=organism.image_size))
-        gen = organism.generate_with_reasoning(
-            image=img,
-            prompt=f"<CS><CODE>{rec.prompt_text}|",
-            tokenizer=tokenizer,
-            max_new_tokens=96,
-            loops=loops,
-            temperature=0.0,
-            include_broca=False,
-        )
-        ans_code = str(gen.get("answer") or "").strip()
-        if ans_code:
+        if best_of > 1:
+            gens = organism.generate_batch_rollouts(
+                image=img,
+                prompt=prompt_s,
+                tokenizer=tokenizer,
+                num_rollouts=best_of,
+                max_new_tokens=112,
+                loops=loops,
+            )
+            cands = [str(g.get("answer") or "").strip() for g in gens]
+        else:
+            gen = organism.generate_with_reasoning(
+                image=img,
+                prompt=prompt_s,
+                tokenizer=tokenizer,
+                max_new_tokens=112,
+                loops=loops,
+                temperature=0.0,
+                include_broca=False,
+            )
+            cands = [str(gen.get("answer") or "").strip()]
+
+        for ans_code in cands:
+            if not ans_code:
+                continue
             script = ans_code + "\n" + "\n".join(rec.tests) + "\n"
             if _run_python_code_subprocess(script, timeout_s=2.5):
                 correct += 1
+                break
 
     dt = max(time.time() - t0, 1e-4)
     total = len(records)
     return BenchmarkResult(
         task="mbpp",
-        metric="pass@1",
+        metric=f"pass@{best_of}" if best_of > 1 else "pass@1",
         score_pct=round(100.0 * correct / max(total, 1), 2),
         correct=correct,
         total=total,
         random_baseline_pct=0.0,
         loops=loops,
         elapsed_s=round(dt, 1),
+        note="clean test split 11..510",
     )
 
 
@@ -495,17 +674,18 @@ def run_benchmark_suite(
     loop_sweep: Sequence[int],
     limit: int = 200,
     seed: int = 42,
+    best_of: int = 1,
 ) -> List[BenchmarkResult]:
-    """Run standardized Qwen/DeepSeek/Codex benchmarks across one or more loop depths & save JSON report."""
+    """Run standardized Claude/Qwen/DeepSeek/Codex benchmarks across loop depths & Best-of-N Test-Time Compute."""
     stats = organism.parameter_breakdown()
     print("\n===============================================================================")
-    print("  SOMA Official Benchmark Suite (lm-eval-harness acc_norm + Codex/GSM8K pass@1)")
+    print("  SOMA Official Benchmark Suite (Claude/DeepSeek/Codex Standard — Clean Splits)")
     print("===============================================================================")
     print(f"  Checkpoint : {run_dir.resolve()}")
     print(f"  Device     : {runtime.description}")
     print(f"  Brain      : {stats['num_cells']} cell(s) | {stats['organism_total']:,} params | vocab={tokenizer.vocab_size}")
     print(f"  Tasks      : {', '.join(tasks)}")
-    print(f"  Loop Sweep : {list(loop_sweep)} | limit/task={'FULL' if limit <= 0 else limit}")
+    print(f"  Loop Sweep : {list(loop_sweep)} | best_of={best_of} | limit/task={'FULL' if limit <= 0 else limit}")
     print("-------------------------------------------------------------------------------")
 
     results: List[BenchmarkResult] = []
@@ -513,7 +693,8 @@ def run_benchmark_suite(
     mc_cache: Dict[str, List[Tuple[str, List[str], int]]] = {}
 
     for lp in loop_sweep:
-        print(f"\n>>> Evaluating at loops={lp} ({lp * organism.n_blocks_per_cell} effective Transformer layers)...")
+        eff_layers = organism.prelude_layers + organism.coda_layers + lp * organism.n_blocks_per_cell
+        print(f"\n>>> Evaluating at loops={lp} ({eff_layers} effective Transformer layers, best_of={best_of})...")
         for t in tasks:
             t_low = t.strip().lower()
             try:
@@ -522,11 +703,13 @@ def run_benchmark_suite(
                         mc_cache[t_low] = _load_mc_task(t_low, limit=limit, seed=seed)
                     res = _eval_mc_items(t_low, mc_cache[t_low], organism, tokenizer, runtime, loops=lp)
                 elif t_low == "gsm8k":
-                    res = _eval_gsm8k(organism, tokenizer, runtime, loops=lp, limit=limit, seed=seed)
+                    res = _eval_gsm8k(organism, tokenizer, runtime, loops=lp, limit=limit, seed=seed, best_of=best_of)
+                elif t_low == "math500":
+                    res = _eval_math500(organism, tokenizer, runtime, loops=lp, limit=limit, seed=seed, best_of=best_of)
                 elif t_low == "humaneval":
-                    res = _eval_humaneval(organism, tokenizer, runtime, loops=lp, limit=limit, seed=seed)
+                    res = _eval_humaneval(organism, tokenizer, runtime, loops=lp, limit=limit, seed=seed, best_of=best_of)
                 elif t_low == "mbpp":
-                    res = _eval_mbpp(organism, tokenizer, runtime, data_dir=data_dir, loops=lp, limit=limit, seed=seed)
+                    res = _eval_mbpp(organism, tokenizer, runtime, data_dir=data_dir, loops=lp, limit=limit, seed=seed, best_of=best_of)
                 elif t_low == "minif2f":
                     res = _eval_minif2f(organism, tokenizer, runtime, data_dir=data_dir, loops=lp, limit=limit, seed=seed)
                 else:

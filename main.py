@@ -524,6 +524,7 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
         loop_sweep=sweep,
         limit=args.limit,
         seed=args.seed,
+        best_of=args.best_of,
     )
 
 
@@ -636,17 +637,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("--run-dir", required=True)
     p_analyze.set_defaults(func=cmd_analyze)
 
-    p_bench = sub.add_parser("benchmark", help="Official Qwen/DeepSeek/Codex benchmarks (MMLU, ARC, SciQ, PIQA, HellaSwag, GSM8K, HumanEval, MBPP, MiniF2F)")
+    p_bench = sub.add_parser("benchmark", help="Official Claude/Qwen/DeepSeek/Codex benchmarks (MMLU, ARC, SciQ, GSM8K, MATH-500, HumanEval, MBPP, MiniF2F)")
     p_bench.add_argument("--run-dir", required=True, help="Checkpoint directory to evaluate")
     p_bench.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx>")
     p_bench.add_argument("--amp", action="store_true", help="Enable AMP mixed precision on CUDA")
     p_bench.add_argument(
         "--tasks",
-        default="arc_easy,sciq,piqa,mmlu_math,mmlu_cs,gsm8k,humaneval,mbpp,minif2f",
+        default="arc_easy,sciq,mmlu_math,mmlu_cs,gsm8k,math500,humaneval,mbpp,minif2f",
         help=f"Comma-separated tasks or 'all'. Valid: {','.join(ALL_BENCHMARK_TASKS)}",
     )
-    p_bench.add_argument("--loops", type=int, default=50, help="Thinking loops for evaluation")
-    p_bench.add_argument("--loop-sweep", default="", help="Optional comma-separated loop depths to compare (e.g. 6,16,32,50)")
+    p_bench.add_argument("--loops", type=int, default=24, help="Thinking loops for evaluation")
+    p_bench.add_argument("--loop-sweep", default="", help="Optional comma-separated loop depths to compare (e.g. 6,12,24)")
+    p_bench.add_argument("--best-of", type=int, default=1, help="Test-Time Compute Best-of-N (1=strict pass@1, 8=maj@8/pass@8 Sandbox voting)")
     p_bench.add_argument("--limit", type=int, default=200, help="Max examples per task (0 = FULL official split)")
     p_bench.add_argument("--data-dir", default="data")
     p_bench.add_argument("--seed", type=int, default=42)
