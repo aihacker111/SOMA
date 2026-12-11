@@ -244,6 +244,7 @@ class LoopedCell(nn.Module):
         bus_tokens: Optional[torch.Tensor] = None,
         record_trace: bool = False,
         summary_token_idx: Optional[torch.Tensor] = None,
+        use_step_res_scale: bool = False,
     ) -> CellOutput:
         bsz, seqlen, _ = x_in.shape
         n_loops = min(loops if loops is not None else self.default_loops, self.max_loops)
@@ -251,7 +252,9 @@ class LoopedCell(nn.Module):
 
         # Anchor residual damping to the cell's trained `default_loops` so inference can safely run fewer loops
         # (e.g. --loops 16 or early-exit on a 50-loop trained model) WITHOUT 2-3x scale shock!
-        res_scale = 1.0 / math.sqrt(max(self.default_loops, 1))
+        # Short fixed-depth auxiliary decoders (e.g. 3-loop Broca translator) pass `use_step_res_scale=True`.
+        scale_loops = n_loops if use_step_res_scale else self.default_loops
+        res_scale = 1.0 / math.sqrt(max(scale_loops, 1))
         anchor = self.inject_norm(self.input_inject(x_in))
         h = self.loop_norm(x_in)
 

@@ -516,7 +516,7 @@ class EvoOrganism(nn.Module):
         txt_tokens = self.token_emb(trans_input_ids)
         causal_mask = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
 
-        # Cell 0 cross-attends directly to the incoming FSQ discrete tokens (num_visual_tokens=0)
+        # Cell 0 cross-attends directly to the incoming FSQ discrete tokens
         out = self.cells[0](
             txt_tokens,
             num_visual_tokens=1,
@@ -524,6 +524,7 @@ class EvoOrganism(nn.Module):
             attn_mask=causal_mask,
             bus_tokens=bus_tokens,
             record_trace=False,
+            use_step_res_scale=True,
         )
         return F.linear(self.final_norm(out.hidden), self.token_emb.weight)
 
@@ -661,13 +662,62 @@ class EvoOrganism(nn.Module):
         ans_id = tokenizer.special_tags["<ANS>"]
         end_ans_id = tokenizer.end_ans_id
 
-        phase = "pre"  # pre -> think -> ans
+        # Prompt-only structural tags must NEVER be emitted inside generated <THINK> or <ANS>
+        base_block = {tokenizer.PAD_ID, tokenizer.BOS_ID, tokenizer.SEP_ID}
+        for tag_name in (
+            "<MEM>", "</MEM>", "<ERR>", "</ERR>", "<LANG>", "<MATH>", "<PHYS>",
+            "<BIO>", "<CS>", "<PROOF>", "<EQ>", "<CODE>", "<LEAN>", "<TRANS>",
+        ):
+            tid = tokenizer.special_tags.get(tag_name)
+            if tid is not None:
+                base_block.add(tid)
+
+        phase = "pre"  # pre -> think -> between -> ans
+        think_tokens = 0
+        ans_tokens = 0
+        # Reserve enough sequence room so <THINK> can never eat the whole context and leave <ANS> empty!
+        avail_budget = max(8, min(max_new_tokens, self.max_seq_len - prompt_len))
+        max_think_tokens = min(36, max(12, avail_budget // 2 - 4))
         prev_think_str = ""
         prev_ans_str = ""
+
+        def _flush_stream() -> None:
+            nonlocal prev_think_str, prev_ans_str
+            if stream_callback is None:
+                return
+            cur_raw = tokenizer.decode(seq[prompt_len:], skip_special=False)
+            cur_t, cur_a = tokenizer.split_reasoning_and_answer(cur_raw)
+            if phase == "think" and len(cur_t) > len(prev_think_str):
+                stream_callback("think", cur_t[len(prev_think_str) :])
+                prev_think_str = cur_t
+            elif phase == "ans" and len(cur_a) > len(prev_ans_str):
+                stream_callback("answer", cur_a[len(prev_ans_str) :])
+                prev_ans_str = cur_a
 
         for step_i in range(max_new_tokens):
             if len(seq) >= self.max_seq_len:
                 break
+
+            # If <THINK> hits its budget without closing, cleanly transition </THINK><ANS>
+            if phase == "think" and think_tokens >= max_think_tokens and len(seq) + 2 < self.max_seq_len:
+                _flush_stream()
+                seq.append(end_think_id)
+                if stream_callback is not None:
+                    stream_callback("phase", "end_think")
+                seq.append(ans_id)
+                phase = "ans"
+                if stream_callback is not None:
+                    stream_callback("phase", "answer")
+                continue
+
+            # If we just closed </THINK>, immediately open <ANS> (deterministic structural transition)
+            if phase == "between":
+                seq.append(ans_id)
+                phase = "ans"
+                if stream_callback is not None:
+                    stream_callback("phase", "answer")
+                continue
+
             inp = torch.tensor([seq], dtype=torch.long, device=device)
             out = self.forward(
                 images=None,
@@ -699,43 +749,58 @@ class EvoOrganism(nn.Module):
                         },
                     )
 
-            block = {tokenizer.PAD_ID, tokenizer.BOS_ID}
-            if think_id in seq[prompt_len:]:
-                block.add(think_id)
+            # Strict Tag State Machine: prevents malformed `</THINK><ANS>` leaks inside answers!
+            block = set(base_block)
+            if phase == "pre":
+                block.update({end_think_id, end_ans_id})
+                if step_i == 0:
+                    block.add(tokenizer.EOS_ID)
+            elif phase == "think":
+                block.update({think_id, ans_id, end_ans_id, tokenizer.EOS_ID})
+                if think_tokens < 2:
+                    block.add(end_think_id)
+            elif phase == "ans":
+                block.update({think_id, end_think_id, ans_id})
+                if ans_tokens < 2:
+                    block.update({end_ans_id, tokenizer.EOS_ID})
+
             step_logits = self._apply_repetition_penalty(
                 out.logits[0, -1], seq[prompt_len:], penalty=repetition_penalty, block_tokens=block
             )
-            # Keep <THINK> crisp (lower temp) and let <ANS> breathe slightly warmer when sampling is enabled
-            step_temp = (temperature * 0.45) if (phase == "think" and temperature > 0.0) else temperature
+            # Keep <THINK> crisp (low temp) and let <ANS> breathe slightly warmer when sampling is enabled
+            step_temp = (temperature * 0.40) if (phase == "think" and temperature > 0.0) else temperature
             next_tok = self._sample_next_token(step_logits, temperature=step_temp, top_p=top_p)
             if next_tok == tokenizer.EOS_ID:
                 break
             seq.append(next_tok)
 
-            if stream_callback is not None:
-                if next_tok == think_id:
-                    phase = "think"
+            # Always update phase state machine (even when stream_callback is None!)
+            if next_tok == think_id:
+                phase = "think"
+                if stream_callback is not None:
                     stream_callback("phase", "think")
-                elif next_tok == end_think_id:
-                    phase = "between"
+            elif next_tok == end_think_id:
+                _flush_stream()
+                phase = "between"
+                if stream_callback is not None:
                     stream_callback("phase", "end_think")
-                elif next_tok == ans_id:
-                    phase = "ans"
+            elif next_tok == ans_id:
+                phase = "ans"
+                if stream_callback is not None:
                     stream_callback("phase", "answer")
-                elif next_tok == end_ans_id:
+            elif next_tok == end_ans_id:
+                _flush_stream()
+                if stream_callback is not None:
                     stream_callback("phase", "end_answer")
-                else:
-                    cur_raw = tokenizer.decode(seq[prompt_len:], skip_special=False)
-                    cur_t, cur_a = tokenizer.split_reasoning_and_answer(cur_raw)
-                    if phase == "think" and len(cur_t) > len(prev_think_str):
-                        stream_callback("think", cur_t[len(prev_think_str) :])
-                        prev_think_str = cur_t
-                    elif phase == "ans" and len(cur_a) > len(prev_ans_str):
-                        stream_callback("answer", cur_a[len(prev_ans_str) :])
-                        prev_ans_str = cur_a
-
-            if next_tok == end_ans_id:
                 break
+            else:
+                if phase == "think":
+                    think_tokens += 1
+                elif phase == "ans":
+                    ans_tokens += 1
+                _flush_stream()
+
+        _flush_stream()
 
         gen_ids = seq[prompt_len:]
         raw_tagged = tokenizer.decode(gen_ids, skip_special=False)

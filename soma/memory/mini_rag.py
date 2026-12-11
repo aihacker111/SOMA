@@ -20,13 +20,16 @@ from typing import Dict, List, Optional, Set, Tuple
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 _STOPWORDS = {
     "a", "about", "an", "and", "are", "as", "at", "be", "by", "can", "could",
-    "did", "do", "does", "explain", "for", "from", "get", "give", "had", "has",
+    "day", "days", "did", "do", "does", "doing", "explain", "feel", "fine",
+    "for", "from", "get", "give", "going", "good", "great", "had", "has",
     "have", "hello", "help", "hey", "hi", "how", "i", "if", "in", "into", "is",
-    "it", "its", "know", "like", "make", "me", "more", "my", "no", "not", "of",
-    "ok", "on", "or", "please", "say", "show", "so", "some", "tell", "than",
-    "that", "the", "their", "them", "then", "there", "these", "they", "this",
-    "to", "us", "was", "we", "were", "what", "when", "where", "which", "who",
-    "why", "will", "with", "would", "yes", "you", "your",
+    "it", "its", "just", "know", "like", "make", "me", "more", "much", "my",
+    "need", "nice", "no", "not", "now", "of", "ok", "on", "or", "please",
+    "really", "say", "show", "so", "some", "tell", "than", "thank", "thanks",
+    "that", "the", "their", "them", "then", "there", "these", "they", "think",
+    "this", "time", "to", "today", "tomorrow", "us", "very", "want", "was",
+    "we", "well", "were", "what", "when", "where", "which", "who", "why",
+    "will", "with", "would", "yes", "yesterday", "you", "your",
 }
 
 
@@ -187,16 +190,19 @@ class MiniRAGTruthStore:
         best_combined = 0.0
         best_word = 0.0
         best_overlap = 0.0
+        best_exact_hits = 0
         best_idx = -1
 
         for idx, doc_counts in enumerate(self._doc_tokens):
             # 1. Exact content-word BM25
             doc_len = sum(doc_counts.values())
             w_score = 0.0
+            exact_hits = 0
             for qt in q_toks:
                 tf = doc_counts.get(qt, 0)
                 if tf == 0:
                     continue
+                exact_hits += 1
                 df = self._df.get(qt, 1)
                 idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
                 denom = tf + k1 * (1.0 - b + b * (doc_len / self._avg_len))
@@ -222,21 +228,34 @@ class MiniRAGTruthStore:
                 # Normalize char n-gram BM25 by query length so long words don't inflate noisy hits
                 ng_score = ng_score / max(math.sqrt(len(q_ng_set)), 1.0)
 
+            fact_obj = self.facts[idx]
+            is_bulk_quiz = (fact_obj.source == "SciQ") or ("?" in fact_obj.fact)
+            # Bulk SciQ quiz rows must NOT fire on pure fuzzy prefix collisions (e.g. "weather" vs rock "weathering")
+            if is_bulk_quiz and exact_hits == 0:
+                continue
+
             combined = w_score + (0.45 * ng_score if ng_overlap >= 0.30 else 0.0)
-            if domain_hint and self.facts[idx].domain == domain_hint:
+            if domain_hint and fact_obj.domain == domain_hint:
                 combined *= 1.15
 
             if combined > best_combined:
                 best_combined = combined
                 best_word = w_score
                 best_overlap = ng_overlap
+                best_exact_hits = exact_hits
                 best_idx = idx
 
-        # Strict acceptance gate: require strong word match OR high character-ngram fuzzy overlap
-        accepted = (best_word >= 2.0) or (best_overlap >= 0.42 and best_combined >= 2.4)
-        if best_idx < 0 or not accepted:
+        # Strict acceptance gate: require strong exact word match OR high char-ngram overlap on curated core/user facts
+        if best_idx < 0:
             return "", None
         chosen = self.facts[best_idx]
+        is_bulk_quiz = (chosen.source == "SciQ") or ("?" in chosen.fact)
+        if is_bulk_quiz:
+            accepted = (best_word >= 2.6) and (best_exact_hits >= 1)
+        else:
+            accepted = (best_word >= 2.0) or (best_overlap >= 0.45 and best_combined >= 2.4)
+        if not accepted:
+            return "", None
         return chosen.fact[:max_chars], chosen
 
     def save(self, path: Optional[Path] = None) -> None:

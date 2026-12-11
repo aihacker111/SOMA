@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import difflib
 import random
 import sys
 import threading
@@ -132,6 +133,7 @@ class InteractiveTerminalMind:
         run_dir: Path,
         loops: int = 6,
         voice_enabled: bool = False,
+        temperature: float = 0.20,
         lr: float = 1.2e-3,
     ) -> None:
         self.organism = organism.to(runtime.device)
@@ -166,8 +168,8 @@ class InteractiveTerminalMind:
         self.last_user_text: str = ""
         self.last_image: Optional[torch.Tensor] = None
         self.last_gen: Optional[Dict[str, object]] = None
-        self.temperature: float = 0.55
-        self.top_p: float = 0.90
+        self.temperature: float = max(0.0, min(1.5, float(temperature)))
+        self.top_p: float = 0.85
         self.recent_turns: List[Tuple[str, str]] = []  # Short-term conversational working memory
 
     def _cell_specialties(self) -> Dict[int, str]:
@@ -190,7 +192,7 @@ class InteractiveTerminalMind:
         print("    /lang                  Inspect SOMA's self-invented Emergent Alphabet & glyphs")
         print("    /loops <N>             Change thinking loops live (e.g. /loops 16 for 3x faster chat!)")
         print("    /fast <tol|off>        Toggle dynamic early-exit (e.g. /fast 2.0 auto-stops once converged)")
-        print("    /temp <0.0..1.2>       Set reply temperature (0.0=strict math, 0.55=human chat)")
+        print("    /temp <0.0..1.2>       Set reply temperature (0.0=strict math, 0.20=crisp chat)")
         print("    /see <image_path>      Show an image (PNG/JPG) to Vision encoder")
         print("    /screen                Let SOMA look at your desktop screen")
         print("    /cam                   Capture 1 live frame from your webcam")
@@ -461,12 +463,13 @@ class InteractiveTerminalMind:
         )
 
         # Pass 2 (Neural Self-RAG): if SOMA's own brain emitted `<THINK>fix: <clean></THINK>`,
-        # re-query Mini-RAG ROM using SOMA's OWN neural rewrite and reinforce Hebbian lexicon if grounded!
+        # ONLY accept it when it is a genuine typo rewrite (high char similarity) OR grounds a new ROM fact!
         neural_fix = self._extract_neural_fix(str(gen.get("thinking") or ""))
         if neural_fix and neural_fix.lower() != active_text.lower():
+            fix_sim = difflib.SequenceMatcher(None, active_text.lower(), neural_fix.lower()).ratio()
             if not mem_hint and self.rag_enabled:
                 rag_fact_2, _ = self.rom_rag.query(neural_fix)
-                if rag_fact_2:
+                if rag_fact_2 and fix_sim >= 0.45:
                     mem_hint = f"ROM:{rag_fact_2}"
                     mem_via_self_fix = True
                     img_2 = self.current_image if self.current_image is not None else default_text_vision_tensor(neural_fix, self.organism.image_size)
@@ -481,8 +484,12 @@ class InteractiveTerminalMind:
                     )
                     self.lexicon.observe_pair(user_text, neural_fix, reward=1.0)
                     self.lexicon.save()
-            else:
+                else:
+                    neural_fix = ""
+            elif fix_sim >= 0.65:
                 self.lexicon.observe_pair(user_text, neural_fix, reward=0.65)
+            else:
+                neural_fix = ""
 
         spinner.stop()
 

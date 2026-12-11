@@ -1075,7 +1075,7 @@ class RealDatasetHub:
                         f"tell me about {key_name}",
                     ]
                 )
-                q_in, think_out = _maybe_mutate(q_clean, f"recall verified ROM truth about {key_name} and explain warmly", extra_prob=0.10)
+                q_in, think_out = _maybe_mutate(q_clean, f"read ROM on {key_name} and explain warmly", extra_prob=0.0)
                 # Teach warm human-like phrasing around ROM facts instead of dry database copy-paste!
                 lead = rng.choice(
                     [
@@ -1091,7 +1091,7 @@ class RealDatasetHub:
             else:
                 rec_s = rng.choice(self.sciq)
                 q_in, think_out = _maybe_mutate(
-                    rec_s.question, f"use ROM truth: {rec_s.explanation[:72]}", extra_prob=0.10
+                    rec_s.question, f"use ROM: {rec_s.explanation[:48]}", extra_prob=0.0
                 )
                 fact_txt = f"{rec_s.explanation} ({rec_s.answer})"[:110]
                 ans = rec_s.answer
