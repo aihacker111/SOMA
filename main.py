@@ -383,12 +383,13 @@ def cmd_chat(args: argparse.Namespace) -> None:
         organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
         tokenizer = SymbolTokenizer(organism.vocab_size)
 
+    eff_loops = args.loops if args.loops is not None else organism.default_loops
     mind = InteractiveTerminalMind(
         organism=organism,
         tokenizer=tokenizer,
         runtime=runtime,
         run_dir=run_dir,
-        loops=args.loops,
+        loops=eff_loops,
         voice_enabled=args.voice,
     )
     mind.run_repl()
@@ -597,7 +598,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat = sub.add_parser("chat", help="Interactive Terminal Mind (Language + Reasoning + Vision + Voice + /teach)")
     p_chat.add_argument("--run-dir", default="runs/live_demo", help="Checkpoint directory to load/save mind state")
     p_chat.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
-    p_chat.add_argument("--loops", type=int, default=6, help="Thinking loops per turn")
+    p_chat.add_argument("--loops", type=int, default=None, help="Thinking loops per turn (defaults to checkpoint's trained loops)")
     p_chat.add_argument("--max-cells", type=int, default=10)
     p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")
     p_chat.add_argument("--seed", type=int, default=42)
