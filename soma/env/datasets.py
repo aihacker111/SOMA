@@ -30,7 +30,7 @@ from .prover import LeanTheoremTask, render_goal_graph_32
 
 DATASET_URLS: Dict[str, str] = {
     "sciq": "https://s3-us-west-2.amazonaws.com/ai2-website/data/SciQ.zip",
-    "daily_dialog": "hf://roskoN/dailydialog",
+    "daily_dialog": "hf://OpenRL/daily_dialog",
     "everyday_chat": "hf://HuggingFaceTB/everyday-conversations-llama3.1-2k",
     "no_robots": "hf://HuggingFaceH4/no_robots",
     "smoltalk": "hf://HuggingFaceTB/smol-smoltalk",
@@ -321,6 +321,20 @@ def _download_empathetic_sft(data_dir: Path, max_pairs: int = 12000) -> str:
     return f"OK ({saved:,} warm human empathetic dialogue turns -> {out.name})"
 
 
+def _parse_dialog_turns(raw_turns) -> List[str]:
+    """Normalize either native list[str] (`OpenRL/daily_dialog`) or numpy-printed string array (`anezatra/dailydialog`)."""
+    if isinstance(raw_turns, list):
+        return [str(t) for t in raw_turns if str(t).strip()]
+    if isinstance(raw_turns, str):
+        s = raw_turns.strip()
+        # Handle Python/numpy printed list-of-strings: "['Say , Jim ... '\n ' You know ...']"
+        quoted = re.findall(r"'(.*?)'|\"(.*?)\"", s, flags=re.DOTALL)
+        parsed = [(a or b).strip() for a, b in quoted if (a or b).strip()]
+        if len(parsed) >= 2:
+            return parsed
+    return []
+
+
 def _download_daily_dialog_sft(data_dir: Path, max_pairs: int = 12000) -> str:
     """Download real human everyday conversations (DailyDialog Parquet mirror — greetings, age, hobbies, daily life)."""
     try:
@@ -330,23 +344,16 @@ def _download_daily_dialog_sft(data_dir: Path, max_pairs: int = 12000) -> str:
 
     out = data_dir / "daily_dialog_chat.jsonl"
     ds = None
-    for loader in (
-        lambda: load_dataset("roskoN/dailydialog", split="train", streaming=True),
-        lambda: load_dataset(
-            "parquet",
-            data_files={"train": "https://huggingface.co/datasets/roskoN/dailydialog/resolve/main/full/train-00000-of-00001.parquet"},
-            split="train",
-            streaming=True,
-        ),
-        lambda: load_dataset("li2017dailydialog/daily_dialog", split="train", streaming=True),
-    ):
+    last_err = ""
+    for hf_repo in ("OpenRL/daily_dialog", "anezatra/dailydialog"):
         try:
-            ds = loader()
+            ds = load_dataset(hf_repo, split="train", streaming=True)
             break
-        except Exception:
+        except Exception as exc:
+            last_err = str(exc)
             continue
     if ds is None:
-        return "FAILED (could not load DailyDialog Parquet from HuggingFace)"
+        return f"FAILED (could not load DailyDialog Parquet: {last_err[:120]})"
 
     saved = 0
     seen_users: set[str] = set()
@@ -354,8 +361,8 @@ def _download_daily_dialog_sft(data_dir: Path, max_pairs: int = 12000) -> str:
         for row in ds:
             if saved >= max_pairs:
                 break
-            turns = row.get("utterances") or row.get("utterance") or row.get("dialog") or []
-            if not isinstance(turns, list) or len(turns) < 2:
+            turns = _parse_dialog_turns(row.get("dialog") or row.get("utterances") or row.get("utterance"))
+            if len(turns) < 2:
                 continue
             for idx in range(0, len(turns) - 1, 2):
                 raw_u = str(turns[idx]).replace(" ,", ",").replace(" .", ".").replace(" ?", "?").replace(" !", "!").replace(" '", "'")
