@@ -62,8 +62,7 @@ class EmergentLanguageBus(nn.Module):
         self.init_proj = nn.Linear(d_model, code_dim)
         self.step_rnn = nn.GRUCell(code_dim, code_dim)
         self.stop_head = nn.Linear(code_dim, 1)
-        # Initialize stop bias slightly negative so sentences naturally vary around 3-5 glyphs early on
-        nn.init.constant_(self.stop_head.bias, -0.8)
+        nn.init.constant_(self.stop_head.bias, -0.35)
 
         self.codebook = nn.Parameter(torch.randn(max_vocab, code_dim) * 0.35)
         self.to_dmodel = nn.Linear(code_dim, d_model, bias=False)
@@ -82,17 +81,30 @@ class EmergentLanguageBus(nn.Module):
     def num_active_symbols(self) -> int:
         return int(self.active_vocab.item())
 
-    def _quantize_step(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Nearest-neighbor lookup inside currently alive vocabulary `[0 .. active_vocab-1]` with STE."""
+    def _quantize_step(
+        self,
+        z: torch.Tensor,
+        prev_ids: Optional[torch.Tensor] = None,
+        used_counts: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Nearest-neighbor lookup inside alive vocabulary `[0 .. active_vocab-1]` with anti-repeat & STE."""
         n_act = max(2, min(int(self.active_vocab.item()), self.max_vocab))
         cb = self.codebook[:n_act]  # (V_act, D)
-        # Squared L2 distance: ||z - c||^2
         dists = (
             z.pow(2).sum(dim=-1, keepdim=True)
             + cb.pow(2).sum(dim=-1).unsqueeze(0)
             - 2.0 * (z @ cb.t())
         ).clamp(min=0.0)
-        min_dists, ids = dists.min(dim=-1)  # (B,)
+        sel_dists = dists
+        if used_counts is not None and n_act >= 3:
+            # Gentle frequency penalty discourages A-B-A-B ping-pong inside a single short sentence
+            sel_dists = sel_dists + 0.45 * used_counts[:, :n_act]
+        if prev_ids is not None and n_act >= 2:
+            valid_prev = prev_ids.clamp(min=0, max=n_act - 1)
+            stutter_mask = F.one_hot(valid_prev, num_classes=n_act).to(dists.dtype)
+            sel_dists = sel_dists + 1e3 * stutter_mask
+        ids = sel_dists.argmin(dim=-1)  # (B,)
+        min_dists = dists.gather(-1, ids.unsqueeze(-1)).squeeze(-1)
         q_hard = F.embedding(ids, cb)
         q_st = z + (q_hard - z).detach()
         return q_st, ids, min_dists
@@ -184,28 +196,37 @@ class EmergentLanguageBus(nn.Module):
         alive = torch.ones(bsz, device=device, dtype=h.dtype)
         commit_acc = torch.zeros((), device=device, dtype=h.dtype)
         stop_reg = torch.zeros((), device=device, dtype=h.dtype)
+        prev_ids: Optional[torch.Tensor] = None
+        used_counts = torch.zeros(bsz, self.max_vocab, device=device, dtype=h.dtype)
 
         for t in range(self.max_msg_len):
-            q_t, id_t, dist_t = self._quantize_step(h)
+            q_t, id_t, dist_t = self._quantize_step(h, prev_ids=prev_ids, used_counts=used_counts)
+            prev_ids = id_t
+            used_counts = used_counts + F.one_hot(id_t.clamp(min=0, max=self.max_vocab - 1), num_classes=self.max_vocab).to(h.dtype)
             q_steps.append(q_t)
             id_steps.append(id_t)
             z_steps.append(h.detach())
             dist_steps.append(dist_t.detach())
             alive_masks.append(alive)
 
-            # VQ commitment loss + mild codebook pull (keeps invented vectors crisp & diverse)
+            # Subtract out what was ALREADY expressed (Residual VQ / Matching Pursuit):
+            # forces the next symbol to communicate a distinct unexpressed facet of the thought!
+            residual = h - q_t
+            res_norm = residual.norm(dim=-1)
+
             commit_acc = commit_acc + (dist_t * alive).mean()
 
-            # Self-learned variable-length <STOP> gate (always emit at least min_msg_len glyphs)
+            # Adaptive variable-length <STOP> gate driven by remaining unexpressed residual!
             if t + 1 >= self.min_msg_len:
-                p_stop = torch.sigmoid(self.stop_head(h)).squeeze(-1)  # (B,)
-                # Encourage concise sentences (~3-6 glyphs) without collapsing to always-min or always-max
-                stop_reg = stop_reg + ((p_stop - 0.30).pow(2) * alive).mean()
+                stop_logit = self.stop_head(residual).squeeze(-1) + 0.24 * (t - 1) - 0.14 * res_norm
+                p_stop = torch.sigmoid(stop_logit)
+                stop_reg = stop_reg + ((p_stop - 0.35).pow(2) * alive).mean()
                 hard_cont = (p_stop < 0.5).to(h.dtype)
                 cont_st = (1.0 - p_stop) + (hard_cont - (1.0 - p_stop)).detach()
                 alive = alive * cont_st
 
-            h = self.step_rnn(q_t, h)
+            # Advance recurrent state strictly along the unexpressed residual (kills fixed-point collapse!)
+            h = torch.tanh(self.step_rnn(residual, h) + 0.65 * residual)
 
         q_seq = torch.stack(q_steps, dim=1)          # (B, L, code_dim)
         id_seq = torch.stack(id_steps, dim=1)        # (B, L)
