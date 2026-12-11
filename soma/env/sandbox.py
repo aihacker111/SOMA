@@ -101,6 +101,35 @@ def safe_eval_expression(expr: str, var_value: float) -> Optional[float]:
         return None
 
 
+_MATH_EXPR_RE = re.compile(
+    r"(?:(?:sqrt|sin|cos|tan|exp|log|ln|abs)\s*\([^()]+\)|\([\d.\s\+\-\*\/\^\%]+\)|[\d.]+)(?:\s*[\+\-\*\/\^\%]\s*(?:(?:sqrt|sin|cos|tan|exp|log|ln|abs)\s*\([^()]+\)|\([\d.\s\+\-\*\/\^\%]+\)|[\d.]+))+|(?:sqrt|sin|cos|tan|exp|log|ln|abs)\s*\(\s*-?[\d.]+(?:\s*[\+\-\*\/\^\%]\s*-?[\d.]+)*\s*\)"
+)
+
+
+def try_eval_user_math(user_text: str) -> Optional[tuple[str, str]]:
+    """
+    Zero-parameter Artificial Life Sandbox Reflex Organ (<CALC>):
+    Safely evaluates concrete arithmetic/math expressions in a user's message via AST sandbox
+    (0 neural params, <1ms latency) so the tiny 5M brain can explain verified exact answers!
+    """
+    m = _MATH_EXPR_RE.search(user_text.replace("×", "*").replace("÷", "/"))
+    if not m:
+        return None
+    raw_expr = m.group(0).strip()
+    py_expr = raw_expr.replace("^", "**")
+    # Reject expressions containing free symbolic variables (x, t) so we only auto-calc concrete numbers
+    if re.search(r"\b[xt]\b", py_expr):
+        return None
+    val = safe_eval_expression(py_expr, var_value=0.0)
+    if val is None:
+        return None
+    if abs(val - round(val)) < 1e-9:
+        fmt = str(int(round(val)))
+    else:
+        fmt = f"{val:.6g}"
+    return raw_expr, fmt
+
+
 def _is_safe_python_snippet(code: str) -> bool:
     """Strictly block imports, dunder attribute access, and dangerous calls before sandboxed MBPP execution."""
     if not code or len(code) > 256 or "__" in code:

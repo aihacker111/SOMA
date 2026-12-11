@@ -1023,29 +1023,51 @@ class RealDatasetHub:
         from .universe import ScientificSample
         from soma.memory.mini_rag import MiniRAGTruthStore
 
-        chat_pool = self.smoltalk_chat + self.dolly_chat + self.oasst2_chat + self.empathetic_chat
+        # Prioritize crisp, clean short conversational turns for the 5M Artificial Life core (avoid noisy multi-style soup!)
+        if not hasattr(self, "_clean_chat_pool"):
+            raw_pool = self.smoltalk_chat + self.oasst2_chat + self.dolly_chat + self.empathetic_chat
+            self._clean_chat_pool = [c for c in raw_pool if len(c.user) <= 95 and len(c.assistant) <= 165]
+            if not self._clean_chat_pool:
+                self._clean_chat_pool = raw_pool
+        chat_pool = self._clean_chat_pool
         if not chat_pool and not self.sciq:
             return None
 
         if not hasattr(self, "_rom_drill_facts"):
             store = MiniRAGTruthStore(rom_path=None)
-            self._rom_drill_facts = [(f.key.replace("_", " "), f.fact[:110]) for f in store.facts]
+            # Keep Lean-only tactics in the `proof` specialist cell so `close with rfl/ring` never leaks into casual chat!
+            self._rom_drill_facts = [
+                (f.key.replace("_", " "), f.fact[:110])
+                for f in store.facts
+                if f.domain != "proof"
+            ]
 
-        lvl = max(0.0, min(1.0, float(getattr(self, "typo_curriculum_level", 0.35))))
-        # Keep ~75-85% of prompts clean so clean inputs like "hi" NEVER get over-corrected with `fix:`!
-        typo_prob = 0.12 + 0.16 * lvl  # Scales smoothly from ~15% (early) -> ~25% (mature cell fitness)
+        lvl = max(0.0, min(1.0, float(getattr(self, "typo_curriculum_level", 0.30))))
+        # Gentle evolutionary typo rate (~10-18% on real multi-word queries only; NEVER mutate short greetings like "hi"!)
+        typo_prob = 0.08 + 0.10 * lvl
 
-        def _maybe_mutate(clean_q: str, base_think: str, extra_prob: float = 0.0) -> Tuple[str, str]:
-            q_out, was_mut = mutate_human_typos(clean_q, rng, prob=min(0.35, typo_prob + extra_prob), intensity=lvl)
+        def _maybe_mutate(clean_q: str, base_think: str, allow_typo: bool = True) -> Tuple[str, str]:
+            if (not allow_typo) or len(clean_q.strip()) < 6:
+                return clean_q, base_think
+            q_out, was_mut = mutate_human_typos(clean_q, rng, prob=min(0.20, typo_prob), intensity=lvl)
             if was_mut:
                 return q_out, f"fix: {clean_q} | {base_think}"
             return q_out, base_think
 
+        def _augment_case(text: str) -> str:
+            mode = rng.random()
+            if mode < 0.45:
+                return text
+            if mode < 0.85:
+                return text[0].upper() + text[1:] if text else text
+            return text.title() if len(text) <= 16 else text.capitalize()
+
         r = rng.random()
-        # 14% SOMA Identity & Greeting Core (keep ~80% clean so "hi"/"hello" always respond naturally!)
-        if r < 0.14:
+        # 20% SOMA Identity & Greeting Core (case-augmented so "hi", "Hi", "Hello" all stay 100% crisp & natural!)
+        if r < 0.20:
             u, think, ans = rng.choice(SOMA_IDENTITY_DIALOGUES)
-            u_in, think_out = _maybe_mutate(u, think, extra_prob=0.0)
+            u_cased = _augment_case(u)
+            u_in, think_out = _maybe_mutate(u_cased, think, allow_typo=(len(u) >= 8))
             img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
             nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
             return ScientificSample(
@@ -1062,43 +1084,56 @@ class RealDatasetHub:
                 source_dataset="SOMA-Identity",
             )
 
-        # 18% Direct Neural Self-Fix + <MEM>ROM:... Grounding Drills:
-        # Trains SOMA both to (a) self-rewrite noisy queries via `fix:` AND (b) read ANY retrieved ROM fact cleanly!
-        if r < 0.32 and (self._rom_drill_facts or self.sciq):
-            if self._rom_drill_facts and (not self.sciq or rng.random() < 0.60):
+        # 28% Stigmergic 0-Param Organ Reading Drills (<MEM>ROM: facts + Sandbox <CALC> results):
+        # Trains the 5M brain to read ANY external ROM or Sandbox result faithfully and explain it clearly!
+        if r < 0.48 and (self._rom_drill_facts or self.sciq):
+            sub_r = rng.random()
+            if sub_r < 0.25:
+                # Procedural Sandbox <CALC> grounding drill (0 neural params memorized -> pure faithful reading!)
+                op = rng.choice(["+", "-", "*"])
+                a = rng.randint(2, 95)
+                b = rng.randint(2, 45)
+                res_val = (a + b) if op == "+" else ((a - b) if op == "-" else (a * b))
+                expr_s = f"{a} {op} {b}"
+                q_clean = rng.choice([f"what is {expr_s}?", f"calculate {expr_s}", f"{expr_s}"])
+                fact_txt = f"{expr_s} = {res_val}"
+                think_out = "read verified calc result"
+                ans = rng.choice(
+                    [
+                        f"{expr_s} equals {res_val}.",
+                        f"The answer to {expr_s} is {res_val}.",
+                    ]
+                )
+                p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{_augment_case(q_clean)}|"
+                src_name = "Sandbox-CALC-Drill"
+                q_in = q_clean
+            elif self._rom_drill_facts and (not self.sciq or sub_r < 0.78):
                 key_name, fact_txt = rng.choice(self._rom_drill_facts)
-                q_clean = rng.choice(
-                    [
-                        f"what is {key_name}?",
-                        f"can you tell me about {key_name}?",
-                        f"explain {key_name}",
-                        f"tell me about {key_name}",
-                    ]
+                q_clean = _augment_case(
+                    rng.choice(
+                        [
+                            f"what is {key_name}?",
+                            f"can you tell me about {key_name}?",
+                            f"explain {key_name}",
+                            f"explain for me about {key_name}",
+                            f"tell me about {key_name}",
+                        ]
+                    )
                 )
-                q_in, think_out = _maybe_mutate(q_clean, f"read ROM on {key_name} and explain warmly", extra_prob=0.0)
-                # Teach warm human-like phrasing around ROM facts instead of dry database copy-paste!
-                lead = rng.choice(
-                    [
-                        "Sure! ",
-                        "Great question! ",
-                        "Here is the key idea: ",
-                        "Simply put, ",
-                        "",
-                    ]
-                )
+                use_rom = rng.random() < 0.85
+                q_in, think_out = _maybe_mutate(q_clean, f"read ROM on {key_name}", allow_typo=(not use_rom))
+                lead = rng.choice(["Sure! ", "Simply put, ", "Here is the key idea: ", ""])
                 ans = f"{lead}{fact_txt}"[:150]
+                p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{q_in}|" if use_rom else f"<LANG>{q_in}|"
                 src_name = "MiniRAG-ROM-Drill"
             else:
                 rec_s = rng.choice(self.sciq)
-                q_in, think_out = _maybe_mutate(
-                    rec_s.question, f"use ROM: {rec_s.explanation[:48]}", extra_prob=0.0
-                )
-                fact_txt = f"{rec_s.explanation} ({rec_s.answer})"[:110]
-                ans = rec_s.answer
+                q_in, think_out = _maybe_mutate(rec_s.question, "read verified science ROM", allow_typo=True)
+                fact_txt = f"{rec_s.explanation[:88]} -> {rec_s.answer}"
+                ans = f"{rec_s.answer}. {rec_s.explanation[:95]}" if rng.random() < 0.5 else rec_s.answer
+                p_str = f"<MEM>ROM:{fact_txt[:110]}</MEM><LANG>{q_in}|"
                 src_name = "SciQ-ROM-Drill"
 
-            # 70% with <MEM>ROM: present (teaches ROM reading), 30% raw noisy query only (teaches Pass-1 `fix:` rewrite!)
-            p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{q_in}|" if rng.random() < 0.70 else f"<LANG>{q_in}|"
             img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
             nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
             return ScientificSample(
@@ -1115,10 +1150,12 @@ class RealDatasetHub:
                 source_dataset=src_name,
             )
 
-        # 36% Real Conversational & Eloquent Human Chat SFT (OASST2 + Empathetic + SmolTalk + Dolly)
-        if chat_pool and (not self.sciq or r < 0.68):
+        # 32% Unified Clean Conversational SFT (1 consistent <THINK> style — ZERO dataset-tag noise!)
+        if chat_pool and (not self.sciq or r < 0.80):
             rec_c = rng.choice(chat_pool)
-            u_in, think_out = _maybe_mutate(rec_c.user, rec_c.thinking)
+            # Replace noisy per-dataset labels like `(empathy:surious)` / `(everyday-conversations)` with 1 clean voice!
+            clean_think = "answer clearly and warmly"
+            u_in, think_out = _maybe_mutate(rec_c.user, clean_think, allow_typo=True)
             img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
             nxt = render_text_structure_32(rec_c.assistant, accent_channel=2, size=self.image_size)
             return ScientificSample(
@@ -1135,50 +1172,31 @@ class RealDatasetHub:
                 source_dataset=rec_c.source,
             )
 
-        # 14% Step-by-Step Explained GSM8K Math & Explained Python Code right inside language epoch
-        # so Broca learns to explain math & code clearly in natural human prose!
-        if (self.gsm8k or self.code_instruct) and r < 0.82:
-            if self.gsm8k and (not self.code_instruct or rng.random() < 0.55):
-                rec_g = rng.choice(self.gsm8k)
-                q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps)
-                ans_text = f"Step by step: {rec_g.steps[:120]}. So the final answer is {rec_g.answer}."
-                img = render_text_structure_32(q_in, accent_channel=0, size=self.image_size)
-                nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
-                return ScientificSample(
-                    epoch="language",
-                    prompt=f"<LANG>{q_in}|",
-                    thinking_trace=think_out,
-                    target_expr=ans_text,
-                    image=torch.from_numpy(img),
-                    next_image=torch.from_numpy(nxt),
-                    ood_x=[],
-                    ood_y=[],
-                    concept_tags=("language", "math", "reasoning"),
-                    exact_label_target=rec_g.answer,
-                    source_dataset="GSM8K-Explained",
-                )
-            rec_p = rng.choice(self.code_instruct)
-            q_in, think_out = _maybe_mutate(rec_p.instruction, f"write clean Python solution for: {rec_p.instruction[:64]}")
-            img = render_text_structure_32(q_in, accent_channel=2, size=self.image_size)
-            nxt = render_text_structure_32(rec_p.code[:64], accent_channel=1, size=self.image_size)
+        # 10% Concise Explained Math Prose (keeps raw heavy Python/Lean inside their dedicated specialist cells!)
+        if self.gsm8k and r < 0.90:
+            rec_g = rng.choice(self.gsm8k)
+            q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps[:110], allow_typo=False)
+            ans_text = f"{rec_g.steps[:110]} So the answer is {rec_g.answer}."
+            img = render_text_structure_32(q_in, accent_channel=0, size=self.image_size)
+            nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
             return ScientificSample(
                 epoch="language",
                 prompt=f"<LANG>{q_in}|",
                 thinking_trace=think_out,
-                target_expr=rec_p.code,
+                target_expr=ans_text,
                 image=torch.from_numpy(img),
                 next_image=torch.from_numpy(nxt),
                 ood_x=[],
                 ood_y=[],
-                concept_tags=("language", "cs", "python_code"),
-                exact_label_target=rec_p.code,
-                source_dataset="Python-Code-SFT",
+                concept_tags=("language", "math", "reasoning"),
+                exact_label_target=rec_g.answer,
+                source_dataset="GSM8K-Explained",
             )
 
-        # 28% Real Science Q&A (SciQ-AllenAI) with Neural `fix:` denoising & 40% ROM-grounded prefix
+        # 10% Clean Science Q&A (SciQ-AllenAI)
         rec = rng.choice(self.sciq)
-        q_in, think_out = _maybe_mutate(rec.question, rec.explanation)
-        use_rom = rng.random() < 0.40
+        q_in, think_out = _maybe_mutate(rec.question, rec.explanation[:90], allow_typo=True)
+        use_rom = rng.random() < 0.50
         p_str = f"<MEM>ROM:{rec.explanation[:100]}</MEM><LANG>{q_in}|" if use_rom else f"<LANG>{q_in}|"
         img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
         nxt = render_text_structure_32(rec.explanation, accent_channel=2, size=self.image_size)

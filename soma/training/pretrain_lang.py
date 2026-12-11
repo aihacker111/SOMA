@@ -69,7 +69,10 @@ class LanguagePretrainer:
         self.val_data = np.memmap(str(val_bin), dtype=np.uint16, mode="r")
 
         self.optimizer = torch.optim.AdamW(self.organism.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
-        self.scaler = torch.amp.GradScaler("cuda", enabled=(runtime.use_amp and runtime.mode == "cuda"))
+        self.scaler = torch.amp.GradScaler(
+            "cuda",
+            enabled=(runtime.use_amp and runtime.mode == "cuda" and runtime.amp_dtype == torch.float16),
+        )
         self.metrics_path = self.run_dir / "pretrain_metrics.jsonl"
         if self.metrics_path.exists():
             self.metrics_path.unlink()
@@ -123,8 +126,13 @@ class LanguagePretrainer:
                 "config": {
                     "d_model": self.organism.d_model,
                     "n_heads": self.organism.n_heads,
+                    "n_kv_heads": self.organism.n_kv_heads,
                     "mlp_hidden": self.organism.mlp_hidden,
                     "n_blocks_per_cell": self.organism.n_blocks_per_cell,
+                    "prelude_layers": self.organism.prelude_layers,
+                    "coda_layers": self.organism.coda_layers,
+                    "engram_buckets": self.organism.engram_buckets,
+                    "engram_dim": self.organism.engram_dim,
                     "jepa_hidden": self.organism.jepa_hidden,
                     "vocab_size": self.organism.vocab_size,
                     "max_seq_len": self.organism.max_seq_len,
@@ -169,9 +177,10 @@ class LanguagePretrainer:
     ) -> None:
         stats = self.organism.parameter_breakdown()
         tokens_per_step = batch_size * grad_accum * min(self.seq_len, max(16, int(self.train_data.size) - 2))
-        print(f"\n[SOMA v0.8 Language Pretraining] Device={self.runtime.description}")
+        print(f"\n[SOMA v1.0 Language Pretraining] Device={self.runtime.description}")
         print(
-            f"  Model : {stats['organism_total']:,} params (10-cell cap={stats['max_cells_projected_total']:,} <= 5M) | "
+            f"  Model : {stats['organism_total']:,} params ({self.organism.max_cells}-cell cap={stats['max_cells_projected_total']:,} <= 5M) | "
+            f"d={self.organism.d_model} GQA={self.organism.n_heads}Q/{self.organism.n_kv_heads}KV Pre/Coda={self.organism.prelude_layers}/{self.organism.coda_layers} | "
             f"vocab={self.tokenizer.vocab_size} ({self.tokenizer.backend}) | loops={loops}"
         )
         print(

@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# SOMA v0.9 — Feynman-Style Math, Code & Eloquent Explainer Pipeline (50-Loop Deep Recurrence)
+# SOMA v1.0 — Optimal <= 5M Artificial Life Pipeline (GQA + Prelude-Coda + 5 Specialist Cells + Darwinian GRPO)
 #
-# Focuses 100% of the <= 5M 10-cell organism on:
-#   1. Eloquent, warm, easy-to-understand English writing & pedagogy (Cosmopedia-v2 + FineWeb-Edu + OASST2 + Empathetic)
-#   2. Step-by-step Mathematics & Formal Proofs (FineMath + GSM8K + AI-Feynman + MiniF2F Lean 4)
-#   3. Clean Python Programming & Algorithms (Python Code + Code-Alpaca + MBPP + ARC-AGI)
-#   4. Open-Ended Emergent Cellular Script + 50-Loop Reasoning + Official Qwen/DeepSeek/Codex Benchmarks
+# Architecture (strictly <= 5.0M params, 0 teacher distillation):
+#   - d_model=192, GQA (6Q/2KV), 1L Sensory Prelude + 2L LoopedCell x 16..24 loops + 1L Motor Coda
+#   - 1 cell (~1.99M) -> self-evolves via Mitosis Tournaments to 5 specialist cells (~4.98M <= 5M!)
+#   - 0-Param Stigmergic Organs: Mini-RAG ROM + Sandbox <CALC> + Darwinian GRPO Sandbox RL
 #
 # Usage:
 #   DEVICE=cuda:0 bash scripts/train_math_code_mentor.sh
@@ -14,16 +13,16 @@ set -euo pipefail
 
 DEVICE="${DEVICE:-cuda:0}"
 CORPUS_MB="${CORPUS_MB:-1200}"
-LOOPS="${LOOPS:-50}"
-BPTT_LOOPS="${BPTT_LOOPS:-10}"
-PRETRAIN_LOOPS="${PRETRAIN_LOOPS:-${LOOPS}}"
+LOOPS="${LOOPS:-24}"
+BPTT_LOOPS="${BPTT_LOOPS:-8}"
+GRPO_STEPS="${GRPO_STEPS:-40}"
 
-echo "=== SOMA v0.9 Math + Code + Eloquent Mentor | DEVICE=${DEVICE} | CORPUS_MB=${CORPUS_MB} | LOOPS=${LOOPS} ==="
+echo "=== SOMA v1.0 Artificial Life (<=5M Core) | DEVICE=${DEVICE} | LOOPS=${LOOPS} (Depth=$((2 + 2*LOOPS))L) | GRPO=${GRPO_STEPS} ==="
 
-echo "=== [Step 1] Download real Math, Code, Proof & Eloquent Human SFT datasets ==="
+echo "=== [Step 1] Download real Math, Code, Proof & Clean Human SFT datasets ==="
 python main.py download-data
 
-echo "=== [Step 2] Pack focused ~2.0-2.5B token corpus (Cosmopedia + FineWeb-Edu + FineMath + Python Code + TinyStories) ==="
+echo "=== [Step 2] Reuse or pack ~2.3B token corpus (vocab=2048) ==="
 if [[ "${FORCE_CORPUS:-0}" == "1" || ! -f "data/corpus/train.bin" ]]; then
   python main.py prepare-corpus \
     --sources cosmopedia,fineweb_edu,finemath,python_code,tinystories \
@@ -34,55 +33,45 @@ else
   echo "  [Skip] Reusing existing data/corpus/train.bin (set FORCE_CORPUS=1 to rebuild)."
 fi
 
-echo "=== [Step 3] Phase 1 Pretraining (~1.97B tokens, ${PRETRAIN_LOOPS} loops, CUDA AMP + compile) ==="
+echo "=== [Step 3] Phase 1 Pretraining (~2.3B tokens, d=192 GQA Prelude-Coda, ${LOOPS} loops) ==="
 python main.py pretrain-lang \
   --corpus-dir data/corpus \
   --device "${DEVICE}" --amp --compile \
-  --steps 15000 \
+  --steps 12000 \
   --batch-size 256 \
-  --grad-accum 1 \
-  --seq-len 256 \
-  --loops "${PRETRAIN_LOOPS}" \
+  --grad-accum 2 \
+  --seq-len 384 \
+  --loops "${LOOPS}" \
   --bptt-loops "${BPTT_LOOPS}" \
-  --max-cells 10 \
+  --max-cells 5 \
   --lr 2.5e-3 \
-  --warmup-steps 600 \
+  --warmup-steps 500 \
   --eval-every 500 \
-  --save-every 2500 \
-  --run-dir runs/mentor_s1_pretrain
+  --save-every 2000 \
+  --run-dir runs/alife_v10_pretrain
 
-echo "=== [Step 4] Phase 2 Eloquent Writing + Human Dialogue + Explained Math/Code SFT (${LOOPS} loops) ==="
+echo "=== [Step 4] Phase 2 Cellular Evolution (1 -> 5 Specialist Cells <= 5M + Darwinian GRPO Sandbox RL) ==="
 python main.py evolve \
   --device "${DEVICE}" --amp \
-  --resume runs/mentor_s1_pretrain \
+  --resume runs/alife_v10_pretrain \
   --data-mode real \
-  --epochs language \
-  --steps-per-epoch 4000 \
+  --epochs language,math,proof,physics,cs \
+  --steps-per-epoch 2500 \
   --batch-size 32 \
   --loops "${LOOPS}" \
   --bptt-loops "${BPTT_LOOPS}" \
-  --run-dir runs/mentor_s2_eloquent
+  --max-cells 5 \
+  --target-cells 5 \
+  --grpo-steps "${GRPO_STEPS}" \
+  --grpo-group 4 \
+  --run-dir runs/alife_v10_5cells
 
-echo "=== [Step 5] Phase 3 Cellular Evolution: Math (GSM8K+Feynman), Formal Lean 4 Proofs & Python/ARC CS (${LOOPS} loops, up to 10 cells) ==="
-python main.py evolve \
-  --device "${DEVICE}" --amp \
-  --resume runs/mentor_s2_eloquent \
-  --data-mode real \
-  --epochs math,proof,cs \
-  --steps-per-epoch 1500 \
-  --batch-size 32 \
-  --loops "${LOOPS}" \
-  --bptt-loops "${BPTT_LOOPS}" \
-  --max-cells 10 \
-  --target-cells 10 \
-  --run-dir runs/mentor_final_v09
-
-echo "=== [Step 6] Official Qwen/DeepSeek/Codex Benchmark Suite + Test-Time Loop Scaling Sweep ==="
+echo "=== [Step 5] Official Qwen/DeepSeek/Codex Benchmark Suite + Loop Scaling Sweep ==="
 python main.py benchmark \
-  --run-dir runs/mentor_final_v09 \
+  --run-dir runs/alife_v10_5cells \
   --device "${DEVICE}" --amp \
   --tasks arc_easy,sciq,piqa,mmlu_math,mmlu_cs,gsm8k,humaneval,mbpp,minif2f \
-  --loop-sweep "6,16,32,${LOOPS}" \
+  --loop-sweep "6,12,${LOOPS}" \
   --limit 200
 
-echo "=== [Done] Launch animated chat with: python main.py chat --run-dir runs/mentor_final_v09 --device ${DEVICE} --loops ${LOOPS} ==="
+echo "=== [Done] Launch adaptive chat: python main.py chat --run-dir runs/alife_v10_5cells --device ${DEVICE} --early-exit 2.0 ==="

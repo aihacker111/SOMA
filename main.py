@@ -45,21 +45,27 @@ def build_organism_from_cfg(
     max_seq_len: int | None = None,
 ) -> EvoOrganism:
     m = cfg.get("model", {})
-    eff_loops = loops if loops is not None else int(m.get("default_loops", 6))
+    eff_loops = loops if loops is not None else int(m.get("default_loops", 16))
     eff_max_loops = max(int(m.get("max_loops", 64)), eff_loops + 8)
+    n_heads = int(m.get("n_heads", 6))
     return EvoOrganism(
-        d_model=int(m.get("d_model", 128)),
-        n_heads=int(m.get("n_heads", 4)),
-        mlp_hidden=int(m.get("mlp_hidden", 192)),
+        d_model=int(m.get("d_model", 192)),
+        n_heads=n_heads,
+        n_kv_heads=int(m.get("n_kv_heads", n_heads)),
+        mlp_hidden=int(m.get("mlp_hidden", 256)),
         n_blocks_per_cell=int(m.get("n_blocks_per_cell", 2)),
+        prelude_layers=int(m.get("prelude_layers", 1)),
+        coda_layers=int(m.get("coda_layers", 1)),
+        engram_buckets=int(m.get("engram_buckets", 3584)),
+        engram_dim=int(m.get("engram_dim", 32)),
         jepa_hidden=int(m.get("jepa_hidden", 160)),
         vocab_size=vocab_size if vocab_size is not None else int(m.get("vocab_size", 128)),
-        max_seq_len=max_seq_len if max_seq_len is not None else int(m.get("max_seq_len", 128)),
+        max_seq_len=max_seq_len if max_seq_len is not None else int(m.get("max_seq_len", 384)),
         image_size=int(m.get("image_size", 32)),
         image_channels=int(m.get("image_channels", 3)),
         default_loops=eff_loops,
         max_loops=eff_max_loops,
-        max_cells=max_cells if max_cells is not None else int(m.get("max_cells", 10)),
+        max_cells=max_cells if max_cells is not None else int(m.get("max_cells", 5)),
         top_k_cells=int(m.get("top_k_cells", 2)),
         fsq_levels=tuple(m.get("fsq_levels", [4, 4, 4])),
         msg_len=int(m.get("msg_len", 4)),
@@ -83,8 +89,13 @@ def load_organism_checkpoint(
     organism = EvoOrganism(
         d_model=c["d_model"],
         n_heads=c["n_heads"],
+        n_kv_heads=int(c.get("n_kv_heads", c["n_heads"])),
         mlp_hidden=c["mlp_hidden"],
         n_blocks_per_cell=c["n_blocks_per_cell"],
+        prelude_layers=int(c.get("prelude_layers", 0)),
+        coda_layers=int(c.get("coda_layers", 0)),
+        engram_buckets=int(c.get("engram_buckets", 2048)),
+        engram_dim=int(c.get("engram_dim", 32)),
         jepa_hidden=c["jepa_hidden"],
         vocab_size=c["vocab_size"],
         max_seq_len=c["max_seq_len"],
@@ -157,15 +168,16 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         vocab_size=tokenizer.vocab_size,
         max_seq_len=args.seq_len,
     )
+    eff_loops = args.loops if args.loops is not None else organism.default_loops
     if args.bptt_loops > 0:
         organism.set_bptt_loops(args.bptt_loops)
-        print(f"[SOMA v0.9] Enabled Truncated Loop BPTT (forward={args.loops} loops, backward last {args.bptt_loops} loops)")
+        print(f"[SOMA v1.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
     if args.compile and runtime.mode == "cuda":
         try:
             organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
-            print("[SOMA v0.8] Enabled torch.compile (Triton/Inductor kernels on CUDA)")
+            print("[SOMA v1.0] Enabled torch.compile (Triton/Inductor kernels on CUDA)")
         except Exception as exc:
-            print(f"[SOMA v0.8] torch.compile skipped: {exc}")
+            print(f"[SOMA v1.0] torch.compile skipped: {exc}")
 
     trainer = LanguagePretrainer(
         organism=organism,
@@ -182,7 +194,7 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         total_steps=args.steps,
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
-        loops=args.loops,
+        loops=eff_loops,
         eval_every=args.eval_every,
         save_every=args.save_every,
     )
@@ -213,11 +225,13 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     stats = organism.parameter_breakdown()
     hub = RealDatasetHub(Path(args.data_dir))
 
-    print("\n============== SOMA v0.7 Inspection ==============")
+    print("\n============== SOMA v1.0 Artificial Life Inspection ==============")
     print(f"Runtime Device        : {runtime.description}")
-    print("Memory Hierarchy      : CPU (Looped Cell) | RAM (Engram O(1)) | ROM (Mini-RAG BM25)")
+    print(f"Core Architecture     : d={organism.d_model}, GQA={organism.n_heads}Q/{organism.n_kv_heads}KV, Pre={organism.prelude_layers}L + Cell({organism.n_blocks_per_cell}L x {organism.default_loops} loops) + Coda={organism.coda_layers}L (ctx={organism.max_seq_len})")
+    print("Memory Hierarchy      : CPU (Looped Cell) | RAM (Engram O(1)) | ROM (Mini-RAG + Sandbox <CALC>)")
     print(f"Shared Vision Encoder : {stats['vision_encoder']:>10,} params")
     print(f"Symbol Embeddings     : {stats['symbol_embeddings']:>10,} params (tied with LM head)")
+    print(f"Prelude + Coda Shell  : {stats['prelude_coda']:>10,} params (thin sensory & motor cortex)")
     print(f"Engram RAM Table      : {stats['engram_ram']:>10,} params (O(1) hashed 2-gram+3-gram, ~0 FLOPs)")
     print(f"Sparse Router         : {stats['sparse_router']:>10,} params (Switch-MoE load balancing)")
     print(f"FSQ Language Bus      : {stats['fsq_language_bus']:>10,} params (vocab={organism.fsq_bus.vocab_size})")
@@ -261,9 +275,10 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
         tokenizer = SymbolTokenizer(organism.vocab_size)
 
+    eff_loops = args.loops if args.loops is not None else organism.default_loops
     if args.bptt_loops > 0:
         organism.set_bptt_loops(args.bptt_loops)
-        print(f"[SOMA v0.9] Enabled Truncated Loop BPTT (forward={args.loops} loops, backward last {args.bptt_loops} loops)")
+        print(f"[SOMA v1.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
 
     if args.compile and runtime.mode == "cuda":
         try:
@@ -301,8 +316,10 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         epochs=epochs,
         steps_per_epoch=args.steps_per_epoch,
         batch_size=args.batch_size,
-        loops=args.loops,
+        loops=eff_loops,
         target_cells=args.target_cells,
+        grpo_steps=args.grpo_steps,
+        grpo_group_size=args.grpo_group,
     )
 
 
@@ -542,10 +559,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--steps", type=int, default=10000)
     p_pre.add_argument("--batch-size", type=int, default=64)
     p_pre.add_argument("--grad-accum", type=int, default=2)
-    p_pre.add_argument("--seq-len", type=int, default=256)
-    p_pre.add_argument("--loops", type=int, default=6)
-    p_pre.add_argument("--bptt-loops", type=int, default=0, help="Huginn Truncated BPTT: backprop only last K loops (e.g. 10 for 3-4x faster 50-loop training!)")
-    p_pre.add_argument("--max-cells", type=int, default=10)
+    p_pre.add_argument("--seq-len", type=int, default=384)
+    p_pre.add_argument("--loops", type=int, default=None, help="Recurrent loops per cell (defaults to config: 16)")
+    p_pre.add_argument("--bptt-loops", type=int, default=0, help="Huginn Truncated BPTT: backprop only last K loops (e.g. 8-10)")
+    p_pre.add_argument("--max-cells", type=int, default=None, help="Max cells cap (defaults to config: 5 <= 5M)")
     p_pre.add_argument("--lr", type=float, default=2.5e-3)
     p_pre.add_argument("--warmup-steps", type=int, default=300)
     p_pre.add_argument("--eval-every", type=int, default=250)
@@ -555,28 +572,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--config", default="configs/default.yaml")
     p_pre.set_defaults(func=cmd_pretrain_lang)
 
-    p_inspect = sub.add_parser("inspect", help="Inspect v0.4 parameter budget (500K->5M), device, and loaded real datasets")
+    p_inspect = sub.add_parser("inspect", help="Inspect v1.0 parameter budget (<=5M), device, and loaded real datasets")
     p_inspect.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_inspect.add_argument("--amp", action="store_true")
     p_inspect.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
     p_inspect.add_argument("--data-dir", default="data")
-    p_inspect.add_argument("--loops", type=int, default=6)
-    p_inspect.add_argument("--max-cells", type=int, default=10)
+    p_inspect.add_argument("--loops", type=int, default=None)
+    p_inspect.add_argument("--max-cells", type=int, default=None)
     p_inspect.add_argument("--seed", type=int, default=42)
     p_inspect.add_argument("--config", default="configs/default.yaml")
     p_inspect.set_defaults(func=cmd_inspect)
 
-    p_evolve = sub.add_parser("evolve", help="Run 5-epoch evolution on Real / Hybrid / Synthetic scientific datasets")
+    p_evolve = sub.add_parser("evolve", help="Run cellular evolution + optional Darwinian GRPO on Real/Hybrid/Synthetic datasets")
     p_evolve.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_evolve.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
     p_evolve.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
     p_evolve.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
     p_evolve.add_argument("--data-dir", default="data")
     p_evolve.add_argument("--resume", default=None, help="Resume evolution from an existing run directory (e.g. runs/stage1)")
-    p_evolve.add_argument("--loops", type=int, default=6)
-    p_evolve.add_argument("--bptt-loops", type=int, default=0, help="Huginn Truncated BPTT: backprop only last K loops (e.g. 10 for 3-4x faster 50-loop evolution!)")
-    p_evolve.add_argument("--max-cells", type=int, default=10)
-    p_evolve.add_argument("--target-cells", type=int, default=0, help="Target cells to evolve up to in this run (e.g. 10 -> grows 1->10 via Mitosis Tournaments)")
+    p_evolve.add_argument("--loops", type=int, default=None, help="Recurrent loops per cell (defaults to checkpoint/config)")
+    p_evolve.add_argument("--bptt-loops", type=int, default=0, help="Huginn Truncated BPTT: backprop only last K loops")
+    p_evolve.add_argument("--max-cells", type=int, default=None, help="Max cells cap (defaults to config: 5 <= 5M)")
+    p_evolve.add_argument("--target-cells", type=int, default=0, help="Target cells to evolve up to in this run (e.g. 5)")
+    p_evolve.add_argument("--grpo-steps", type=int, default=0, help="Darwinian GRPO/RLVR steps per epoch using real Sandbox rewards (0=off, e.g. 30-60)")
+    p_evolve.add_argument("--grpo-group", type=int, default=4, help="Competing rollouts per GRPO task (default: 4)")
     p_evolve.add_argument("--steps-per-epoch", type=int, default=60)
     p_evolve.add_argument("--batch-size", type=int, default=32)
     p_evolve.add_argument("--tournament-candidates", type=int, default=3)

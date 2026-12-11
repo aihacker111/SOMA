@@ -121,7 +121,13 @@ def score_choice_logprob(
     tgt = torch.tensor([full_ids[1:]], dtype=torch.long, device=runtime.device)
 
     with autocast_context(runtime):
-        logits, _, _, _ = organism.forward_text_only(inp, loops=loops)
+        if organism.num_cells > 1:
+            img_np = render_text_structure_32(context[:120], accent_channel=1, size=organism.image_size)
+            img_t = torch.from_numpy(img_np).unsqueeze(0).to(runtime.device)
+            plens = torch.tensor([len(ctx_ids)], dtype=torch.long, device=runtime.device)
+            logits = organism.forward(images=img_t, input_ids=inp, loops=loops, prompt_lens=plens).logits
+        else:
+            logits, _, _, _ = organism.forward_text_only(inp, loops=loops)
     log_probs = F.log_softmax(logits.float(), dim=-1)  # (1, L-1, V)
 
     start_pos = len(ctx_ids) - 1
@@ -302,6 +308,7 @@ def _eval_gsm8k(
             max_new_tokens=96,
             loops=loops,
             temperature=0.0,
+            include_broca=False,
         )
         pred_num = _extract_last_number(str(gen.get("answer") or "") or str(gen.get("raw") or ""))
         if pred_num and pred_num == gold:
@@ -405,6 +412,7 @@ def _eval_mbpp(
             max_new_tokens=96,
             loops=loops,
             temperature=0.0,
+            include_broca=False,
         )
         ans_code = str(gen.get("answer") or "").strip()
         if ans_code:
@@ -456,6 +464,7 @@ def _eval_minif2f(
             max_new_tokens=64,
             loops=loops,
             temperature=0.0,
+            include_broca=False,
         )
         tactic = str(gen.get("answer") or "").strip()
         _, proved, _ = verify_lean_tactic(tactic, thm, use_native_lean=False)

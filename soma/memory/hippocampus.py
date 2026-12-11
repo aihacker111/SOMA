@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -16,6 +17,22 @@ import torch
 import torch.nn.functional as F
 
 from soma.core.tokenizer import SymbolTokenizer
+
+_HIPPO_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_HIPPO_STOPWORDS = {
+    "a", "about", "an", "and", "are", "as", "at", "be", "by", "can", "could",
+    "day", "did", "do", "does", "explain", "for", "from", "get", "give", "had",
+    "has", "have", "hello", "help", "hey", "hi", "how", "i", "if", "in", "into",
+    "is", "it", "its", "just", "know", "like", "make", "me", "more", "my", "no",
+    "not", "of", "ok", "on", "or", "please", "say", "show", "so", "some", "tell",
+    "than", "that", "the", "their", "them", "then", "there", "these", "they",
+    "this", "to", "today", "us", "was", "we", "were", "what", "when", "where",
+    "which", "who", "why", "will", "with", "would", "yes", "you", "your",
+}
+
+
+def _hippo_content_words(text: str) -> set[str]:
+    return {t for t in _HIPPO_TOKEN_RE.findall(text.lower()) if len(t) >= 3 and t not in _HIPPO_STOPWORDS}
 
 
 @dataclass
@@ -120,21 +137,19 @@ class SharedHippocampus:
         q = query_jepa.detach().cpu().float()
         q_norm = F.normalize(q.unsqueeze(0), dim=-1)
         q_set = set(int(s) for s in query_fsq) if query_fsq else set()
-        q_words = (
-            {w.strip("?!.,|").lower() for w in query_text.split() if len(w.strip("?!.,|")) >= 2}
-            if query_text
-            else set()
-        )
+        q_words = _hippo_content_words(query_text) if query_text else set()
+        # If a text query has NO content words (e.g. "hi", "how are you"), never inject arbitrary old task memories!
+        if query_text is not None and not q_words:
+            return "", None
 
         best_mem: Optional[ThoughtMemory] = None
         best_score = -1e9
 
         for mem in self.memories:
-            # For text-only chat queries, require genuine lexical relevance so unrelated SciQ/math memories
-            # never pollute simple greetings like "hi" just because sparse 32x32 text images have similar norms.
+            # Require genuine content-word overlap (stopwords stripped so "explain about cosine" NEVER matches "explain parabola"!)
             if q_words:
-                mem_clean = mem.prompt.replace("<LANG>", " ").replace("|", " ").lower()
-                mem_words = {w.strip("?!.,").lower() for w in mem_clean.split() if len(w.strip("?!.,")) >= 2}
+                mem_clean = mem.prompt.replace("<LANG>", " ").replace("<MATH>", " ").replace("<CS>", " ").replace("|", " ")
+                mem_words = _hippo_content_words(mem_clean)
                 if not (q_words & mem_words):
                     continue
 

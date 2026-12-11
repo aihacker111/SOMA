@@ -87,26 +87,24 @@ class EmergentLanguageBus(nn.Module):
         prev_ids: Optional[torch.Tensor] = None,
         used_counts: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Nearest-neighbor lookup inside alive vocabulary `[0 .. active_vocab-1]` with anti-repeat & STE."""
+        """Unit-hypersphere cosine nearest-neighbor lookup inside alive vocabulary `[0 .. active_vocab-1]`."""
         n_act = max(2, min(int(self.active_vocab.item()), self.max_vocab))
-        cb = self.codebook[:n_act]  # (V_act, D)
-        dists = (
-            z.pow(2).sum(dim=-1, keepdim=True)
-            + cb.pow(2).sum(dim=-1).unsqueeze(0)
-            - 2.0 * (z @ cb.t())
-        ).clamp(min=0.0)
+        z_hat = F.normalize(z, dim=-1)
+        cb_hat = F.normalize(self.codebook[:n_act], dim=-1)  # (V_act, D)
+        # Bounded squared Euclidean distance on unit sphere in [0.0, 4.0] -> eliminates norm drift & vocab spam!
+        dists = (2.0 - 2.0 * (z_hat @ cb_hat.t())).clamp(min=0.0)
         sel_dists = dists
         if used_counts is not None and n_act >= 3:
             # Gentle frequency penalty discourages A-B-A-B ping-pong inside a single short sentence
-            sel_dists = sel_dists + 0.45 * used_counts[:, :n_act]
+            sel_dists = sel_dists + 0.35 * used_counts[:, :n_act]
         if prev_ids is not None and n_act >= 2:
             valid_prev = prev_ids.clamp(min=0, max=n_act - 1)
             stutter_mask = F.one_hot(valid_prev, num_classes=n_act).to(dists.dtype)
             sel_dists = sel_dists + 1e3 * stutter_mask
         ids = sel_dists.argmin(dim=-1)  # (B,)
         min_dists = dists.gather(-1, ids.unsqueeze(-1)).squeeze(-1)
-        q_hard = F.embedding(ids, cb)
-        q_st = z + (q_hard - z).detach()
+        q_hard = F.embedding(ids, cb_hat)
+        q_st = z_hat + (q_hard - z_hat).detach()
         return q_st, ids, min_dists
 
     @torch.no_grad()
@@ -146,12 +144,12 @@ class EmergentLanguageBus(nn.Module):
         max_dist = float(flat_d[best_idx].item())
         mean_dist = float(flat_d.mean().item())
 
-        # Adaptive novelty threshold: easy to invent early words, more selective as language matures
-        birth_thresh = max(0.35, mean_dist * 1.35)
+        # Adaptive cosine novelty threshold on unit sphere [0, 4]: only invents truly distinct concepts!
+        birth_thresh = max(0.55, mean_dist * 1.35)
         if max_dist < birth_thresh:
             return
 
-        novel_vec = flat_z[best_idx].detach().to(self.codebook.dtype)
+        novel_vec = F.normalize(flat_z[best_idx].detach().float(), dim=-1).to(self.codebook.dtype)
         if n_act < self.max_vocab:
             new_id = n_act
             self.codebook.data[new_id].copy_(novel_vec)

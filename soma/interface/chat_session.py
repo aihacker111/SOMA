@@ -26,6 +26,7 @@ from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
 from soma.core.surgeon import apply_redo_neuron_surgery, measure_dormant_swiglu_ratio
 from soma.core.tokenizer import SymbolTokenizer
+from soma.env.sandbox import try_eval_user_math
 from soma.memory.evolving_lexicon import HebbianEvolvingLexicon
 from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
@@ -298,8 +299,13 @@ class InteractiveTerminalMind:
                 "config": {
                     "d_model": self.organism.d_model,
                     "n_heads": self.organism.n_heads,
+                    "n_kv_heads": self.organism.n_kv_heads,
                     "mlp_hidden": self.organism.mlp_hidden,
                     "n_blocks_per_cell": self.organism.n_blocks_per_cell,
+                    "prelude_layers": self.organism.prelude_layers,
+                    "coda_layers": self.organism.coda_layers,
+                    "engram_buckets": self.organism.engram_buckets,
+                    "engram_dim": self.organism.engram_dim,
                     "jepa_hidden": self.organism.jepa_hidden,
                     "vocab_size": self.organism.vocab_size,
                     "max_seq_len": self.organism.max_seq_len,
@@ -358,16 +364,33 @@ class InteractiveTerminalMind:
             surprise = float(F.smooth_l1_loss(self.last_jepa_pred, cur_jepa).item())
             self.state.curiosity = round(min(1.0, max(0.1, 0.5 * self.state.curiosity + 0.5 * min(surprise * 4.0, 1.0))), 2)
 
-        mem_hint, mem_obj = self.hippocampus.retrieve_hint(
-            cur_jepa,
-            query_text=(None if self.current_image is not None else active_text),
-            min_score=0.75,
-        )
+        mem_hint = ""
+        mem_obj = None
         mem_via_self_fix = False
-        if not mem_hint and self.rag_enabled:
-            rag_fact_text, _ = self.rom_rag.query(active_text)
-            if rag_fact_text:
-                mem_hint = f"ROM:{rag_fact_text}"
+        mem_source_label = ""
+
+        # Stigmergic 0-Parameter External Organs (Priority: Sandbox <CALC> -> Mini-RAG ROM -> Visual/Content Hippocampus):
+        # Guarantees exact math & curated ROM facts are NEVER hijacked by truncated training snippets!
+        if self.current_image is None:
+            calc_res = try_eval_user_math(active_text)
+            if calc_res is not None:
+                c_expr, c_val = calc_res
+                mem_hint = f"ROM:{c_expr} = {c_val}"
+                mem_source_label = "from Sandbox <CALC> Organ (0 params)"
+            if not mem_hint and self.rag_enabled:
+                rag_fact_text, _ = self.rom_rag.query(active_text)
+                if rag_fact_text:
+                    mem_hint = f"ROM:{rag_fact_text}"
+                    mem_source_label = "from Mini-RAG ROM"
+            if not mem_hint:
+                mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa, query_text=active_text, min_score=0.78)
+        else:
+            mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa, query_text=None, min_score=0.75)
+            if not mem_hint and self.rag_enabled:
+                rag_fact_text, _ = self.rom_rag.query(active_text)
+                if rag_fact_text:
+                    mem_hint = f"ROM:{rag_fact_text}"
+                    mem_source_label = "from Mini-RAG ROM"
         full_prompt = f"<MEM>{mem_hint}</MEM>{prompt}" if mem_hint else prompt
 
         # Live animated thinking spinner + real-time token streaming!
@@ -393,7 +416,11 @@ class InteractiveTerminalMind:
                 src_info = (
                     f"from Cell {mem_obj.source_cell}"
                     if mem_obj is not None
-                    else ("from Mini-RAG ROM via Neural Self-Fix" if via_fix else "from Mini-RAG ROM")
+                    else (
+                        "from Mini-RAG ROM via Neural Self-Fix"
+                        if via_fix
+                        else (mem_source_label or "from Mini-RAG ROM")
+                    )
                 )
                 print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Memory <MEM>        : '{cur_mem}' ({src_info})")
             traces = meta_gen.get("loop_traces", {})

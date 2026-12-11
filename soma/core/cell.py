@@ -28,13 +28,23 @@ class RMSNorm(nn.Module):
         return x * rms * self.weight
 
 
+_ROPE_CACHE: dict[tuple[int, int, str, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 def _build_rope_cache(seq_len: int, head_dim: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = (seq_len, head_dim, str(device), dtype)
+    cached = _ROPE_CACHE.get(key)
+    if cached is not None:
+        return cached
     half = head_dim // 2
     inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=device, dtype=torch.float32) / half))
     positions = torch.arange(seq_len, device=device, dtype=torch.float32)
     freqs = torch.outer(positions, inv_freq)
     cos = freqs.cos().to(dtype)[None, None, :, :]
     sin = freqs.sin().to(dtype)[None, None, :, :]
+    if len(_ROPE_CACHE) >= 32:
+        _ROPE_CACHE.clear()
+    _ROPE_CACHE[key] = (cos, sin)
     return cos, sin
 
 
@@ -55,19 +65,30 @@ class SwiGLU(nn.Module):
 
 
 class LoopedTransformerBlock(nn.Module):
-    """Multi-Head Self-Attention (RoPE + QK-Norm) + SwiGLU with Pre-RMSNorm."""
+    """Grouped-Query Self-Attention (RoPE + QK-Norm) + SwiGLU with Pre-RMSNorm."""
 
-    def __init__(self, d_model: int = 128, n_heads: int = 4, mlp_hidden: int = 192) -> None:
+    def __init__(
+        self,
+        d_model: int = 128,
+        n_heads: int = 4,
+        mlp_hidden: int = 192,
+        n_kv_heads: Optional[int] = None,
+    ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError("d_model must be divisible by n_heads.")
         self.n_heads = n_heads
+        self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
+        if self.n_kv_heads <= 0 or n_heads % self.n_kv_heads != 0:
+            raise ValueError(f"n_heads ({n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads}).")
+        self.n_rep = n_heads // self.n_kv_heads
         self.head_dim = d_model // n_heads
         if self.head_dim % 2 != 0:
             raise ValueError("head_dim must be even for RoPE.")
 
         self.norm1 = RMSNorm(d_model)
-        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        qkv_dim = (self.n_heads + 2 * self.n_kv_heads) * self.head_dim
+        self.qkv = nn.Linear(d_model, qkv_dim, bias=False)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
         self.proj = nn.Linear(d_model, d_model, bias=False)
@@ -85,14 +106,19 @@ class LoopedTransformerBlock(nn.Module):
     ) -> torch.Tensor:
         bsz, seqlen, dim = x.shape
         h = self.norm1(x)
-        qkv = self.qkv(h).view(bsz, seqlen, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=2)
-        q = self.q_norm(q.transpose(1, 2))
-        k = self.k_norm(k.transpose(1, 2))
-        v = v.transpose(1, 2)
+        qkv = self.qkv(h)
+        q_dim = self.n_heads * self.head_dim
+        kv_dim = self.n_kv_heads * self.head_dim
+        q, k, v = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
+        q = self.q_norm(q.view(bsz, seqlen, self.n_heads, self.head_dim).transpose(1, 2))
+        k = self.k_norm(k.view(bsz, seqlen, self.n_kv_heads, self.head_dim).transpose(1, 2))
+        v = v.view(bsz, seqlen, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
         q = _apply_rope(q, cos, sin)
         k = _apply_rope(k, cos, sin)
+        if self.n_rep > 1:
+            k = k.repeat_interleave(self.n_rep, dim=1)
+            v = v.repeat_interleave(self.n_rep, dim=1)
 
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seqlen, dim)
@@ -102,16 +128,18 @@ class LoopedTransformerBlock(nn.Module):
 
 
 class GatedBusCrossAttention(nn.Module):
-    """Multi-Head Cross-Attention letting a receiving cell selectively attend to FSQ bus tokens."""
+    """Gated GQA Cross-Attention letting a receiving cell selectively attend to emergent bus tokens."""
 
-    def __init__(self, d_model: int = 128, n_heads: int = 4) -> None:
+    def __init__(self, d_model: int = 128, n_heads: int = 4, n_kv_heads: Optional[int] = None) -> None:
         super().__init__()
         self.n_heads = n_heads
+        self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
+        self.n_rep = n_heads // self.n_kv_heads
         self.head_dim = d_model // n_heads
         self.norm_q = RMSNorm(d_model)
         self.norm_kv = RMSNorm(d_model)
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
-        self.kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+        self.kv_proj = nn.Linear(d_model, 2 * self.n_kv_heads * self.head_dim, bias=False)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.gate = nn.Parameter(torch.full((d_model,), 0.1))
 
@@ -120,10 +148,13 @@ class GatedBusCrossAttention(nn.Module):
         msg_len = bus_tokens.shape[1]
 
         q = self.q_proj(self.norm_q(x)).view(bsz, seqlen, self.n_heads, self.head_dim).transpose(1, 2)
-        kv = self.kv_proj(self.norm_kv(bus_tokens)).view(bsz, msg_len, 2, self.n_heads, self.head_dim)
+        kv = self.kv_proj(self.norm_kv(bus_tokens)).view(bsz, msg_len, 2, self.n_kv_heads, self.head_dim)
         k, v = kv.unbind(dim=2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
+        if self.n_rep > 1:
+            k = k.repeat_interleave(self.n_rep, dim=1)
+            v = v.repeat_interleave(self.n_rep, dim=1)
 
         attn = F.scaled_dot_product_attention(q, k, v)
         attn = attn.transpose(1, 2).contiguous().view(bsz, seqlen, dim)
@@ -172,10 +203,12 @@ class LoopedCell(nn.Module):
         specialty: str = "stem_root",
         generation: int = 0,
         zero_init_gate: bool = False,
+        n_kv_heads: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
+        self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
         self.head_dim = d_model // n_heads
         self.max_loops = max_loops
         self.default_loops = default_loops
@@ -186,13 +219,23 @@ class LoopedCell(nn.Module):
         self.generation = generation
 
         self.blocks = nn.ModuleList(
-            [LoopedTransformerBlock(d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden) for _ in range(n_blocks)]
+            [
+                LoopedTransformerBlock(
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    mlp_hidden=mlp_hidden,
+                    n_kv_heads=self.n_kv_heads,
+                )
+                for _ in range(n_blocks)
+            ]
         )
-        self.bus_cross_attn = GatedBusCrossAttention(d_model=d_model, n_heads=n_heads)
+        self.bus_cross_attn = GatedBusCrossAttention(d_model=d_model, n_heads=n_heads, n_kv_heads=self.n_kv_heads)
         self.loop_norm = RMSNorm(d_model)  # Stabilizes state norm after every recurrent step
 
         self.input_inject = nn.Linear(d_model, d_model, bias=False)
         self.inject_norm = RMSNorm(d_model)
+        # Learned per-channel anchor gate (sigmoid(-1.386) ~= 0.20 at init, adapts per cell via Hyper-Connection dynamics)
+        self.anchor_gate = nn.Parameter(torch.full((d_model,), -1.386))
         self.loop_step_emb = nn.Embedding(max_loops, d_model)
         nn.init.normal_(self.loop_step_emb.weight, mean=0.0, std=0.02)
 
@@ -256,6 +299,7 @@ class LoopedCell(nn.Module):
         scale_loops = n_loops if use_step_res_scale else self.default_loops
         res_scale = 1.0 / math.sqrt(max(scale_loops, 1))
         anchor = self.inject_norm(self.input_inject(x_in))
+        a_gate = torch.sigmoid(self.anchor_gate).view(1, 1, -1)
         h = self.loop_norm(x_in)
 
         # Huginn-style Truncated Loop BPTT: run early loops in no_grad(), backprop through the last `bptt_loops`!
@@ -280,12 +324,13 @@ class LoopedCell(nn.Module):
 
         if grad_start > 0:
             anchor_ng = anchor.detach()
+            a_gate_ng = a_gate.detach()
             bus_ng = bus_tokens.detach() if bus_tokens is not None else None
             with torch.no_grad():
                 for step in range(grad_start):
                     h_prev = h
                     step_vec = (0.22 * F.normalize(self.loop_step_emb.weight[step], dim=-1)).view(1, 1, -1)
-                    h = h + 0.2 * anchor_ng + step_vec
+                    h = h + a_gate_ng * anchor_ng + step_vec
                     if bus_ng is not None:
                         h = self.bus_cross_attn(h, bus_ng)
                     for blk in self.blocks:
@@ -316,7 +361,7 @@ class LoopedCell(nn.Module):
             h_prev = h
             # Unit-norm bounded step cue (norm=0.22 matching init): prevents L41..L50 gradient explosion under Truncated BPTT!
             step_vec = (0.22 * F.normalize(self.loop_step_emb.weight[step], dim=-1)).view(1, 1, -1)
-            h = h + 0.2 * anchor + step_vec
+            h = h + a_gate * anchor + step_vec
 
             if bus_tokens is not None:
                 h = self.bus_cross_attn(h, bus_tokens)

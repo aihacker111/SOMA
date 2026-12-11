@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .cell import LoopedCell, LoopStepTrace, RMSNorm
+from .cell import LoopedCell, LoopedTransformerBlock, LoopStepTrace, RMSNorm, _build_rope_cache
 from .emergent_bus import EmergentLanguageBus
 from .engram import EngramConditionalMemory
 from .fsq_bus import FSQCommunicationBus
@@ -65,12 +65,22 @@ class EvoOrganism(nn.Module):
         top_k_cells: int = 2,
         fsq_levels: Sequence[int] = (4, 4, 4),
         msg_len: int = 4,
+        n_kv_heads: Optional[int] = None,
+        prelude_layers: int = 0,
+        coda_layers: int = 0,
+        engram_buckets: int = 2048,
+        engram_dim: int = 32,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
+        self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
         self.mlp_hidden = mlp_hidden
         self.n_blocks_per_cell = n_blocks_per_cell
+        self.prelude_layers = max(0, int(prelude_layers))
+        self.coda_layers = max(0, int(coda_layers))
+        self.engram_buckets = int(engram_buckets)
+        self.engram_dim = int(engram_dim)
         self.jepa_hidden = jepa_hidden
         self.vocab_size = vocab_size
         self.max_seq_len = max_seq_len
@@ -81,6 +91,7 @@ class EvoOrganism(nn.Module):
         self.bptt_loops = 0
         self.max_cells = max_cells
         self.top_k_cells = top_k_cells
+        self.head_dim = d_model // n_heads
 
         self.vision_encoder = TinyVisionEncoder(image_channels, d_model, image_size)
         self.target_vision_encoder = copy.deepcopy(self.vision_encoder)
@@ -91,7 +102,21 @@ class EvoOrganism(nn.Module):
         nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
 
         # Engram Conditional Memory (RAM Tier: O(1) hashed 2-gram + 3-gram context-gated lookup)
-        self.engram_ram = EngramConditionalMemory(d_model=d_model, num_buckets=2048, engram_dim=32)
+        self.engram_ram = EngramConditionalMemory(d_model=d_model, num_buckets=self.engram_buckets, engram_dim=self.engram_dim)
+
+        # Thin Sensory Prelude & Motor Coda (Ouro/Huginn 2025): frees LoopedCells for 100% pure iterative reasoning!
+        self.prelude = nn.ModuleList(
+            [
+                LoopedTransformerBlock(d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_kv_heads=self.n_kv_heads)
+                for _ in range(self.prelude_layers)
+            ]
+        )
+        self.coda = nn.ModuleList(
+            [
+                LoopedTransformerBlock(d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_kv_heads=self.n_kv_heads)
+                for _ in range(self.coda_layers)
+            ]
+        )
 
         self.router = nn.Sequential(
             nn.Linear(d_model, 64),
@@ -118,6 +143,7 @@ class EvoOrganism(nn.Module):
         return LoopedCell(
             d_model=self.d_model,
             n_heads=self.n_heads,
+            n_kv_heads=self.n_kv_heads,
             mlp_hidden=self.mlp_hidden,
             n_blocks=self.n_blocks_per_cell,
             jepa_hidden=self.jepa_hidden,
@@ -128,6 +154,14 @@ class EvoOrganism(nn.Module):
             generation=generation,
             zero_init_gate=zero_init_gate,
         )
+
+    def _run_shell_blocks(self, blocks: nn.ModuleList, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+        if len(blocks) == 0:
+            return x
+        cos, sin = _build_rope_cache(x.shape[1], self.head_dim, x.device, x.dtype)
+        for blk in blocks:
+            x = blk(x, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=1.0)
+        return x
 
     def set_bptt_loops(self, bptt_loops: int) -> None:
         """Enable/disable Huginn-style Truncated Loop BPTT across all current & future cells."""
@@ -149,17 +183,19 @@ class EvoOrganism(nn.Module):
         vision_p = sum(p.numel() for p in self.vision_encoder.parameters())
         token_p = self.token_emb.weight.numel()
         engram_p = sum(p.numel() for p in self.engram_ram.parameters())
+        shell_p = sum(p.numel() for p in self.prelude.parameters()) + sum(p.numel() for p in self.coda.parameters())
         router_p = sum(p.numel() for p in self.router.parameters())
         fsq_p = sum(p.numel() for p in self.fsq_bus.parameters())
         vocal_p = sum(p.numel() for p in self.vocal_tract.parameters())
         surgeon_p = sum(p.numel() for p in self.meta_surgeon.parameters())
         norm_p = sum(p.numel() for p in self.final_norm.parameters())
         cells_p = sum(c.count_parameters() for c in self.cells)
-        shared_p = vision_p + token_p + engram_p + router_p + fsq_p + vocal_p + surgeon_p + norm_p
+        shared_p = vision_p + token_p + engram_p + shell_p + router_p + fsq_p + vocal_p + surgeon_p + norm_p
         return {
             "vision_encoder": vision_p,
             "symbol_embeddings": token_p,
             "engram_ram": engram_p,
+            "prelude_coda": shell_p,
             "sparse_router": router_p,
             "fsq_language_bus": fsq_p,
             "neural_vocal_tract": vocal_p,
@@ -230,16 +266,24 @@ class EvoOrganism(nn.Module):
         txt_tokens = base_txt + self.engram_ram(input_ids, base_txt)
         x = torch.cat([vis_tokens, txt_tokens], dim=1)
         attn_mask = self._build_multimodal_mask(n_vis, seq_len, device)
+        # Sensory Prelude encodes syntax & cross-modal context once before LoopedCells reason!
+        x = self._run_shell_blocks(self.prelude, x, attn_mask)
 
-        # Strictly causal prompt-end index (last token of user prompt `|`) for diverse prompt-grounded routing & language!
+        # Strictly causal prompt-content summary (averages actual prompt tokens `[n_vis .. summary_idx-1]`
+        # instead of the shared `|` delimiter!) so the Sparse Router truly reads domain tags & topic words!
         if prompt_lens is not None:
             p_end_txt = (prompt_lens.to(device).long() - 1).clamp(min=0, max=seq_len - 1)
         else:
             p_end_txt = torch.full((bsz,), seq_len - 1, dtype=torch.long, device=device)
         summary_idx = n_vis + p_end_txt
 
-        batch_ar = torch.arange(bsz, device=device)
-        route_feat = jepa_current + txt_tokens[batch_ar, p_end_txt, :]
+        total_len = n_vis + seq_len
+        pos_grid = torch.arange(total_len, device=device).unsqueeze(0)  # (1, total_len)
+        eff_end = torch.where(summary_idx > n_vis, summary_idx - 1, summary_idx).unsqueeze(1)
+        p_mask = ((pos_grid >= n_vis) & (pos_grid <= eff_end)).to(x.dtype).unsqueeze(-1)
+        prompt_ctx_mean = (x * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
+
+        route_feat = 0.25 * jepa_current + 0.75 * prompt_ctx_mean
         route_logits = self.router(route_feat)[:, : self.num_cells]
         route_weights = F.softmax(route_logits, dim=-1)
         lb_loss = self._compute_load_balance_loss(route_weights)
@@ -258,9 +302,9 @@ class EvoOrganism(nn.Module):
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
-            eff_loops = out.effective_loops
+            eff_loops_val = out.effective_loops
             active_indices = [forced_cell_idx]
-            eff_loops = float(eff_loops.item()) if isinstance(eff_loops, torch.Tensor) else float(eff_loops)
+            eff_loops = float(eff_loops_val.item()) if isinstance(eff_loops_val, torch.Tensor) else float(eff_loops_val)
             if record_trace:
                 cell_traces[forced_cell_idx] = out.loop_trace
         elif self.num_cells == 1:
@@ -271,58 +315,136 @@ class EvoOrganism(nn.Module):
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
-            eff_loops = out.effective_loops
+            eff_loops_val = out.effective_loops
             active_indices = [0]
-            eff_loops = float(eff_loops.item()) if isinstance(eff_loops, torch.Tensor) else float(eff_loops)
+            eff_loops = float(eff_loops_val.item()) if isinstance(eff_loops_val, torch.Tensor) else float(eff_loops_val)
             if record_trace:
                 cell_traces[0] = out.loop_trace
             with torch.no_grad():
                 self.cells[0].usage_ema.mul_(0.95).add_(0.05)
         else:
-            mean_probs = route_weights.mean(dim=0)
+            # True Per-Sample Group-Dispatched Top-K Routing:
+            # Each sample routes to its OWN specialist cells (never collapsing mixed batches onto 1 global pair!).
             k = min(self.top_k_cells, self.num_cells)
-            top_indices = torch.topk(mean_probs, k=k).indices.tolist()
-            active_indices = top_indices
+            per_sample_top = torch.topk(route_weights, k=k, dim=-1).indices  # (B, k)
+            top_lists = per_sample_top.detach().cpu().tolist()
+            groups: Dict[Tuple[int, ...], List[int]] = {}
+            for b_i, pair in enumerate(top_lists):
+                key = tuple(int(c) for c in pair)
+                groups.setdefault(key, []).append(b_i)
 
-            primary_idx = top_indices[0]
-            out_a = self.cells[primary_idx](
-                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
-            )
-            if record_trace:
-                cell_traces[primary_idx] = out_a.loop_trace
+            # Most frequent pair reported in active_indices for clean telemetry
+            dominant_pair = max(groups.keys(), key=lambda g: len(groups[g]))
+            active_indices = list(dominant_pair)
 
-            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary)
-
-            if k >= 2:
-                secondary_idx = top_indices[1]
-                out_b = self.cells[secondary_idx](
-                    out_a.hidden,
-                    num_visual_tokens=n_vis,
-                    loops=loops,
-                    attn_mask=attn_mask,
-                    bus_tokens=bus_tokens,
-                    record_trace=record_trace,
+            if len(groups) == 1:
+                # Fast path: single group -> zero scatter overhead
+                primary_idx = dominant_pair[0]
+                out_a = self.cells[primary_idx](
+                    x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=record_trace, summary_token_idx=summary_idx
                 )
                 if record_trace:
-                    cell_traces[secondary_idx] = out_b.loop_trace
+                    cell_traces[primary_idx] = out_a.loop_trace
+                bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary)
 
-                w_a = route_weights[:, primary_idx : primary_idx + 1]
-                w_b = route_weights[:, secondary_idx : secondary_idx + 1]
-                w_sum = torch.clamp(w_a + w_b, min=1e-6)
-                w_a_n = (w_a / w_sum).unsqueeze(-1)
-                w_b_n = (w_b / w_sum).unsqueeze(-1)
-
-                final_hidden = w_a_n * out_a.hidden + w_b_n * out_b.hidden
-                mid_hidden = w_a_n * out_a.mid_hidden + w_b_n * out_b.mid_hidden
-                jepa_pred = (w_a / w_sum) * out_a.jepa_pred + (w_b / w_sum) * out_b.jepa_pred
-                halt_kl = 0.5 * (out_a.halt_kl_loss + out_b.halt_kl_loss)
-                eff_loops = 0.5 * (float(out_a.effective_loops.item()) + float(out_b.effective_loops.item()))
+                if k >= 2:
+                    secondary_idx = dominant_pair[1]
+                    out_b = self.cells[secondary_idx](
+                        out_a.hidden,
+                        num_visual_tokens=n_vis,
+                        loops=loops,
+                        attn_mask=attn_mask,
+                        bus_tokens=bus_tokens,
+                        record_trace=record_trace,
+                    )
+                    if record_trace:
+                        cell_traces[secondary_idx] = out_b.loop_trace
+                    w_a = route_weights[:, primary_idx : primary_idx + 1]
+                    w_b = route_weights[:, secondary_idx : secondary_idx + 1]
+                    w_sum = torch.clamp(w_a + w_b, min=1e-6)
+                    w_a_n = (w_a / w_sum).unsqueeze(-1)
+                    w_b_n = (w_b / w_sum).unsqueeze(-1)
+                    final_hidden = w_a_n * out_a.hidden + w_b_n * out_b.hidden
+                    mid_hidden = w_a_n * out_a.mid_hidden + w_b_n * out_b.mid_hidden
+                    jepa_pred = (w_a / w_sum) * out_a.jepa_pred + (w_b / w_sum) * out_b.jepa_pred
+                    halt_kl = 0.5 * (out_a.halt_kl_loss + out_b.halt_kl_loss)
+                    eff_loops = 0.5 * (float(out_a.effective_loops.item()) + float(out_b.effective_loops.item()))
+                else:
+                    final_hidden, mid_hidden = out_a.hidden, out_a.mid_hidden
+                    jepa_pred = out_a.jepa_pred
+                    halt_kl = out_a.halt_kl_loss
+                    eff_loops = float(out_a.effective_loops.item())
             else:
-                final_hidden, mid_hidden = out_a.hidden, out_a.mid_hidden
-                jepa_pred = out_a.jepa_pred
-                halt_kl = out_a.halt_kl_loss
-                eff_loops = float(out_a.effective_loops.item())
+                # Per-sample multi-group dispatch: genuinely isolates specialists within mixed batches!
+                final_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
+                mid_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
+                jepa_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
+                bus_tok_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
+                sym_parts: List[torch.Tensor] = [torch.empty(0, device=device, dtype=torch.long)] * bsz
+                halt_acc = torch.zeros((), device=device, dtype=x.dtype)
+                commit_acc = torch.zeros((), device=device, dtype=x.dtype)
+                eff_acc = 0.0
 
+                for pair, idxs in groups.items():
+                    idx_t = torch.tensor(idxs, dtype=torch.long, device=device)
+                    frac = len(idxs) / float(bsz)
+                    x_g = x.index_select(0, idx_t)
+                    sum_g = summary_idx.index_select(0, idx_t)
+                    rec_g = record_trace and (0 in idxs)
+                    primary_idx = pair[0]
+                    out_a = self.cells[primary_idx](
+                        x_g, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask, record_trace=rec_g, summary_token_idx=sum_g
+                    )
+                    if rec_g:
+                        cell_traces[primary_idx] = out_a.loop_trace
+                    bt_g, sym_g, bc_g, _ = self.fsq_bus(out_a.cell_summary)
+                    commit_acc = commit_acc + frac * bc_g
+
+                    if k >= 2:
+                        secondary_idx = pair[1]
+                        out_b = self.cells[secondary_idx](
+                            out_a.hidden,
+                            num_visual_tokens=n_vis,
+                            loops=loops,
+                            attn_mask=attn_mask,
+                            bus_tokens=bt_g,
+                            record_trace=rec_g,
+                        )
+                        if rec_g:
+                            cell_traces[secondary_idx] = out_b.loop_trace
+                        rw_g = route_weights.index_select(0, idx_t)
+                        w_a = rw_g[:, primary_idx : primary_idx + 1]
+                        w_b = rw_g[:, secondary_idx : secondary_idx + 1]
+                        w_sum = torch.clamp(w_a + w_b, min=1e-6)
+                        w_a_n = (w_a / w_sum).unsqueeze(-1)
+                        w_b_n = (w_b / w_sum).unsqueeze(-1)
+                        fh_g = w_a_n * out_a.hidden + w_b_n * out_b.hidden
+                        mh_g = w_a_n * out_a.mid_hidden + w_b_n * out_b.mid_hidden
+                        jp_g = (w_a / w_sum) * out_a.jepa_pred + (w_b / w_sum) * out_b.jepa_pred
+                        halt_acc = halt_acc + frac * 0.5 * (out_a.halt_kl_loss + out_b.halt_kl_loss)
+                        eff_acc += frac * 0.5 * (float(out_a.effective_loops.item()) + float(out_b.effective_loops.item()))
+                    else:
+                        fh_g, mh_g, jp_g = out_a.hidden, out_a.mid_hidden, out_a.jepa_pred
+                        halt_acc = halt_acc + frac * out_a.halt_kl_loss
+                        eff_acc += frac * float(out_a.effective_loops.item())
+
+                    for local_i, orig_i in enumerate(idxs):
+                        final_parts[orig_i] = fh_g[local_i]
+                        mid_parts[orig_i] = mh_g[local_i]
+                        jepa_parts[orig_i] = jp_g[local_i]
+                        bus_tok_parts[orig_i] = bt_g[local_i]
+                        sym_parts[orig_i] = sym_g[local_i]
+
+                final_hidden = torch.stack(final_parts, dim=0)
+                mid_hidden = torch.stack(mid_parts, dim=0)
+                jepa_pred = torch.stack(jepa_parts, dim=0)
+                bus_tokens = torch.stack(bus_tok_parts, dim=0)
+                emergent_symbols = torch.stack(sym_parts, dim=0)
+                bus_commit_loss = commit_acc
+                halt_kl = halt_acc
+                eff_loops = eff_acc
+
+            mean_probs = route_weights.mean(dim=0)
             with torch.no_grad():
                 for idx, c in enumerate(self.cells):
                     c.usage_ema.mul_(0.95).add_(0.05 * float(mean_probs[idx].item()))
@@ -332,6 +454,8 @@ class EvoOrganism(nn.Module):
             with torch.no_grad():
                 jepa_target = self.target_vision_encoder(next_images).mean(dim=1)
 
+        # Motor Coda translates converged cellular thought into fluent language logits!
+        final_hidden = self._run_shell_blocks(self.coda, final_hidden, attn_mask)
         logits = F.linear(self.final_norm(final_hidden[:, n_vis:, :]), self.token_emb.weight)
         mid_logits = F.linear(self.final_norm(mid_hidden[:, n_vis:, :]), self.token_emb.weight)
 
@@ -367,10 +491,38 @@ class EvoOrganism(nn.Module):
         x = base_txt + self.engram_ram(input_ids, base_txt)
         causal_mask = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
 
+        x = self._run_shell_blocks(self.prelude, x, causal_mask)
         out = self.cells[0](x, num_visual_tokens=1, loops=loops, attn_mask=causal_mask, record_trace=False)
-        logits = F.linear(self.final_norm(out.hidden), self.token_emb.weight)
+        final_h = self._run_shell_blocks(self.coda, out.hidden, causal_mask)
+        logits = F.linear(self.final_norm(final_h), self.token_emb.weight)
         mid_logits = F.linear(self.final_norm(out.mid_hidden), self.token_emb.weight)
         return logits, mid_logits, out.halt_kl_loss, out.effective_loops
+
+    def compute_response_log_probs(
+        self,
+        images: torch.Tensor,
+        full_ids: torch.Tensor,
+        prompt_lens: torch.Tensor,
+        pad_id: int,
+        loops: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute mean per-token log-probability and entropy over generated response tokens (for Darwinian GRPO)."""
+        inp = full_ids[:, :-1]
+        tgt = full_ids[:, 1:]
+        out = self.forward(images=images, input_ids=inp, loops=loops, prompt_lens=prompt_lens)
+        log_p = F.log_softmax(out.logits.float(), dim=-1)
+        tok_lp = log_p.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)  # (B, L-1)
+
+        bsz, seq_m1 = tgt.shape
+        pos = torch.arange(seq_m1, device=tgt.device).unsqueeze(0)
+        start = (prompt_lens.to(tgt.device).long() - 1).clamp(min=0).unsqueeze(1)
+        resp_mask = ((pos >= start) & (tgt != pad_id)).float()  # (B, L-1)
+
+        seq_lp = (tok_lp * resp_mask).sum(dim=1) / resp_mask.sum(dim=1).clamp(min=1.0)
+        probs = log_p.exp()
+        tok_ent = -(probs * log_p).sum(dim=-1)
+        mean_ent = (tok_ent * resp_mask).sum() / resp_mask.sum().clamp(min=1.0)
+        return seq_lp, mean_ent
 
     @torch.no_grad()
     def generate_text_continuation(
@@ -669,6 +821,7 @@ class EvoOrganism(nn.Module):
         temperature: Optional[float] = 0.0,
         top_p: float = 0.90,
         stream_callback: Optional[Callable[[str, object], None]] = None,
+        include_broca: bool = True,
     ) -> Dict[str, object]:
         """Fast autoregressive generation with cached visual tokens, Top-p sampling & live streaming callbacks."""
         self.eval()
@@ -844,7 +997,11 @@ class EvoOrganism(nn.Module):
         gen_ids = seq[prompt_len:]
         raw_tagged = tokenizer.decode(gen_ids, skip_special=False)
         thinking, answer = tokenizer.split_reasoning_and_answer(raw_tagged)
-        broca_en = self.translate_fsq_with_broca(last_bus_tokens, tokenizer, max_new_tokens=36, loops=loops, repetition_penalty=repetition_penalty)
+        broca_en = (
+            self.translate_fsq_with_broca(last_bus_tokens, tokenizer, max_new_tokens=36, loops=loops, repetition_penalty=repetition_penalty)
+            if include_broca
+            else ""
+        )
         emergent_info = (
             self.fsq_bus.render_utterance(last_symbols or [])
             if hasattr(self.fsq_bus, "render_utterance")
@@ -853,6 +1010,7 @@ class EvoOrganism(nn.Module):
 
         return {
             "raw": raw_tagged,
+            "gen_ids": gen_ids,
             "thinking": thinking,
             "answer": answer,
             "fsq_symbols": last_symbols or [],
@@ -877,6 +1035,7 @@ class EvoOrganism(nn.Module):
         memory_hint: str = "",
         max_new_tokens: int = 64,
         loops: Optional[int] = None,
+        include_broca: bool = True,
     ) -> Dict[str, object]:
         """
         2-Pass Self-Reflection:
@@ -886,7 +1045,9 @@ class EvoOrganism(nn.Module):
                   to self-correct!
         """
         pass1_prompt = f"<MEM>{memory_hint}</MEM>{base_prompt}" if memory_hint else base_prompt
-        gen1 = self.generate_with_reasoning(image, pass1_prompt, tokenizer, max_new_tokens=max_new_tokens, loops=loops)
+        gen1 = self.generate_with_reasoning(
+            image, pass1_prompt, tokenizer, max_new_tokens=max_new_tokens, loops=loops, include_broca=include_broca
+        )
         ok1, note1 = verify_fn(str(gen1["answer"]))
         if ok1:
             return {
@@ -918,6 +1079,7 @@ class EvoOrganism(nn.Module):
             max_new_tokens=max_new_tokens,
             loops=deeper_loops,
             forced_cell_idx=neighbor_idx,
+            include_broca=include_broca,
         )
         ok2, note2 = verify_fn(str(gen2["answer"]))
         return {

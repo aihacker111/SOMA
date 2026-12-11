@@ -1,19 +1,27 @@
-# SOMA v0.3 Default Configuration
+# SOMA v1.0 Optimal Artificial Life Configuration (<= 5M Hard Cap!)
+#   - d_model=192 + GQA (6Q/2KV) + 1L Sensory Prelude + 1L Motor Coda + 2L LoopedCell
+#   - Starts at 1 cell (~1.99M) -> self-evolves to 5 specialist cells (~4.98M <= 5,000,000!)
+#   - 16 loops x 2 blocks + Prelude + Coda = 34 effective layers (or 24 loops = 50 layers!)
 model:
-  d_model: 128
-  n_heads: 4
-  mlp_hidden: 192
+  d_model: 192
+  n_heads: 6
+  n_kv_heads: 2
+  mlp_hidden: 256
   n_blocks_per_cell: 2
+  prelude_layers: 1
+  coda_layers: 1
+  engram_buckets: 3584
+  engram_dim: 32
   jepa_hidden: 160
   vocab_size: 128
-  max_seq_len: 128         # Room for <MEM>/<ERR> + <THINK>...</THINK><ANS>...</ANS>
+  max_seq_len: 384         # Full room for <MEM>/<CALC> + <THINK>...</THINK><ANS>...</ANS> (0 extra params!)
   image_size: 32
   image_channels: 3
-  default_loops: 6
+  default_loops: 16
   max_loops: 64
-  max_cells: 10            # Hard cap: 10 cells (<= 5M params)
+  max_cells: 5             # Optimal 5 specialist cells (Language, Math, Proof, Science, CS) <= 5M params!
   top_k_cells: 2
-  fsq_levels: [4, 4, 4]    # 64 emergent inter-cellular symbols
+  fsq_levels: [4, 4, 4]
   msg_len: 4
 
 evolution:
@@ -30,6 +38,8 @@ evolution:
   halt_kl_weight: 0.05
   load_balance_weight: 0.02
   sleep_replay_steps: 4
+  grpo_steps: 0
+  grpo_group_size: 4
   use_native_lean: false
 
 runtime:
