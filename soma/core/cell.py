@@ -346,7 +346,9 @@ class LoopedCell(nn.Module):
         halt_kl = self._pondernet_kl(halt_dist)
 
         gate = self.out_gate.view(1, 1, -1)
-        out_hidden = x_in + gate * (acc_h - x_in)
+        # Use the final converged deep-loop state `h` directly (Huginn-style) so truncated BPTT
+        # never dilutes the refined loop-50 output with detached shallow early loops!
+        out_hidden = x_in + gate * (h - x_in)
         mid_out_hidden = x_in + gate * (mid_h - x_in)
 
         vis_summary = out_hidden[:, :num_visual_tokens, :].mean(dim=1)
