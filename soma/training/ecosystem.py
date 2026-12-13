@@ -45,6 +45,7 @@ from soma.training.baldwin_e3 import (
     crossover_plasticity_genome,
     mutate_plasticity_genome,
     run_be3_lifetime_adaptation,
+    run_be3_tissue_adaptation,
 )
 
 
@@ -127,6 +128,58 @@ SOLAR_PLANETS: Tuple[PlanetSpec, ...] = (
         color_hex="#4f46e5", accent_hex="#c084fc",
         math_pools=("numina_math", "hendrycks_math", "gsm8k"),
         pot_templates=("linear_eq", "system_2x2", "geometry_area", "fractions_work", "combinatorics_mod"),
+        is_adversarial=True,
+    ),
+)
+
+LANGUAGE_SOLAR_PLANETS: Tuple[PlanetSpec, ...] = (
+    PlanetSpec(
+        index=0, planet_name="Mercury", domain_id="casual_dialogue",
+        title="Casual Dialogue & Greetings", subtitle="Natural everyday chat (DailyDialog + EverydayChat)",
+        epoch="language", orbit_radius=9.5, radius=1.05, orbit_speed=0.72,
+        color_hex="#94a3b8", accent_hex="#38bdf8",
+    ),
+    PlanetSpec(
+        index=1, planet_name="Venus", domain_id="empathy_tone",
+        title="Empathy & Social Tone", subtitle="Warm emotional intelligence (Empathetic + OASST2)",
+        epoch="language", orbit_radius=13.5, radius=1.35, orbit_speed=0.56,
+        color_hex="#f59e0b", accent_hex="#fde68a",
+    ),
+    PlanetSpec(
+        index=2, planet_name="Earth", domain_id="instruction_follow",
+        title="Instruction Following", subtitle="Clear helpful answers (NoRobots + SmolTalk)",
+        epoch="language", orbit_radius=18.2, radius=1.55, orbit_speed=0.45,
+        color_hex="#2563eb", accent_hex="#34d399",
+    ),
+    PlanetSpec(
+        index=3, planet_name="Mars", domain_id="deep_explanation",
+        title="Deep Structured Explanations", subtitle="Multi-sentence clarity (Dolly15k + OASST2)",
+        epoch="language", orbit_radius=23.2, radius=1.30, orbit_speed=0.37,
+        color_hex="#ef4444", accent_hex="#fb923c",
+    ),
+    PlanetSpec(
+        index=4, planet_name="Jupiter", domain_id="science_knowledge",
+        title="Science & Factual QA", subtitle="Concise scientific reasoning (SciQ-AllenAI)",
+        epoch="language", orbit_radius=29.5, radius=2.35, orbit_speed=0.28,
+        color_hex="#d97706", accent_hex="#fed7aa",
+    ),
+    PlanetSpec(
+        index=5, planet_name="Saturn", domain_id="mem_grounding",
+        title="<MEM> Grounding & Recall", subtitle="Faithful reading from external 0-param memory",
+        epoch="language", orbit_radius=36.8, radius=2.00, orbit_speed=0.22,
+        color_hex="#eab308", accent_hex="#fef08a", has_rings=True,
+    ),
+    PlanetSpec(
+        index=6, planet_name="Uranus", domain_id="raft_immunity",
+        title="RAFT Immunity & Typo Fix", subtitle="Rejecting distracting <MEM> + neural typo repair",
+        epoch="language", orbit_radius=43.8, radius=1.65, orbit_speed=0.17,
+        color_hex="#06b6d4", accent_hex="#a5f3fc",
+    ),
+    PlanetSpec(
+        index=7, planet_name="Neptune", domain_id="verbal_reasoning",
+        title="Verbal Reasoning Crucible", subtitle="Multi-step verbal logic & language counterexamples",
+        epoch="language", orbit_radius=50.5, radius=1.62, orbit_speed=0.13,
+        color_hex="#4f46e5", accent_hex="#c084fc",
         is_adversarial=True,
     ),
 )
@@ -271,6 +324,7 @@ class ProofGuidedEcosystem:
         evo_mode: str = "be3",
         es_pairs: int = 8,
         be3_steps: Optional[int] = None,
+        domain: str = "lang_math",
         resume_ecosystem_dir: Optional[Path] = None,
         seed: int = 42,
     ) -> None:
@@ -280,6 +334,9 @@ class ProofGuidedEcosystem:
         self.runtime = runtime
         self.run_dir = run_dir
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.domain: str = "language" if str(domain or "lang_math").strip().lower() in {"language", "lang", "language_only"} else "lang_math"
+        self.planets: Tuple[PlanetSpec, ...] = LANGUAGE_SOLAR_PLANETS if self.domain == "language" else SOLAR_PLANETS
+        self._tissue_mode: bool = getattr(self.organism, "nca_tissue", None) is not None
         self.num_slots = max(4, min(int(num_slots), 24))
         self.loops = loops if loops is not None else self.organism.default_loops
         self.batch_size = max(2, int(batch_size))
@@ -300,13 +357,19 @@ class ProofGuidedEcosystem:
         self.last_be3_reward: float = 0.0
         self.last_be3_loops_credited: float = float(self.loops)
 
-        # Ensure organism has a dedicated live evaluation worker slot (cells[1]) alongside Mother Cell 0
-        self.base_mother_state = _clone_state_cpu(self.organism.cells[0])
-        if self.organism.num_cells < 2:
-            worker = copy.deepcopy(self.organism.cells[0])
-            worker.specialty = "eco_worker"
-            self.organism.cells.append(worker)
-        self._worker_idx = 1
+        # In NCA Tissue mode, each slot evolves the entire K-cell `nca_tissue` while Mother Cell 0 stays frozen-safe!
+        # In Classic Colony mode, each slot evolves a `LoopedCell` mounted into worker slot `cells[1]`.
+        if self._tissue_mode:
+            assert self.organism.nca_tissue is not None
+            self.base_mother_state = _clone_state_cpu(self.organism.nca_tissue)
+            self._worker_idx = 0
+        else:
+            self.base_mother_state = _clone_state_cpu(self.organism.cells[0])
+            if self.organism.num_cells < 2:
+                worker = copy.deepcopy(self.organism.cells[0])
+                worker.specialty = "eco_worker"
+                self.organism.cells.append(worker)
+            self._worker_idx = 1
 
         self.generation: int = 0
         self.next_monster_id: int = 1
@@ -341,7 +404,7 @@ class ProofGuidedEcosystem:
                 "champion_score": 0.0,
                 "counterexamples_queued": 0,
             }
-            for p in SOLAR_PLANETS
+            for p in self.planets
         }
         self.fitness_history: List[Dict[str, Any]] = []
         self.recent_events: List[Dict[str, Any]] = []
@@ -435,11 +498,16 @@ class ProofGuidedEcosystem:
             restored.append(MonsterSlot(**sd_clean))
         self.slots = restored
         self.num_slots = len(self.slots)
-        # Sync Root Slot 0 back into live GPU Mother Cell 0!
+        # Sync Root Slot 0 back into live GPU module!
         if self.slots:
-            self.organism.cells[0].load_state_dict(
-                {k: v.to(self.runtime.device) for k, v in self.slots[0].cell_state_cpu.items()}, strict=True
-            )
+            if self._tissue_mode and self.organism.nca_tissue is not None:
+                self.organism.nca_tissue.load_state_dict(
+                    {k: v.to(self.runtime.device) for k, v in self.slots[0].cell_state_cpu.items()}, strict=True
+                )
+            else:
+                self.organism.cells[0].load_state_dict(
+                    {k: v.to(self.runtime.device) for k, v in self.slots[0].cell_state_cpu.items()}, strict=True
+                )
         print(
             f"[SOMA v3.2 Ecosystem] Resumed Gen {self.generation} (mode={self.evo_mode} | {self.num_slots} slots | "
             f"born={self.total_born} died={self.total_died}) from {ckpt_file.resolve()}",
@@ -460,22 +528,34 @@ class ProofGuidedEcosystem:
         return ev
 
     def _init_population(self) -> None:
-        """Seed the K fixed slots across all 8 planets starting from the Base Organism cells."""
+        """Seed the K fixed slots across all 8 planets starting from the Base Organism cells (or NCA Tissue!)."""
         existing_n = self.organism.num_cells
         for slot_id in range(self.num_slots):
-            planet_idx = slot_id % len(SOLAR_PLANETS)
-            p_spec = SOLAR_PLANETS[planet_idx]
-            src_cell = self.organism.cells[min(slot_id, existing_n - 1)]
-            tmp_cell = copy.deepcopy(src_cell).cpu()
+            planet_idx = slot_id % len(self.planets)
+            p_spec = self.planets[planet_idx]
             is_root = slot_id == 0
-            if not is_root:
-                with torch.no_grad():
-                    for p in tmp_cell.parameters():
-                        if p.dim() >= 2:
-                            p.add_(torch.randn_like(p) * (self.mutation_std * 1.4))
-                mutate_cell_genome(tmp_cell, rng_std=0.14)
-            dna = tmp_cell.temperament_dna.detach().float().cpu().tolist()
-            _, arch = describe_temperament(dna)
+            if self._tissue_mode and self.organism.nca_tissue is not None:
+                tmp_mod = copy.deepcopy(self.organism.nca_tissue).cpu()
+                if not is_root:
+                    with torch.no_grad():
+                        for p in tmp_mod.parameters():
+                            if p.dim() >= 2:
+                                p.add_(torch.randn_like(p) * (self.mutation_std * 1.1))
+                dna = [round(max(0.15, min(0.95, 0.55 + self.rng.uniform(-0.22, 0.22))), 3) for _ in range(4)]
+                _, arch = describe_temperament(dna)
+                init_state = _clone_state_cpu(tmp_mod)
+            else:
+                src_cell = self.organism.cells[min(slot_id, existing_n - 1)]
+                tmp_cell = copy.deepcopy(src_cell).cpu()
+                if not is_root:
+                    with torch.no_grad():
+                        for p in tmp_cell.parameters():
+                            if p.dim() >= 2:
+                                p.add_(torch.randn_like(p) * (self.mutation_std * 1.4))
+                    mutate_cell_genome(tmp_cell, rng_std=0.14)
+                dna = tmp_cell.temperament_dna.detach().float().cpu().tolist()
+                _, arch = describe_temperament(dna)
+                init_state = _clone_state_cpu(tmp_cell)
             mid = self.next_monster_id
             self.next_monster_id += 1
             self.total_born += 1
@@ -489,7 +569,6 @@ class ProofGuidedEcosystem:
             ).clamped()
             if not is_root:
                 pg_init = mutate_plasticity_genome(pg_init, self.rng, scale=0.14)
-            init_state = _clone_state_cpu(tmp_cell)
             slot = MonsterSlot(
                 slot_id=slot_id,
                 monster_id=mid,
@@ -512,14 +591,19 @@ class ProofGuidedEcosystem:
                 slot_id=slot_id,
                 monster_id=mid,
                 planet_idx=slot.planet_idx,
-                planet_name=SOLAR_PLANETS[slot.planet_idx].planet_name,
+                planet_name=self.planets[slot.planet_idx].planet_name,
                 archetype=arch,
                 parents=[],
-                note="Genesis seed from Base Organism",
+                note="Genesis seed from Base Organism" + (" (NCA Tissue)" if self._tissue_mode else ""),
             )
 
-    def _mount_slot(self, slot: MonsterSlot) -> int:
-        """Mount a monster slot's CPU weights into the live GPU worker cell (~0.2ms!)."""
+    def _mount_slot(self, slot: MonsterSlot) -> Optional[int]:
+        """Mount a monster slot's CPU weights into the live GPU worker cell or NCA Tissue (~0.2ms!)."""
+        if self._tissue_mode and self.organism.nca_tissue is not None:
+            self.organism.nca_tissue.load_state_dict(
+                {k: v.to(self.runtime.device) for k, v in slot.cell_state_cpu.items()}, strict=True
+            )
+            return None  # `forced_cell_idx=None` dispatches through the full K-cell NCA Tissue!
         if slot.is_root:
             self.organism.cells[0].load_state_dict(
                 {k: v.to(self.runtime.device) for k, v in slot.cell_state_cpu.items()}, strict=True
@@ -532,7 +616,7 @@ class ProofGuidedEcosystem:
 
     def _sample_planet_task(self, planet_idx: int) -> Tuple[ScientificSample, str]:
         """Draw a specialized task belonging to Planet `planet_idx` (including Neptune counterexamples!)."""
-        p = SOLAR_PLANETS[planet_idx]
+        p = self.planets[planet_idx]
         hub = self.universe.real_hub
 
         # Planet 8 (Neptune): Prioritize REAL Counterexamples caught earlier by Proof Guide!
@@ -541,7 +625,8 @@ class ProofGuidedEcosystem:
             return ce_sample, ce_hint
 
         if p.epoch == "language":
-            return self.universe.sample_one("language", self.rng), ""
+            lang_niche = p.domain_id if self.domain == "language" else None
+            return self.universe.sample_one("language", self.rng, niche=lang_niche), ""
 
         # Specialized Math Planets: pull from that planet's exact real math pools or PoT axiom families!
         if hub is not None:
@@ -587,7 +672,7 @@ class ProofGuidedEcosystem:
     ) -> Dict[str, Any]:
         """Evaluate a monster slot with First-Principles Formal Proof Guide + Isomorphic Anti-Memorization Test."""
         cell_idx = self._mount_slot(slot)
-        p = SOLAR_PLANETS[planet_idx]
+        p = self.planets[planet_idx]
         self.organism.eval()
 
         proof_scores: List[float] = []
@@ -704,6 +789,7 @@ class ProofGuidedEcosystem:
 
         # Measure exact cross-entropy fitness on scaled planet validation batch (uses configurable batch_size!)
         eval_bsz = max(2, min(self.batch_size, 16))
+        lang_niche = p.domain_id if (self.domain == "language" and p.epoch == "language") else None
         vb = self.universe.sample_batch(
             epoch=p.epoch,
             batch_size=eval_bsz,
@@ -711,6 +797,7 @@ class ProofGuidedEcosystem:
             max_seq_len=min(self.organism.max_seq_len, 256),
             rng=self.rng,
             latent_steps=int(getattr(self.organism, "train_latent_steps", 0)),
+            niche=lang_niche,
         )
         with autocast_context(self.runtime):
             vo = self.organism(
@@ -755,7 +842,7 @@ class ProofGuidedEcosystem:
         full = (p_ids + r_ids)[:max_len]
         return torch.tensor([full], dtype=torch.long, device=self.runtime.device), len(p_ids)
 
-    def _seq_response_logprob(self, img: torch.Tensor, full_ids: torch.Tensor, p_len: int, cell_idx: int) -> torch.Tensor:
+    def _seq_response_logprob(self, img: torch.Tensor, full_ids: torch.Tensor, p_len: int, cell_idx: Optional[int]) -> torch.Tensor:
         inp = full_ids[:, :-1]
         tgt = full_ids[:, 1:]
         out = self.organism(
@@ -785,10 +872,15 @@ class ProofGuidedEcosystem:
           - Optimizes exact DPO loss `-log sigmoid(beta * ((log pi(y_w) - log pi_ref(y_w)) - (log pi(y_l) - log pi_ref(y_l))))`
             stabilized with First-Principles gold NLL (`+0.35 * NLL(y_w)`) and targeted Counterexample correction!
         """
-        worker = self.organism.cells[self._worker_idx]
+        if self._tissue_mode and self.organism.nca_tissue is not None:
+            worker: nn.Module = self.organism.nca_tissue
+            eval_cidx: Optional[int] = None
+        else:
+            worker = self.organism.cells[self._worker_idx]
+            eval_cidx = self._worker_idx
         worker.load_state_dict({k: v.to(self.runtime.device) for k, v in cell_state.items()}, strict=True)
 
-        # Freeze everything except worker cell!
+        # Freeze everything except worker cell (or NCA tissue)!
         prev_reqs = [(p, p.requires_grad) for p in self.organism.parameters()]
         for p, _ in prev_reqs:
             p.requires_grad_(False)
@@ -808,12 +900,14 @@ class ProofGuidedEcosystem:
                     w_ids, p_len = self._encode_prompt_and_response(samp.prompt, win_txt, max_len)
                     l_ids, _ = self._encode_prompt_and_response(samp.prompt, lose_txt, max_len)
                     if w_ids.shape[1] >= 4 and l_ids.shape[1] >= 4:
-                        ref_w = float(self._seq_response_logprob(samp.image, w_ids, p_len, self._worker_idx).item())
-                        ref_l = float(self._seq_response_logprob(samp.image, l_ids, p_len, self._worker_idx).item())
+                        ref_w = float(self._seq_response_logprob(samp.image, w_ids, p_len, eval_cidx).item())
+                        ref_l = float(self._seq_response_logprob(samp.image, l_ids, p_len, eval_cidx).item())
                         ref_cache.append((samp, w_ids, p_len, l_ids, p_len, ref_w, ref_l))
 
             self.organism.train()
-            p_epoch = SOLAR_PLANETS[planet_idx].epoch
+            p_spec = self.planets[planet_idx]
+            p_epoch = p_spec.epoch
+            p_niche = p_spec.domain_id if (self.domain == "language" and p_epoch == "language") else None
             for step_i in range(max(1, steps)):
                 opt.zero_grad(set_to_none=True)
                 loss_acc = torch.zeros((), device=self.runtime.device)
@@ -823,8 +917,8 @@ class ProofGuidedEcosystem:
                 if ref_cache:
                     samp, w_ids, p_len, l_ids, _, ref_w, ref_l = ref_cache[step_i % len(ref_cache)]
                     with autocast_context(self.runtime):
-                        pi_w = self._seq_response_logprob(samp.image, w_ids, p_len, self._worker_idx)
-                        pi_l = self._seq_response_logprob(samp.image, l_ids, p_len, self._worker_idx)
+                        pi_w = self._seq_response_logprob(samp.image, w_ids, p_len, eval_cidx)
+                        pi_l = self._seq_response_logprob(samp.image, l_ids, p_len, eval_cidx)
                         margin = self.dpo_beta * ((pi_w - ref_w) - (pi_l - ref_l))
                         dpo_loss = -F.logsigmoid(margin) - 0.35 * pi_w
                     loss_acc = loss_acc + dpo_loss
@@ -837,7 +931,7 @@ class ProofGuidedEcosystem:
                     ce_ids, ce_plen = self._encode_prompt_and_response(ce_prompt, ce_samp.full_target, max_len)
                     if ce_ids.shape[1] >= 4:
                         with autocast_context(self.runtime):
-                            ce_lp = self._seq_response_logprob(ce_samp.image, ce_ids, ce_plen, self._worker_idx)
+                            ce_lp = self._seq_response_logprob(ce_samp.image, ce_ids, ce_plen, eval_cidx)
                         loss_acc = loss_acc + (-ce_lp)
                         terms += 1
 
@@ -849,13 +943,14 @@ class ProofGuidedEcosystem:
                     max_seq_len=max_len,
                     rng=self.rng,
                     latent_steps=int(getattr(self.organism, "train_latent_steps", 0)),
+                    niche=p_niche,
                 )
                 with autocast_context(self.runtime):
                     out = self.organism(
                         tb["images"].to(self.runtime.device),
                         tb["input_ids"].to(self.runtime.device),
                         loops=self.loops,
-                        forced_cell_idx=self._worker_idx,
+                        forced_cell_idx=eval_cidx,
                         prompt_lens=tb["prompt_lens"].to(self.runtime.device),
                     )
                     lm = F.cross_entropy(
@@ -911,12 +1006,12 @@ class ProofGuidedEcosystem:
                     note=f"GOD applied {delta:+.2f} ATP to Monster #{s.monster_id}",
                 )
             elif action == "migrate" and isinstance(slot_id, int) and 0 <= slot_id < len(self.slots):
-                dst = int(cmd.get("planet_idx", (self.slots[slot_id].planet_idx + 1) % len(SOLAR_PLANETS))) % len(SOLAR_PLANETS)
+                dst = int(cmd.get("planet_idx", (self.slots[slot_id].planet_idx + 1) % len(self.planets))) % len(self.planets)
                 s = self.slots[slot_id]
                 if not s.is_root and s.planet_idx != dst:
                     src_p = s.planet_idx
                     s.planet_idx = dst
-                    s.specialty = SOLAR_PLANETS[dst].domain_id
+                    s.specialty = self.planets[dst].domain_id
                     self.total_migrations += 1
                     self._emit_event(
                         "migration",
@@ -924,7 +1019,7 @@ class ProofGuidedEcosystem:
                         monster_id=s.monster_id,
                         from_planet=src_p,
                         to_planet=dst,
-                        note=f"GOD migrated Monster #{s.monster_id}: {SOLAR_PLANETS[src_p].planet_name} -> {SOLAR_PLANETS[dst].planet_name}",
+                        note=f"GOD migrated Monster #{s.monster_id}: {self.planets[src_p].planet_name} -> {self.planets[dst].planet_name}",
                     )
 
     def _update_planet_metrics(self, slot: MonsterSlot, ev: Dict[str, Any]) -> None:
@@ -963,7 +1058,9 @@ class ProofGuidedEcosystem:
             "mean_baldwin_beta": round(mean_beta, 4),
             "last_be3_reward": round(self.last_be3_reward, 4),
             "loops_credited": round(self.last_be3_loops_credited, 1),
-            "num_planets": len(SOLAR_PLANETS),
+            "num_planets": len(self.planets),
+            "domain": self.domain,
+            "nca_tissue_mode": self._tissue_mode,
             "num_slots": self.num_slots,
             "total_born": self.total_born,
             "total_died": self.total_died,
@@ -983,7 +1080,7 @@ class ProofGuidedEcosystem:
                 "atp_energy": self.slots[0].atp_energy if self.slots else 1.0,
                 "living_utterance": self.slots[0].living_utterance if self.slots else "",
             },
-            "planets": [self.planet_stats[i] for i in range(len(SOLAR_PLANETS))],
+            "planets": [self.planet_stats[i] for i in range(len(self.planets))],
             "slots": [s.to_public_dict() for s in self.slots],
             "fitness_history": self.fitness_history[-80:],
             "recent_events": self.recent_events[-40:],
@@ -1052,7 +1149,7 @@ class ProofGuidedEcosystem:
 
         for idx in eval_idxs:
             slot = self.slots[idx]
-            p_ep = SOLAR_PLANETS[slot.planet_idx].epoch
+            p_ep = self.planets[slot.planet_idx].epoch
             ev = self._evaluate_slot_on_planet(
                 slot,
                 planet_idx=slot.planet_idx,
@@ -1064,7 +1161,7 @@ class ProofGuidedEcosystem:
             slot.first_principles_score = ev["first_principles_score"]
             slot.isomorphic_score = ev["isomorphic_score"]
             slot.fitness_ema = round(0.65 * slot.fitness_ema + 0.35 * ev["combined_fitness"], 4)
-            p_dom = SOLAR_PLANETS[slot.planet_idx].domain_id
+            p_dom = self.planets[slot.planet_idx].domain_id
             slot.planet_scores[p_dom] = max(slot.planet_scores.get(p_dom, 0.0), ev["combined_fitness"])
             slot.last_thinking = ev["last_thinking"]
             slot.last_answer = ev["last_answer"]
@@ -1083,7 +1180,7 @@ class ProofGuidedEcosystem:
             dpo_by_epoch.setdefault(p_ep, []).extend(ev["dpo_pairs"])
             for ce_samp, ce_hint in ev["counterexamples"]:
                 ce_by_epoch.setdefault(p_ep, []).append((ce_samp, ce_hint))
-                if p_ep == "math":
+                if p_ep == "math" or self.domain == "language":
                     self.neptune_counterexamples.append((ce_samp, ce_hint))
                     self.neptune_counterexamples = self.neptune_counterexamples[-64:]
                 self.total_counterexamples += 1
@@ -1094,7 +1191,7 @@ class ProofGuidedEcosystem:
                     from_planet=slot.planet_idx,
                     to_planet=7,
                     hint=ce_hint[:96],
-                    note=f"Proof Guide sent counterexample from {SOLAR_PLANETS[slot.planet_idx].planet_name} -> Neptune",
+                    note=f"Proof Guide sent counterexample from {self.planets[slot.planet_idx].planet_name} -> Neptune",
                 )
 
         # 3. Sexual Crossover (Baldwinian Assimilation or TIES) + Lifetime Adaptation (100% Backprop-Free B-E3 / Hybrid / DPO)!
@@ -1104,11 +1201,12 @@ class ProofGuidedEcosystem:
         diff_planet = [s for s in ranked[1:] if s.planet_idx != parent_a.planet_idx]
         parent_b = diff_planet[0] if diff_planet else ranked[min(1, len(ranked) - 1)]
 
-        # Target planet: prefer under-represented math/adversarial planet or parent_b's planet
-        target_planet = parent_b.planet_idx if parent_b.planet_idx != 0 else self.rng.randint(2, len(SOLAR_PLANETS) - 1)
-        target_ep = SOLAR_PLANETS[target_planet].epoch
+        # Target planet: prefer under-represented planet or parent_b's planet
+        target_planet = parent_b.planet_idx if parent_b.planet_idx != 0 else self.rng.randint(1, len(self.planets) - 1)
+        target_ep = self.planets[target_planet].epoch
+        target_niche = self.planets[target_planet].domain_id if (self.domain == "language" and target_ep == "language") else None
         matched_dpo = dpo_by_epoch.get(target_ep) or (dpo_by_epoch["math"] + dpo_by_epoch["language"])
-        matched_ce = ce_by_epoch.get(target_ep) or (self.neptune_counterexamples[-4:] if target_ep == "math" else [])
+        matched_ce = ce_by_epoch.get(target_ep) or (self.neptune_counterexamples[-4:] if (target_ep == "math" or self.domain == "language") else [])
 
         pg_a = PlasticityGenome.from_dict(parent_a.plasticity_dna)
         pg_b = PlasticityGenome.from_dict(parent_b.plasticity_dna)
@@ -1130,25 +1228,45 @@ class ProofGuidedEcosystem:
             )
             eff_be3_steps = self.be3_steps if self.be3_steps is not None else max(1, min(int(dpo_steps), 12))
             pref_tensors = self._build_be3_pref_tensors(matched_dpo, max_len=min(self.organism.max_seq_len, 224), max_pairs=4)
-            # Pillars 1 + 2 + 4: 100% Backprop-Free Three-Factor Eligibility Traces + Low-Rank ES + Sleep Homeostasis!
-            child_state, be3_stats = run_be3_lifetime_adaptation(
-                organism=self.organism,
-                cell_idx=self._worker_idx,
-                cell_state_cpu=innate_state,
-                innate_ref_state=innate_state,
-                pg=child_pg,
-                universe=self.universe,
-                tokenizer=self.tokenizer,
-                runtime=self.runtime,
-                planet_epoch=target_ep,
-                loops=self.loops,
-                steps=eff_be3_steps,
-                num_pairs=self.es_pairs,
-                mini_batch_size=max(2, min(self.batch_size // 8, 6)),
-                pref_tensors=pref_tensors,
-                rng=self.rng,
-                seed=self.seed + self.generation * 101,
-            )
+            # Pillars 1 + 2 + 4: 100% Backprop-Free B-E3 (for NCA Language Tissue OR Classic LoopedCell!)
+            if self._tissue_mode and self.organism.nca_tissue is not None:
+                child_state, be3_stats = run_be3_tissue_adaptation(
+                    organism=self.organism,
+                    tissue_state_cpu=innate_state,
+                    innate_ref_state=innate_state,
+                    pg=child_pg,
+                    universe=self.universe,
+                    tokenizer=self.tokenizer,
+                    runtime=self.runtime,
+                    planet_epoch=target_ep,
+                    planet_niche=target_niche,
+                    loops=self.loops,
+                    steps=eff_be3_steps,
+                    num_pairs=self.es_pairs,
+                    mini_batch_size=max(2, min(self.batch_size // 8, 6)),
+                    pref_tensors=pref_tensors,
+                    rng=self.rng,
+                    seed=self.seed + self.generation * 101,
+                )
+            else:
+                child_state, be3_stats = run_be3_lifetime_adaptation(
+                    organism=self.organism,
+                    cell_idx=self._worker_idx,
+                    cell_state_cpu=innate_state,
+                    innate_ref_state=innate_state,
+                    pg=child_pg,
+                    universe=self.universe,
+                    tokenizer=self.tokenizer,
+                    runtime=self.runtime,
+                    planet_epoch=target_ep,
+                    loops=self.loops,
+                    steps=eff_be3_steps,
+                    num_pairs=self.es_pairs,
+                    mini_batch_size=max(2, min(self.batch_size // 8, 6)),
+                    pref_tensors=pref_tensors,
+                    rng=self.rng,
+                    seed=self.seed + self.generation * 101,
+                )
             self.last_be3_reward = float(be3_stats["mean_reward"])
             self.last_be3_loops_credited = float(be3_stats["loops_credited"])
             dpo_loss = float(-be3_stats["mean_reward"])
@@ -1179,12 +1297,19 @@ class ProofGuidedEcosystem:
         self.total_crossovers += 1
 
         # Mutate offspring's 4D Temperament DNA & morphology cleanly
-        tmp_cell = copy.deepcopy(self.organism.cells[self._worker_idx]).cpu()
-        tmp_cell.load_state_dict(child_state, strict=True)
-        mutate_cell_genome(tmp_cell, rng_std=0.12)
-        child_state = _clone_state_cpu(tmp_cell)
-        child_dna = tmp_cell.temperament_dna.detach().float().cpu().tolist()
-        _, child_arch = describe_temperament(child_dna)
+        if self._tissue_mode:
+            child_dna = [
+                round(max(0.10, min(0.98, 0.58 * a + 0.42 * b + self.rng.gauss(0.0, 0.06))), 3)
+                for a, b in zip(parent_a.temperament_dna, parent_b.temperament_dna)
+            ]
+            _, child_arch = describe_temperament(child_dna)
+        else:
+            tmp_cell = copy.deepcopy(self.organism.cells[self._worker_idx]).cpu()
+            tmp_cell.load_state_dict(child_state, strict=True)
+            mutate_cell_genome(tmp_cell, rng_std=0.12)
+            child_state = _clone_state_cpu(tmp_cell)
+            child_dna = tmp_cell.temperament_dna.detach().float().cpu().tolist()
+            _, child_arch = describe_temperament(child_dna)
 
         # Pick replacement candidate slot (weakest / oldest / starving non-root monster!)
         non_root = [s for s in self.slots if not s.is_root]
@@ -1199,7 +1324,7 @@ class ProofGuidedEcosystem:
             monster_id=newborn_id,
             generation=self.generation,
             planet_idx=target_planet,
-            specialty=SOLAR_PLANETS[target_planet].domain_id,
+            specialty=self.planets[target_planet].domain_id,
             parents=[parent_a.monster_id, parent_b.monster_id],
             cell_state_cpu=child_state,
             innate_state_cpu=innate_state,
@@ -1217,7 +1342,7 @@ class ProofGuidedEcosystem:
         candidate.first_principles_score = c_ev["first_principles_score"]
         candidate.isomorphic_score = c_ev["isomorphic_score"]
         candidate.fitness_ema = c_ev["combined_fitness"]
-        candidate.planet_scores[SOLAR_PLANETS[target_planet].domain_id] = c_ev["combined_fitness"]
+        candidate.planet_scores[self.planets[target_planet].domain_id] = c_ev["combined_fitness"]
         candidate.last_thinking = c_ev["last_thinking"]
         candidate.last_answer = c_ev["last_answer"]
         candidate.last_diagnosis = c_ev["last_diagnosis"]
@@ -1237,7 +1362,7 @@ class ProofGuidedEcosystem:
                 slot_id=victim.slot_id,
                 monster_id=victim.monster_id,
                 planet_idx=victim.planet_idx,
-                planet_name=SOLAR_PLANETS[victim.planet_idx].planet_name,
+                planet_name=self.planets[victim.planet_idx].planet_name,
                 age_gens=victim.age_gens,
                 fitness=victim.fitness_ema,
                 note=f"Monster #{victim.monster_id} replaced in Slot {victim.slot_id} (fit={victim.fitness_ema:.3f} -> {candidate.fitness_ema:.3f})",
@@ -1249,14 +1374,14 @@ class ProofGuidedEcosystem:
                 slot_id=candidate.slot_id,
                 monster_id=candidate.monster_id,
                 planet_idx=candidate.planet_idx,
-                planet_name=SOLAR_PLANETS[candidate.planet_idx].planet_name,
+                planet_name=self.planets[candidate.planet_idx].planet_name,
                 parents=candidate.parents,
                 archetype=candidate.archetype,
                 fitness=candidate.fitness_ema,
                 dpo_loss=dpo_loss,
                 note=(
                     f"Monster #{candidate.monster_id} ({candidate.archetype}) born via #{parent_a.monster_id} x #{parent_b.monster_id} "
-                    f"on {SOLAR_PLANETS[target_planet].planet_name} (fit={candidate.fitness_ema:.3f})"
+                    f"on {self.planets[target_planet].planet_name} (fit={candidate.fitness_ema:.3f})"
                 ),
             )
         else:
@@ -1273,11 +1398,11 @@ class ProofGuidedEcosystem:
         if (self.generation % self.migrate_every == 0) and non_root:
             migrant = max(non_root, key=lambda s: s.fitness_ema + 0.2 * s.temperament_dna[0])
             src_p = migrant.planet_idx
-            # Migrate to a different math/adversarial planet to cross-pollinate First Principles!
-            dst_choices = [i for i in range(1, len(SOLAR_PLANETS)) if i != src_p]
+            # Migrate to a different planet to cross-pollinate First Principles!
+            dst_choices = [i for i in range(1, len(self.planets)) if i != src_p]
             dst_p = self.rng.choice(dst_choices)
             migrant.planet_idx = dst_p
-            migrant.specialty = SOLAR_PLANETS[dst_p].domain_id
+            migrant.specialty = self.planets[dst_p].domain_id
             self.total_migrations += 1
             self._emit_event(
                 "migration",
@@ -1285,9 +1410,9 @@ class ProofGuidedEcosystem:
                 monster_id=migrant.monster_id,
                 from_planet=src_p,
                 to_planet=dst_p,
-                from_name=SOLAR_PLANETS[src_p].planet_name,
-                to_name=SOLAR_PLANETS[dst_p].planet_name,
-                note=f"Monster #{migrant.monster_id} migrated {SOLAR_PLANETS[src_p].planet_name} -> {SOLAR_PLANETS[dst_p].planet_name}",
+                from_name=self.planets[src_p].planet_name,
+                to_name=self.planets[dst_p].planet_name,
+                note=f"Monster #{migrant.monster_id} migrated {self.planets[src_p].planet_name} -> {self.planets[dst_p].planet_name}",
             )
 
         mean_fit = round(sum(s.fitness_ema for s in self.slots) / max(len(self.slots), 1), 4)
@@ -1318,9 +1443,33 @@ class ProofGuidedEcosystem:
 
     def harvest_colony_organism(self) -> EvoOrganism:
         """
-        Harvest Mother Root (Slot 0) + Top (max_cells - 1) diverse Proof-Guided Champions across the 8 planets
-        into a clean, strictly reloadable `EvoOrganism` (<= 5M params, ready for `assimilate`, `chat`, or `benchmark`)!
+        Harvest the strongest evolved organism cleanly (<= 5M params, strictly reloadable!):
+          - In NCA Tissue mode: TIES-merges the top 2 diverse planetary Tissue Champions (preserving Mother Cell 0!)
+            directly into `organism.nca_tissue` (zero extra bloat!).
+          - In Classic Colony mode: harvests Mother Root (Slot 0) + Top (max_cells - 1) diverse planetary Champions
+            and recalibrates the Sparse Router.
         """
+        if self._tissue_mode and self.organism.nca_tissue is not None:
+            ranked_all = sorted(self.slots, key=lambda s: s.fitness_ema, reverse=True)
+            champ_a = ranked_all[0]
+            diff_p = [s for s in ranked_all[1:] if s.planet_idx != champ_a.planet_idx]
+            if diff_p and diff_p[0].fitness_ema >= champ_a.fitness_ema * 0.85:
+                merged = crossover_cell_states(
+                    base_state=self.base_mother_state,
+                    parent_a=champ_a.cell_state_cpu,
+                    parent_b=diff_p[0].cell_state_cpu,
+                    alpha=0.68,
+                    mutation_std=0.0,
+                )
+            else:
+                merged = champ_a.cell_state_cpu
+            self.organism.nca_tissue.load_state_dict(
+                {k: v.to(self.runtime.device) for k, v in merged.items()}, strict=True
+            )
+            save_organism_checkpoint(self.organism, self.run_dir, tokenizer=self.tokenizer, backup=False)
+            self._write_telemetry_snapshot()
+            return self.organism
+
         max_c = self.organism.max_cells
         root_slot = self.slots[0]
         # Select diverse champions across distinct planets first, then top overall fitness
@@ -1377,8 +1526,8 @@ class ProofGuidedEcosystem:
         n_c = self.organism.num_cells
         if n_c <= 1:
             return
-        lang_indices = [i for i, sl in enumerate(chosen_slots) if SOLAR_PLANETS[sl.planet_idx].epoch == "language"] or [0]
-        math_indices = [i for i, sl in enumerate(chosen_slots) if SOLAR_PLANETS[sl.planet_idx].epoch == "math"] or [n_c - 1]
+        lang_indices = [i for i, sl in enumerate(chosen_slots) if self.planets[sl.planet_idx].epoch == "language"] or [0]
+        math_indices = [i for i, sl in enumerate(chosen_slots) if self.planets[sl.planet_idx].epoch == "math"] or [n_c - 1]
 
         lang_tgt = torch.zeros(n_c, device=self.runtime.device, dtype=torch.float32)
         for cid in lang_indices:

@@ -796,3 +796,163 @@ def run_be3_lifetime_adaptation(
         "clamped_layers": sleep_stats["clamped_layers"],
         "refreshed_neurons": sleep_stats["refreshed_neurons"],
     }
+
+
+@torch.no_grad()
+def run_be3_tissue_adaptation(
+    organism: Any,
+    tissue_state_cpu: Dict[str, torch.Tensor],
+    innate_ref_state: Dict[str, torch.Tensor],
+    pg: PlasticityGenome,
+    universe: Any,
+    tokenizer: Any,
+    runtime: RuntimeDevice,
+    planet_epoch: str,
+    planet_niche: Optional[str],
+    loops: int,
+    steps: int = 8,
+    num_pairs: int = 8,
+    mini_batch_size: int = 4,
+    pref_tensors: Optional[List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = None,
+    rng: Optional[random.Random] = None,
+    seed: int = 42,
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
+    """
+    100% Backprop-Free (`torch.no_grad()`) B-E3 Evolution for SOMA v3.3 Two-Scale Equilibrium NCA Tissue!
+      - Evolves ALL K NCA daughter specialization cores, local Laplacian coupling (`perc_proj`),
+        Morphogen DNA, and decentralized Alive Consensus head across ALL `loops` (ZERO BPTT!).
+      - Directly rewards BOTH fluent Language/Preference log-probs AND crisp Equilibrium convergence
+        (`reward = seq_logprob + 0.5 * pref_margin - 0.15 * fixed_point_residual`), selecting tissues
+        with sharp solution attractors without needing implicit differentiation!
+      - Finishes with Pillar 4 Backprop-Free Sleep Homeostasis renormalization.
+    """
+    tissue = getattr(organism, "nca_tissue", None)
+    assert tissue is not None, "run_be3_tissue_adaptation requires organism.nca_tissue != None"
+
+    local_rng = rng if rng is not None else random.Random(seed)
+    dev = runtime.device
+    tissue.load_state_dict({k: v.to(dev) for k, v in tissue_state_cpu.items()}, strict=True)
+    organism.eval()
+
+    params = [(n, p) for n, p in tissue.named_parameters() if p.numel() > 0]
+    max_len = min(int(organism.max_seq_len), 224)
+    lat_steps = int(getattr(organism, "train_latent_steps", 0))
+    eff_steps = max(1, int(steps))
+    n_pairs = max(2, min(int(num_pairs), 16))
+    b_mini = max(2, min(int(mini_batch_size), 6))
+
+    rewards_hist: List[float] = []
+    upd_hist: List[float] = []
+    fp_res_hist: List[float] = []
+
+    def _score_current(imgs_d: torch.Tensor, inps_d: torch.Tensor, tgts_d: torch.Tensor, plens_d: torch.Tensor, p_batch) -> Tuple[float, float]:
+        with autocast_context(runtime):
+            out = organism(imgs_d, inps_d, loops=loops, forced_cell_idx=None, prompt_lens=plens_d)
+        r_seq = float(_batch_sequence_nll_per_candidate(out.logits, tgts_d, 1, int(inps_d.shape[0])).item())
+        fp_r = float(getattr(out, "fixed_point_residual", 0.0))
+        pref_bonus = 0.0
+        if p_batch is not None:
+            p_img, w_inp, w_tgt, p_len, l_inp, l_tgt = p_batch
+            with autocast_context(runtime):
+                ow = organism(p_img.to(dev), w_inp.to(dev), loops=loops, forced_cell_idx=None, prompt_lens=p_len.to(dev))
+                ol = organism(p_img.to(dev), l_inp.to(dev), loops=loops, forced_cell_idx=None, prompt_lens=p_len.to(dev))
+            rw = float(_batch_sequence_nll_per_candidate(ow.logits, w_tgt.to(dev), 1, int(w_inp.shape[0])).item())
+            rl = float(_batch_sequence_nll_per_candidate(ol.logits, l_tgt.to(dev), 1, int(l_inp.shape[0])).item())
+            pref_bonus = 0.50 * max(-3.0, min(3.0, rw - rl))
+        return r_seq + pref_bonus - 0.15 * min(fp_r, 3.0), fp_r
+
+    for st_i in range(eff_steps):
+        tb = universe.sample_batch(
+            epoch=planet_epoch,
+            batch_size=b_mini,
+            tokenizer=tokenizer,
+            max_seq_len=max_len,
+            rng=local_rng,
+            latent_steps=lat_steps,
+            niche=planet_niche,
+        )
+        imgs_d = tb["images"].to(dev)
+        inps_d = tb["input_ids"].to(dev)
+        tgts_d = tb["target_ids"].to(dev)
+        plens_d = tb["prompt_lens"].to(dev)
+        p_batch = pref_tensors[st_i % len(pref_tensors)] if pref_tensors else None
+
+        lr_scale = 0.55 + 0.45 * math.cos(math.pi * st_i / max(eff_steps, 1))
+        sigma = max(0.004, min(0.04, float(pg.noise_sigma) * 0.85))
+        step_seed = seed + st_i * 997 + local_rng.randint(0, 100000)
+
+        # Evaluate P antithetic perturbation pairs (+eps, -eps) with zero gradient graph & zero BF16 drift!
+        center_params = [p.data.clone() for _, p in params]
+        diffs: List[float] = []
+        pair_seeds: List[int] = []
+        r_sum = 0.0
+        fp_sum = 0.0
+        for p_idx in range(n_pairs):
+            p_seed = int(step_seed + p_idx * 7919) & 0x7FFFFFFF
+            pair_seeds.append(p_seed)
+            gen_p = torch.Generator(device=dev)
+            gen_p.manual_seed(p_seed)
+            # Always sample in FP32 so CUDA Philox stream matches reconstruction bit-for-bit across all dtypes!
+            noises = [torch.randn(p.shape, generator=gen_p, device=dev, dtype=torch.float32) for _, p in params]
+
+            for (_, p), c0, eps in zip(params, center_params, noises):
+                p.data.copy_(c0).add_(eps.to(p.dtype), alpha=+sigma)
+            r_pos, fp_pos = _score_current(imgs_d, inps_d, tgts_d, plens_d, p_batch)
+
+            for (_, p), c0, eps in zip(params, center_params, noises):
+                p.data.copy_(c0).add_(eps.to(p.dtype), alpha=-sigma)
+            r_neg, fp_neg = _score_current(imgs_d, inps_d, tgts_d, plens_d, p_batch)
+
+            # Restore bit-exact center with zero floating-point drift
+            for (_, p), c0 in zip(params, center_params):
+                p.data.copy_(c0)
+
+            diffs.append(r_pos - r_neg)
+            r_sum += 0.5 * (r_pos + r_neg)
+            fp_sum += 0.5 * (fp_pos + fp_neg)
+
+        d_t = torch.tensor(diffs, dtype=torch.float32)
+        d_std = float(d_t.std(unbiased=False).item())
+        advs = (d_t / max(d_std, 1e-4)).tolist() if d_std > 1e-6 else [0.0] * n_pairs
+
+        # Reconstruct weighted antithetic direction cleanly (zero memory overhead!)
+        acc_grads = [torch.zeros(p.shape, device=dev, dtype=torch.float32) for _, p in params]
+        for p_seed, adv_v in zip(pair_seeds, advs):
+            if abs(adv_v) < 1e-7:
+                continue
+            gen_p = torch.Generator(device=dev)
+            gen_p.manual_seed(p_seed)
+            for idx_p, (_, p) in enumerate(params):
+                eps = torch.randn(p.shape, generator=gen_p, device=dev, dtype=torch.float32)
+                acc_grads[idx_p].add_(eps, alpha=adv_v / float(n_pairs))
+
+        step_rms: List[float] = []
+        for (name, p), g_acc in zip(params, acc_grads):
+            g_rms = float(g_acc.pow(2).mean().sqrt().item())
+            if g_rms < 1e-8:
+                continue
+            base_lr = pg.lr_mlp if "d_w_" in name else (pg.lr_ctrl if any(t in name for t in ("alive", "morph", "gate", "persona")) else pg.lr_attn)
+            step_dw = (g_acc / g_rms) * (base_lr * lr_scale * 0.18)
+            w_rms = max(float(p.data.float().pow(2).mean().sqrt().item()), 0.02)
+            u_rms = float(step_dw.pow(2).mean().sqrt().item())
+            if u_rms > 0.025 * w_rms:
+                step_dw.mul_((0.025 * w_rms) / u_rms)
+                u_rms = 0.025 * w_rms
+            p.data.add_(step_dw.to(p.dtype))
+            step_rms.append(u_rms)
+
+        rewards_hist.append(r_sum / float(n_pairs))
+        fp_res_hist.append(fp_sum / float(n_pairs))
+        upd_hist.append(sum(step_rms) / max(len(step_rms), 1))
+
+    sleep_stats = apply_sleep_homeostasis(tissue, innate_ref_state)
+    adapted_cpu = {k: v.detach().cpu().clone() for k, v in tissue.state_dict().items()}
+    return adapted_cpu, {
+        "mean_reward": round(sum(rewards_hist) / max(len(rewards_hist), 1), 4),
+        "reward_delta": round((rewards_hist[-1] - rewards_hist[0]) if len(rewards_hist) >= 2 else 0.0, 4),
+        "mean_update_rms": round(sum(upd_hist) / max(len(upd_hist), 1), 6),
+        "mean_fp_residual": round(sum(fp_res_hist) / max(len(fp_res_hist), 1), 4),
+        "loops_credited": float(loops),
+        "clamped_layers": sleep_stats["clamped_layers"],
+        "refreshed_neurons": sleep_stats["refreshed_neurons"],
+    }

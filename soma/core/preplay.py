@@ -77,11 +77,13 @@ def deliberate_with_preplay(
 
     scored: List[Tuple[float, bool, bool, Dict[str, Any]]] = []
     pruned_count = 0
+    seen_think_sigs: set[str] = set()
     for b, a_key in zip(branches, ans_keys):
         think_s = str(b.get("thinking") or "")
         ans_s = str(b.get("answer") or "")
         proc = evaluate_process_steps(think_s, ans_s, epoch=epoch)
         ver_p = float(b.get("verifier_prob", 0.5))
+        fp_res = float(b.get("fixed_point_residual", 0.0))
         cons = (valid_counts[a_key] / float(eff_k)) if a_key else 0.0
 
         verified_pass = False
@@ -89,17 +91,29 @@ def deliberate_with_preplay(
             ok_v, _ = verify_fn(ans_s, think_s)
             verified_pass = bool(ok_v)
 
-        # Thought Apoptosis: branches with crashing <PY>/arithmetic conflicts get heavily pruned!
-        is_pruned = bool(proc["has_conflict"] and not verified_pass)
+        # NCA Niche-Capped Diversity Pruning: detect degenerate repetition loops or duplicate paths
+        words_a = ans_s.lower().split()
+        rep_collapse = (len(words_a) >= 6) and (len(set(words_a)) / float(len(words_a)) < 0.42)
+        think_sig = _normalize_ans_key(think_s[:48] + "|" + ans_s[:48])
+        is_duplicate_niche = bool(think_sig and think_sig in seen_think_sigs)
+        if think_sig:
+            seen_think_sigs.add(think_sig)
+
+        # Thought Apoptosis: branches with crashing <PY>/arithmetic conflicts or repetition collapse get pruned!
+        is_pruned = bool((proc["has_conflict"] or rep_collapse) and not verified_pass)
         if is_pruned:
             pruned_count += 1
 
+        # EqR Attractor Stability Bonus (arXiv:2605.21488): lower fixed-point residual = cleaner attractor!
+        attractor_penalty = 0.25 * min(max(fp_res, 0.0), 2.0)
         score = (
             (2.0 if verified_pass else 0.0)
             + 0.45 * float(proc["process_reward"])
             + 0.35 * ver_p
             + 0.20 * cons
+            - attractor_penalty
             - (0.40 if is_pruned else 0.0)
+            - (0.04 if is_duplicate_niche else 0.0)
         )
         scored.append((score, verified_pass, is_pruned, b))
 
@@ -150,11 +164,15 @@ def deliberate_with_preplay(
         if verify_fn is not None:
             r_ok, _ = verify_fn(r_ans, r_think)
             r_pass = bool(r_ok)
+        r_words = r_ans.lower().split()
+        r_rep = (len(r_words) >= 6) and (len(set(r_words)) / float(len(r_words)) < 0.42)
+        r_fp = float(retry_gen.get("fixed_point_residual", 0.0))
         r_score = (
             (2.0 if r_pass else 0.0)
             + 0.45 * float(r_proc["process_reward"])
             + 0.35 * float(retry_gen.get("verifier_prob", 0.5))
-            - (0.40 if (r_proc["has_conflict"] and not r_pass) else 0.0)
+            - 0.25 * min(max(r_fp, 0.0), 2.0)
+            - (0.40 if ((r_proc["has_conflict"] or r_rep) and not r_pass) else 0.0)
         )
         if r_pass or r_score > best_score:
             winner = retry_gen

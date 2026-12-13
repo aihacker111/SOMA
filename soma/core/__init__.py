@@ -26,6 +26,7 @@ from .genome import (
     mutate_cell_genome,
 )
 from .hnet_sensory import ChunkingPack, HNetByteRouter
+from .nca_tissue import NCALanguageTissue, TissueReplayPool, build_local_tissue_graph
 from .organism import EvoOrganism, OrganismForwardOutput, TextPretrainOutput
 from .preplay import deliberate_with_preplay
 from .surgeon import (
@@ -63,6 +64,7 @@ __all__ = [
     "LoopedTransformerBlock",
     "MetaSurgeonPolicy",
     "MitochondrialPlasmid",
+    "NCALanguageTissue",
     "OrganismForwardOutput",
     "RMSNorm",
     "RawByteCodec",
@@ -71,9 +73,11 @@ __all__ = [
     "SurgeryRecord",
     "SymbolTokenizer",
     "TextPretrainOutput",
+    "TissueReplayPool",
     "VariationalEmpowermentOrgan",
     "autocast_context",
     "build_checkpoint_payload",
+    "build_local_tissue_graph",
     "build_organism_config",
     "deliberate_with_preplay",
     "describe_temperament",

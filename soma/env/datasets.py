@@ -1940,13 +1940,39 @@ class RealDatasetHub:
             source_dataset="Real-Speech-WAV",
         )
 
-    def sample_real_language(self, rng: random.Random):
+    @staticmethod
+    def _build_organic_language_think(user_text: str, assistant_text: str) -> str:
+        """
+        Derive a genuine premise/reasoning trace directly from the dataset pair (ZERO boilerplate like
+        'answer clearly and warmly'!). Short casual single-sentence replies return '' (direct System-1 `<ANS>`),
+        while explanatory or multi-sentence turns extract real key concepts & first-premise structure.
+        """
+        a_s = (assistant_text or "").strip()
+        u_s = (user_text or "").strip()
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", a_s) if s.strip()]
+        has_reasoning_cue = any(
+            cue in a_s.lower()
+            for cue in (" because ", " therefore ", " however ", " first,", " means ", " causes ", " helps ", " step ")
+        )
+        if len(a_s) <= 68 and len(sents) <= 1 and not has_reasoning_cue:
+            return ""
+        _stop = {
+            "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "have",
+            "has", "you", "your", "can", "will", "not", "but", "what", "how", "about", "there",
+        }
+        q_keys = [w for w in re.findall(r"[a-zA-Z0-9']+", u_s.lower()) if len(w) >= 4 and w not in _stop][:4]
+        lead = sents[0][:92] if sents else a_s[:92]
+        if q_keys:
+            return f"topic: {' '.join(q_keys)} -> {lead}"[:120]
+        return f"premise: {lead}"[:120]
+
+    def sample_real_language(self, rng: random.Random, niche: Optional[str] = None):
         from .typo_mutator import mutate_human_typos
         from .universe import ScientificSample
         from soma.memory.mini_rag import MiniRAGTruthStore
 
-        # Balanced conversational pools: keep everyday human dialogue primary (80%) so emotional therapy rows
-        # in EmpatheticDialogues (20%) add warmth without drowning out normal greetings & Q&A!
+        # Partition real open language datasets into genuine functional niches (ZERO hardcoded dialogue scripts!):
+        # Expanded length window (user <= 140, assistant <= 280) preserves rich multi-sentence explanations!
         if not hasattr(self, "_primary_chat_pool"):
             raw_primary = (
                 self.daily_dialog_chat
@@ -1956,10 +1982,21 @@ class RealDatasetHub:
                 + self.oasst2_chat
                 + self.dolly_chat
             )
-            self._primary_chat_pool = [c for c in raw_primary if len(c.user) <= 95 and len(c.assistant) <= 165] or raw_primary
+            self._primary_chat_pool = [c for c in raw_primary if len(c.user) <= 140 and len(c.assistant) <= 280] or raw_primary
+            self._casual_chat_pool = [
+                c for c in (self.daily_dialog_chat + self.everyday_chat) if len(c.user) <= 120 and len(c.assistant) <= 220
+            ] or self._primary_chat_pool
             self._empathy_chat_pool = [
-                c for c in self.empathetic_chat if len(c.user) <= 95 and len(c.assistant) <= 165
+                c for c in self.empathetic_chat if len(c.user) <= 140 and len(c.assistant) <= 260
             ] or self.empathetic_chat
+            self._instruct_chat_pool = [
+                c for c in (self.no_robots_chat + self.smoltalk_chat) if len(c.user) <= 140 and len(c.assistant) <= 280
+            ] or self._primary_chat_pool
+            self._explain_chat_pool = [
+                c
+                for c in (self.dolly_chat + self.oasst2_chat + self.smoltalk_chat + self.no_robots_chat)
+                if 70 <= len(c.assistant) <= 280
+            ] or self._primary_chat_pool
         has_chat = bool(self._primary_chat_pool or self._empathy_chat_pool)
         if not has_chat and not self.sciq:
             return None
@@ -1974,15 +2011,15 @@ class RealDatasetHub:
             ]
 
         lvl = max(0.0, min(1.0, float(getattr(self, "typo_curriculum_level", 0.30))))
-        # Gentle evolutionary typo rate (~10-18% on real multi-word queries only; NEVER mutate short greetings like "hi"!)
         typo_prob = 0.08 + 0.10 * lvl
 
-        def _maybe_mutate(clean_q: str, base_think: str, allow_typo: bool = True) -> Tuple[str, str]:
+        def _maybe_mutate(clean_q: str, base_think: str, allow_typo: bool = True, force_typo: bool = False) -> Tuple[str, str]:
             if (not allow_typo) or len(clean_q.strip()) < 6:
                 return clean_q, base_think
-            q_out, was_mut = mutate_human_typos(clean_q, rng, prob=min(0.20, typo_prob), intensity=lvl)
+            p_mut = 0.75 if force_typo else min(0.20, typo_prob)
+            q_out, was_mut = mutate_human_typos(clean_q, rng, prob=p_mut, intensity=max(lvl, 0.55 if force_typo else lvl))
             if was_mut:
-                return q_out, f"fix: {clean_q} | {base_think}"
+                return q_out, (f"fix: {clean_q} | {base_think}" if base_think else f"fix: {clean_q}")
             return q_out, base_think
 
         def _augment_case(text: str) -> str:
@@ -1993,22 +2030,18 @@ class RealDatasetHub:
                 return text[0].upper() + text[1:] if text else text
             return text.title() if len(text) <= 16 else text.capitalize()
 
-        r = rng.random()
-        # 56% Pure Real Human Conversation SFT (DailyDialog, EverydayChat, NoRobots, SmolTalk, OASST2, Dolly, Empathetic)
-        # + 12% RAFT Negative-Memory Immunity — ZERO hardcoded dialogue scripts!
-        if has_chat and (not self.sciq or r < 0.56):
-            if self._primary_chat_pool and (not self._empathy_chat_pool or rng.random() < 0.80):
-                rec_c = rng.choice(self._primary_chat_pool)
-            else:
-                rec_c = rng.choice(self._empathy_chat_pool)
-            clean_think = "answer clearly and warmly"
-            u_in, think_out = _maybe_mutate(rec_c.user, clean_think, allow_typo=True)
-            # RAFT / Self-RAG Neural Immunity: occasionally inject an unrelated <MEM> distractor so SOMA's OWN brain
-            # evolves the ability to IGNORE irrelevant retrieved memories instead of hallucinating from them!
-            if self._rom_drill_facts and rng.random() < 0.12:
+        def _make_chat_sample(rec_c, force_distractor: bool = False, force_typo: bool = False, tag_extra: str = "conversation"):
+            base_think = self._build_organic_language_think(rec_c.user, rec_c.assistant)
+            u_in, think_out = _maybe_mutate(rec_c.user, base_think, allow_typo=True, force_typo=force_typo)
+            if self._rom_drill_facts and (force_distractor or rng.random() < 0.12):
                 _, distractor_fact = rng.choice(self._rom_drill_facts)
                 p_str = f"<MEM>ROM:{distractor_fact[:100]}</MEM><LANG>{u_in}|"
-                think_out = f"ignore unrelated memory | {think_out}"
+                think_out = f"ignore unrelated memory | {think_out}" if think_out else "ignore unrelated memory"
+            elif has_chat and len(self._casual_chat_pool) >= 2 and rng.random() < 0.14:
+                # Organic Multi-Turn Working Memory context matching `chat_session.py`'s `<MEM>Prev: ...`!
+                prev_c = rng.choice(self._casual_chat_pool)
+                prev_ctx = f"Prev: U:{prev_c.user[:48]} | A:{prev_c.assistant[:64]}"
+                p_str = f"<MEM>{prev_ctx}</MEM><LANG>{u_in}|"
             else:
                 p_str = f"<LANG>{u_in}|"
             img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
@@ -2022,14 +2055,68 @@ class RealDatasetHub:
                 next_image=torch.from_numpy(nxt),
                 ood_x=[],
                 ood_y=[],
-                concept_tags=("language", "conversation"),
+                concept_tags=("language", tag_extra),
                 exact_label_target=rec_c.assistant,
                 source_dataset=rec_c.source,
             )
 
-        # 24% Stigmergic 0-Param Organ Reading Drills (<MEM>ROM: SciQ + Sandbox <CALC> results):
-        # Trains the 5M brain to read ANY external ROM or Sandbox result faithfully and explain it clearly!
-        if r < 0.80 and (self.sciq or self._rom_drill_facts):
+        # Explicit 8-Niche Ecological Routing (used by Language-Only 8-Planet Ecosystem & balanced default mix!)
+        n_key = (niche or "").strip().lower()
+        if n_key == "casual_dialogue" and has_chat:
+            return _make_chat_sample(rng.choice(self._casual_chat_pool), tag_extra="casual_dialogue")
+        if n_key == "empathy_tone" and has_chat:
+            pool_e = self._empathy_chat_pool or self._primary_chat_pool
+            return _make_chat_sample(rng.choice(pool_e), tag_extra="empathy_tone")
+        if n_key == "instruction_follow" and has_chat:
+            return _make_chat_sample(rng.choice(self._instruct_chat_pool), tag_extra="instruction_follow")
+        if n_key == "deep_explanation" and has_chat:
+            return _make_chat_sample(rng.choice(self._explain_chat_pool), tag_extra="deep_explanation")
+        if n_key == "raft_immunity" and has_chat:
+            return _make_chat_sample(
+                rng.choice(self._primary_chat_pool),
+                force_distractor=(rng.random() < 0.65),
+                force_typo=(rng.random() < 0.65),
+                tag_extra="raft_immunity",
+            )
+        if n_key == "verbal_reasoning":
+            if self.gsm8k and rng.random() < 0.45:
+                rec_g = rng.choice(self.gsm8k)
+                q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps[:120], allow_typo=False)
+                ans_text = f"{rec_g.steps[:120]} So the answer is {rec_g.answer}."
+                img = render_text_structure_32(q_in, accent_channel=0, size=self.image_size)
+                nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
+                return ScientificSample(
+                    epoch="language",
+                    prompt=f"<LANG>{q_in}|",
+                    thinking_trace=think_out,
+                    target_expr=ans_text,
+                    image=torch.from_numpy(img),
+                    next_image=torch.from_numpy(nxt),
+                    ood_x=[],
+                    ood_y=[],
+                    concept_tags=("language", "verbal_reasoning"),
+                    exact_label_target=rec_g.answer,
+                    source_dataset="GSM8K-VerbalReasoning",
+                )
+            if has_chat:
+                return _make_chat_sample(rng.choice(self._explain_chat_pool), tag_extra="verbal_reasoning")
+
+        r = rng.random()
+        # 58% Pure Real Human Conversation & Explanation SFT (with organic premise <THINK>, 0 boilerplate!)
+        if (n_key == "" and has_chat and (not self.sciq or r < 0.58)):
+            sub = rng.random()
+            if sub < 0.35:
+                rec_c = rng.choice(self._casual_chat_pool)
+            elif sub < 0.50 and self._empathy_chat_pool:
+                rec_c = rng.choice(self._empathy_chat_pool)
+            elif sub < 0.78:
+                rec_c = rng.choice(self._instruct_chat_pool)
+            else:
+                rec_c = rng.choice(self._explain_chat_pool)
+            return _make_chat_sample(rec_c)
+
+        # 22% Stigmergic 0-Param Organ Reading Drills (<MEM>ROM: SciQ + Sandbox <CALC> results)
+        if (n_key == "mem_grounding" or (n_key == "" and r < 0.80)) and (self.sciq or self._rom_drill_facts):
             sub_r = rng.random()
             if sub_r < 0.25:
                 # Procedural Sandbox <CALC> grounding drill (0 neural params memorized -> pure faithful reading!)
@@ -2094,8 +2181,8 @@ class RealDatasetHub:
                 source_dataset=src_name,
             )
 
-        # 10% Concise Explained Math Prose (keeps raw heavy Python/Lean inside their dedicated specialist cells!)
-        if self.gsm8k and r < 0.90:
+        # 10% Concise Explained Math Prose (only in default mix; skipped on pure `science_knowledge` niche!)
+        if n_key != "science_knowledge" and self.gsm8k and r < 0.90:
             rec_g = rng.choice(self.gsm8k)
             q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps[:110], allow_typo=False)
             ans_text = f"{rec_g.steps[:110]} So the answer is {rec_g.answer}."

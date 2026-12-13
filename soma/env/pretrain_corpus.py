@@ -34,6 +34,14 @@ LANG_MATH_CORPUS_SOURCES: Tuple[str, ...] = (
     "local_chat",
 )
 
+LANGUAGE_ONLY_CORPUS_SOURCES: Tuple[str, ...] = (
+    "cosmopedia",
+    "fineweb_edu",
+    "tinystories",
+    "local_chat",
+    "local_sciq",
+)
+
 
 def _stream_hf_source(source_name: str, max_bytes: int) -> Iterator[str]:
     try:

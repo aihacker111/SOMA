@@ -37,6 +37,7 @@ from .empowerment import VariationalEmpowermentOrgan
 from .engram import EngramConditionalMemory
 from .genome import EpigeneticPlasmidBank
 from .hnet_sensory import HNetByteRouter
+from .nca_tissue import NCALanguageTissue
 from .surgeon import MetaSurgeonPolicy
 from .tokenizer import SymbolTokenizer
 from soma.memory.spores import EpisodicSporeBank
@@ -57,6 +58,9 @@ class TextPretrainOutput:
     mem_emp_mi: torch.Tensor
     overflow_pct: Optional[torch.Tensor] = None
     mem_states: Optional[Dict[str, Any]] = None
+    eq_residual_loss: Optional[torch.Tensor] = None
+    fixed_point_residual: float = 0.0
+    tissue_div_loss: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -92,6 +96,12 @@ class OrganismForwardOutput:
     colony_primary_share: float = 1.0                     # Token-level quorum share of primary cell
     spore_candidate: Optional[Tuple[torch.Tensor, torch.Tensor]] = None  # (key [B,D], summary_toks [B,2,D])
     mem_states: Optional[Dict[str, Any]] = None
+    # SOMA v3.3 Equilibrium Reasoner (2605.21488) + NCA Neural Tissue (2609.36126)
+    eq_residual_loss: Optional[torch.Tensor] = None
+    fixed_point_residual: float = 0.0
+    tissue_div_loss: Optional[torch.Tensor] = None
+    tissue_streams_out: Optional[torch.Tensor] = None
+    tissue_alive_weights: Optional[torch.Tensor] = None
 
 
 class EvoOrganism(nn.Module):
@@ -125,6 +135,12 @@ class EvoOrganism(nn.Module):
         bus_max_radicals: int = 8,
         deltanet_loop_mode: str = "ends",
         train_latent_steps: int = 0,
+        equilibrium_mode: bool = False,
+        step_emb_scale: Optional[float] = None,
+        use_nca_tissue: bool = False,
+        nca_tissue_cells: int = 1,
+        max_tissue_cells: int = 8,
+        nca_niche_mlp: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -153,6 +169,16 @@ class EvoOrganism(nn.Module):
         self.bus_max_radicals = int(bus_max_radicals)
         self.deltanet_loop_mode = str(deltanet_loop_mode)
         self.train_latent_steps = max(0, min(int(train_latent_steps), 4))
+        self.equilibrium_mode = bool(equilibrium_mode)
+        self.step_emb_scale = (
+            float(step_emb_scale)
+            if step_emb_scale is not None
+            else (0.0 if self.equilibrium_mode else 1.0)
+        )
+        self.eq_breadth: int = 1
+        self.use_nca_tissue = bool(use_nca_tissue)
+        self.max_tissue_cells = max(1, int(max_tissue_cells))
+        self.nca_niche_mlp = int(nca_niche_mlp) if nca_niche_mlp is not None else int(mlp_hidden)
 
         # Vision Eye + EMA Target Eye (JEPA)
         self.vision_encoder = TinyVisionEncoder(image_channels, d_model, image_size)
@@ -231,6 +257,16 @@ class EvoOrganism(nn.Module):
 
         root_cell = self._make_cell(specialty="broca_language", generation=0, zero_init_gate=False)
         self.cells = nn.ModuleList([root_cell])
+        self.nca_tissue: Optional[NCALanguageTissue] = (
+            NCALanguageTissue(
+                d_model=d_model,
+                niche_mlp=self.nca_niche_mlp,
+                num_cells=max(1, min(int(nca_tissue_cells), self.max_tissue_cells)),
+                max_tissue_cells=self.max_tissue_cells,
+            )
+            if self.use_nca_tissue
+            else None
+        )
 
     def _make_cell(
         self,
@@ -254,7 +290,83 @@ class EvoOrganism(nn.Module):
             zero_init_gate=zero_init_gate,
             use_deltanet=self.use_deltanet,
             deltanet_loop_mode=self.deltanet_loop_mode,
+            equilibrium_mode=self.equilibrium_mode,
+            step_emb_scale=self.step_emb_scale,
+            eq_noise_std=0.12 if self.equilibrium_mode else 0.0,
+            async_fire_prob=0.82 if self.equilibrium_mode else 1.0,
         )
+
+    def set_equilibrium_mode(
+        self,
+        enabled: bool = True,
+        step_emb_scale: Optional[float] = None,
+        eq_noise_std: float = 0.12,
+        async_fire_prob: float = 0.80,
+        uniform_loop_core: bool = False,
+    ) -> None:
+        """Enable/configure autonomous Equilibrium Reasoner dynamics (arXiv:2605.21488) with +0 extra params."""
+        self.equilibrium_mode = bool(enabled)
+        eff_scale = (
+            max(0.0, min(1.0, float(step_emb_scale)))
+            if step_emb_scale is not None
+            else (0.0 if self.equilibrium_mode else 1.0)
+        )
+        self.step_emb_scale = eff_scale
+        if uniform_loop_core and self.equilibrium_mode:
+            self.deltanet_loop_mode = "none"
+        for cell in self.cells:
+            raw_c = getattr(cell, "_orig_mod", cell)
+            raw_c.equilibrium_mode = self.equilibrium_mode
+            raw_c.step_emb_scale = eff_scale
+            raw_c.eq_noise_std = float(eq_noise_std) if self.equilibrium_mode else 0.0
+            raw_c.async_fire_prob = float(async_fire_prob) if self.equilibrium_mode else 1.0
+            if uniform_loop_core and self.equilibrium_mode:
+                raw_c.deltanet_loop_mode = "none"
+        if self.nca_tissue is not None:
+            self.nca_tissue.eq_noise_std = float(eq_noise_std) if self.equilibrium_mode else 0.0
+            self.nca_tissue.async_fire_prob = float(async_fire_prob) if self.equilibrium_mode else 1.0
+
+    def set_eq_breadth(self, breadth: int) -> None:
+        self.eq_breadth = max(1, min(int(breadth), 8))
+
+    def enable_nca_tissue(
+        self,
+        num_cells: int = 1,
+        max_tissue_cells: int = 8,
+        niche_mlp: Optional[int] = None,
+        specialties: Optional[Sequence[str]] = None,
+    ) -> NCALanguageTissue:
+        """
+        Attach Two-Scale Equilibrium NCA Neural Tissue directly onto pretrained Mother Cell 0
+        with EXACT Zero-Disruption Budding (`max|logits_tissue - logits_cell0| == 0.0` at birth!).
+        """
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+        self.use_nca_tissue = True
+        self.max_tissue_cells = max(1, int(max_tissue_cells))
+        if niche_mlp is not None:
+            self.nca_niche_mlp = int(niche_mlp)
+        if self.nca_tissue is None:
+            self.nca_tissue = NCALanguageTissue(
+                d_model=self.d_model,
+                niche_mlp=self.nca_niche_mlp,
+                num_cells=max(1, min(int(num_cells), self.max_tissue_cells)),
+                max_tissue_cells=self.max_tissue_cells,
+            ).to(device=device, dtype=dtype)
+        else:
+            self.nca_tissue.max_tissue_cells = max(self.nca_tissue.max_tissue_cells, self.max_tissue_cells)
+            while self.nca_tissue.num_tissue_cells < min(int(num_cells), self.nca_tissue.max_tissue_cells):
+                self.nca_tissue.bud_cell()
+        if specialties:
+            for idx_s, sp_name in enumerate(specialties[: self.nca_tissue.num_tissue_cells]):
+                self.nca_tissue.cell_specialties[idx_s] = str(sp_name)
+        return self.nca_tissue
+
+    def bud_nca_cell(self, specialty: Optional[str] = None) -> int:
+        if self.nca_tissue is None:
+            self.enable_nca_tissue(num_cells=1, max_tissue_cells=self.max_tissue_cells)
+        assert self.nca_tissue is not None
+        return self.nca_tissue.bud_cell(specialty=specialty)
 
     def _run_shell_blocks(
         self,
@@ -321,12 +433,17 @@ class EvoOrganism(nn.Module):
         vocal_p = sum(p.numel() for p in self.vocal_tract.parameters())
         surgeon_p = sum(p.numel() for p in self.meta_surgeon.parameters())
         plasmid_p = sum(p.numel() for p in self.plasmids.parameters())
+        tissue_p = self.nca_tissue.count_parameters() if self.nca_tissue is not None else 0
         norm_p = sum(p.numel() for p in self.final_norm.parameters())
         cells_p = sum(c.count_parameters() for c in self.cells)
         shared_p = (
             vision_p + token_p + engram_p + shell_p + hnet_p + mtp_p
             + router_p + fsq_p + emp_p + vocal_p + surgeon_p + plasmid_p + norm_p
         )
+        if self.nca_tissue is not None:
+            max_proj = shared_p + cells_p + self.nca_tissue.projected_parameters_at(self.nca_tissue.max_tissue_cells)
+        else:
+            max_proj = shared_p + self.max_cells * self.cells[0].count_parameters()
         return {
             "vision_encoder": vision_p,
             "symbol_embeddings": token_p,
@@ -340,12 +457,14 @@ class EvoOrganism(nn.Module):
             "neural_vocal_tract": vocal_p,
             "meta_surgeon": surgeon_p,
             "epigenetic_plasmids": plasmid_p,
+            "nca_tissue": tissue_p,
+            "num_tissue_cells": self.nca_tissue.num_tissue_cells if self.nca_tissue is not None else 0,
             "shared_total": shared_p,
             "per_cell": self.cells[0].count_parameters(),
             "cells_total": cells_p,
-            "organism_total": shared_p + cells_p,
+            "organism_total": shared_p + cells_p + tissue_p,
             "num_cells": self.num_cells,
-            "max_cells_projected_total": shared_p + self.max_cells * self.cells[0].count_parameters(),
+            "max_cells_projected_total": max_proj,
         }
 
     @torch.no_grad()
@@ -563,6 +682,8 @@ class EvoOrganism(nn.Module):
         mem_states: Optional[Dict[str, Any]] = None,
         return_states: bool = False,
         asymmetric_colony: bool = False,
+        init_tissue_streams: Optional[torch.Tensor] = None,
+        eq_breadth: Optional[int] = None,
     ) -> OrganismForwardOutput:
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -602,7 +723,10 @@ class EvoOrganism(nn.Module):
         comp_ratio = 1.0
         overflow_pct = 0.0
         if self.use_hnet:
-            pack = self.hnet_router.chunk(h_byte, valid_mask=valid_byte_mask)
+            replay_chunks: Optional[int] = None
+            if init_tissue_streams is not None and init_tissue_streams.ndim == 5:
+                replay_chunks = max(1, int(init_tissue_streams.shape[3]) - n_vis)
+            pack = self.hnet_router.chunk(h_byte, fixed_chunks=replay_chunks, valid_mask=valid_byte_mask)
             core_txt = pack.chunks
             hnet_ratio_loss = pack.ratio_loss
             comp_ratio = float(pack.compression_ratio.item())
@@ -668,8 +792,66 @@ class EvoOrganism(nn.Module):
         cell_traces: Dict[int, List[LoopStepTrace]] = {}
         next_cell_states: Optional[Dict[int, List[Optional[torch.Tensor]]]] = {} if return_states else None
         in_cell_states = mem_states.get("cells") if mem_states else None
+        eq_residual_loss = torch.zeros((), device=device, dtype=x.dtype)
+        fixed_point_residual = 0.0
+        tissue_div_loss = torch.zeros((), device=device, dtype=x.dtype)
+        tissue_streams_out: Optional[torch.Tensor] = None
+        tissue_alive_weights: Optional[torch.Tensor] = None
 
-        if forced_cell_idx is not None or self.num_cells == 1:
+        if self.nca_tissue is not None and forced_cell_idx is None:
+            raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
+            eff_b = int(eq_breadth) if eq_breadth is not None else int(getattr(self, "eq_breadth", 1))
+            if (not self.training) and eff_b > 1 and bsz == 1 and init_tissue_streams is None:
+                out = self.nca_tissue.forward_with_breadth(
+                    mother_cell=raw_m0,
+                    x_in=x,
+                    num_visual_tokens=n_vis,
+                    loops=loops,
+                    attn_mask=attn_mask,
+                    bus_tokens=spore_tokens,
+                    summary_token_idx=summary_idx,
+                    add_persona=True,
+                    last_valid_idx=last_valid_idx,
+                    eq_breadth=eff_b,
+                )
+            else:
+                out = self.nca_tissue(
+                    mother_cell=raw_m0,
+                    x_in=x,
+                    num_visual_tokens=n_vis,
+                    loops=loops,
+                    attn_mask=attn_mask,
+                    bus_tokens=spore_tokens,
+                    record_trace=record_trace,
+                    summary_token_idx=summary_idx,
+                    add_persona=True,
+                    last_valid_idx=last_valid_idx,
+                    init_streams=init_tissue_streams,
+                )
+            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
+            final_hidden, mid_hidden = out.hidden, out.mid_hidden
+            jepa_pred = out.jepa_pred
+            halt_kl = out.halt_kl_loss
+            verifier_logit = out.verifier_logit
+            eff_loops = float(out.effective_loops.item()) if isinstance(out.effective_loops, torch.Tensor) else float(out.effective_loops)
+            active_indices = list(range(self.nca_tissue.num_tissue_cells))
+            if out.eq_residual_loss is not None:
+                eq_residual_loss = out.eq_residual_loss
+            if out.fixed_point_residual is not None:
+                fixed_point_residual = float(out.fixed_point_residual.mean().item())
+            if out.tissue_div_loss is not None:
+                tissue_div_loss = out.tissue_div_loss
+            tissue_streams_out = out.streams_out
+            tissue_alive_weights = out.tissue_alive_weights
+            if record_trace:
+                cell_traces[0] = out.loop_trace
+            if jepa_target is not None and out.jepa_logvar is not None and out.vis_summary is not None:
+                gaussian_surprisal, learning_progress = raw_m0.compute_surprisal_and_lp(
+                    out.vis_summary, out.jepa_pred, out.jepa_logvar, jepa_target
+                )
+            with torch.no_grad():
+                self.cells[0].usage_ema.mul_(0.95).add_(0.05)
+        elif forced_cell_idx is not None or self.num_cells == 1:
             c_idx = forced_cell_idx if forced_cell_idx is not None else 0
             st_in = in_cell_states.get(c_idx) if in_cell_states else None
             out = self.cells[c_idx](
@@ -683,6 +865,10 @@ class EvoOrganism(nn.Module):
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
             verifier_logit = out.verifier_logit
+            if out.eq_residual_loss is not None:
+                eq_residual_loss = out.eq_residual_loss
+            if out.fixed_point_residual is not None:
+                fixed_point_residual = float(out.fixed_point_residual.mean().item())
             eff_loops = float(out.effective_loops.item()) if isinstance(out.effective_loops, torch.Tensor) else float(out.effective_loops)
             active_indices = [c_idx]
             if record_trace:
@@ -946,6 +1132,11 @@ class EvoOrganism(nn.Module):
             colony_primary_share=colony_primary_share,
             spore_candidate=spore_cand,
             mem_states=out_states,
+            eq_residual_loss=eq_residual_loss,
+            fixed_point_residual=fixed_point_residual,
+            tissue_div_loss=tissue_div_loss,
+            tissue_streams_out=tissue_streams_out,
+            tissue_alive_weights=tissue_alive_weights,
         )
 
     def forward_text_only(
@@ -986,32 +1177,56 @@ class EvoOrganism(nn.Module):
         if self.use_hnet:
             pack = self.hnet_router.chunk(h_byte, fixed_chunks=fixed_chunks, valid_mask=valid_byte_mask)
             last_real_chunk = pack.chunk_idx.gather(1, last_real_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=pack.chunks.shape[1] - 1)
-            out = cell0(
-                pack.chunks,
-                num_visual_tokens=1,
-                loops=loops,
-                attn_mask=None,
-                record_trace=False,
-                delta_states=cell_in,
-                return_delta_states=return_states,
-                last_valid_idx=last_real_chunk,
-            )
+            if self.nca_tissue is not None and self.nca_tissue.num_tissue_cells > 1 and not return_states:
+                raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
+                out = self.nca_tissue(
+                    mother_cell=raw_m0,
+                    x_in=pack.chunks,
+                    num_visual_tokens=1,
+                    loops=loops,
+                    attn_mask=None,
+                    record_trace=False,
+                    last_valid_idx=last_real_chunk,
+                )
+            else:
+                out = cell0(
+                    pack.chunks,
+                    num_visual_tokens=1,
+                    loops=loops,
+                    attn_mask=None,
+                    record_trace=False,
+                    delta_states=cell_in,
+                    return_delta_states=return_states,
+                    last_valid_idx=last_real_chunk,
+                )
             dec_in = self.hnet_router.dechunk(h_byte, out.hidden, pack)
             mid_byte = self.hnet_router.dechunk(h_byte, out.mid_hidden, pack)
             hnet_ratio_loss = pack.ratio_loss
             comp_ratio = pack.compression_ratio
             overflow_pct = pack.overflow_pct
         else:
-            out = cell0(
-                h_byte,
-                num_visual_tokens=1,
-                loops=loops,
-                attn_mask=None,
-                record_trace=False,
-                delta_states=cell_in,
-                return_delta_states=return_states,
-                last_valid_idx=last_real_byte,
-            )
+            if self.nca_tissue is not None and self.nca_tissue.num_tissue_cells > 1 and not return_states:
+                raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
+                out = self.nca_tissue(
+                    mother_cell=raw_m0,
+                    x_in=h_byte,
+                    num_visual_tokens=1,
+                    loops=loops,
+                    attn_mask=None,
+                    record_trace=False,
+                    last_valid_idx=last_real_byte,
+                )
+            else:
+                out = cell0(
+                    h_byte,
+                    num_visual_tokens=1,
+                    loops=loops,
+                    attn_mask=None,
+                    record_trace=False,
+                    delta_states=cell_in,
+                    return_delta_states=return_states,
+                    last_valid_idx=last_real_byte,
+                )
             dec_in = out.hidden
             mid_byte = out.mid_hidden
             hnet_ratio_loss = torch.zeros((), device=device, dtype=h_byte.dtype)
@@ -1051,6 +1266,9 @@ class EvoOrganism(nn.Module):
             mem_emp_mi=mem_mi_t,
             overflow_pct=overflow_pct,
             mem_states=out_states,
+            eq_residual_loss=out.eq_residual_loss,
+            fixed_point_residual=float(out.fixed_point_residual.mean().item()) if out.fixed_point_residual is not None else 0.0,
+            tissue_div_loss=out.tissue_div_loss,
         )
 
     @torch.no_grad()
@@ -1171,6 +1389,7 @@ class EvoOrganism(nn.Module):
         record_trace: bool,
         latent_steps: int,
         cache: Dict[str, Any],
+        eq_breadth: Optional[int] = None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """
         Exact Prompt + Chunk-Level Core Cache for Autoregressive Decoding (ZERO approximation!):
@@ -1262,8 +1481,61 @@ class EvoOrganism(nn.Module):
         bus_tokens_b: Optional[torch.Tensor] = None
         colony_primary_share = 1.0
         active_indices: List[int] = [0]
+        fp_residual_val = 0.0
+        fp_residual_per_sample: Optional[List[float]] = None
+        tissue_alive_shares: Optional[List[float]] = None
 
-        if forced_cell_idx is not None or self.num_cells == 1:
+        if self.nca_tissue is not None and forced_cell_idx is None:
+            raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
+            eff_b = int(eq_breadth) if eq_breadth is not None else int(getattr(self, "eq_breadth", 1))
+            if eff_b > 1 and bsz == 1:
+                out_c = self.nca_tissue.forward_with_breadth(
+                    mother_cell=raw_m0,
+                    x_in=x,
+                    num_visual_tokens=n_vis,
+                    loops=loops,
+                    attn_mask=attn_mask,
+                    bus_tokens=spore_tokens,
+                    summary_token_idx=summary_idx,
+                    add_persona=True,
+                    last_valid_idx=last_valid_idx,
+                    eq_breadth=eff_b,
+                )
+            else:
+                out_c = self.nca_tissue(
+                    mother_cell=raw_m0,
+                    x_in=x,
+                    num_visual_tokens=n_vis,
+                    loops=loops,
+                    attn_mask=attn_mask,
+                    bus_tokens=spore_tokens,
+                    record_trace=record_trace,
+                    summary_token_idx=summary_idx,
+                    add_persona=True,
+                    last_valid_idx=last_valid_idx,
+                )
+            if "bus_tokens" not in cache or record_trace:
+                bus_tokens, emergent_symbols, _, _ = self.fsq_bus(out_c.cell_summary, vision_encoder=self.vision_encoder)
+                cache["bus_tokens"] = bus_tokens
+                cache["emergent_symbols"] = emergent_symbols
+            else:
+                bus_tokens = cache["bus_tokens"]
+                emergent_symbols = cache["emergent_symbols"]
+            final_hidden = out_c.hidden
+            jepa_pred = out_c.jepa_pred
+            verifier_logit = out_c.verifier_logit
+            active_indices = list(range(self.nca_tissue.num_tissue_cells))
+            if out_c.fixed_point_residual is not None:
+                fp_residual_val = float(out_c.fixed_point_residual.mean().item())
+                fp_residual_per_sample = [round(float(v), 4) for v in out_c.fixed_point_residual.mean(dim=-1).cpu().tolist()]
+            if out_c.tissue_alive_weights is not None:
+                tissue_alive_shares = [
+                    round(float(v), 3)
+                    for v in out_c.tissue_alive_weights[0, :, n_vis:].float().mean(dim=-1).cpu().tolist()
+                ]
+            if record_trace:
+                cell_traces[0] = out_c.loop_trace
+        elif forced_cell_idx is not None or self.num_cells == 1:
             c_idx = forced_cell_idx if forced_cell_idx is not None else 0
             out_c = self.cells[c_idx](
                 x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
@@ -1280,6 +1552,9 @@ class EvoOrganism(nn.Module):
             final_hidden = out_c.hidden
             jepa_pred = out_c.jepa_pred
             verifier_logit = out_c.verifier_logit
+            if out_c.fixed_point_residual is not None:
+                fp_residual_val = float(out_c.fixed_point_residual.mean().item())
+                fp_residual_per_sample = [round(float(v), 4) for v in out_c.fixed_point_residual.mean(dim=-1).cpu().tolist()]
             active_indices = [c_idx]
             if record_trace:
                 cell_traces[c_idx] = out_c.loop_trace
@@ -1347,6 +1622,9 @@ class EvoOrganism(nn.Module):
             "bus_tokens_b": bus_tokens_b,
             "cell_traces": cell_traces,
             "jepa_pred": jepa_pred,
+            "fixed_point_residual": fp_residual_val,
+            "fixed_point_residual_per_sample": fp_residual_per_sample,
+            "tissue_alive_shares": tissue_alive_shares,
         }
         if pack is not None:
             cache["z_chunks"] = txt_chunks_final
@@ -1471,7 +1749,17 @@ class EvoOrganism(nn.Module):
                 ):
                     z_chunks = cached_z_chunks
                 else:
-                    out_c = cell0(pack.chunks, num_visual_tokens=1, loops=loops, attn_mask=None, record_trace=False)
+                    if self.nca_tissue is not None and self.nca_tissue.num_tissue_cells > 1:
+                        out_c = self.nca_tissue(
+                            mother_cell=cell0,
+                            x_in=pack.chunks,
+                            num_visual_tokens=1,
+                            loops=loops,
+                            attn_mask=None,
+                            record_trace=False,
+                        )
+                    else:
+                        out_c = cell0(pack.chunks, num_visual_tokens=1, loops=loops, attn_mask=None, record_trace=False)
                     z_chunks = out_c.hidden
                     cached_z_chunks = z_chunks
                     cached_m = pack.chunks.shape[1]
@@ -1727,6 +2015,7 @@ class EvoOrganism(nn.Module):
         stream_callback: Optional[Callable[[str, object], None]] = None,
         latent_steps: Optional[int] = None,
         inhibited_token_ids: Optional[set[int]] = None,
+        eq_breadth: Optional[int] = None,
     ) -> Dict[str, object]:
         """Generate structured `<THINK>...</THINK><ANS>...</ANS>` with exact Prompt+Chunk Cache & causal COCONUT."""
         self.eval()
@@ -1768,6 +2057,8 @@ class EvoOrganism(nn.Module):
         first_jepa_pred: Optional[torch.Tensor] = None
         last_verifier_prob: float = 0.5
         last_colony_share: float = 1.0
+        last_fp_residual: float = 0.0
+        last_tissue_shares: Optional[List[float]] = None
         active_cells: List[int] = [0]
 
         phase = "pre"
@@ -1826,9 +2117,13 @@ class EvoOrganism(nn.Module):
                 record_trace=(step_i == 0),
                 latent_steps=0,
                 cache=decode_cache,
+                eq_breadth=eq_breadth if (step_i == 0 or phase == "think") else 1,
             )
             active_cells = meta["active_cells"]
             last_colony_share = float(meta["colony_primary_share"])
+            last_fp_residual = float(meta.get("fixed_point_residual", 0.0))
+            if meta.get("tissue_alive_shares") is not None:
+                last_tissue_shares = meta["tissue_alive_shares"]
             if meta["verifier_logit"] is not None:
                 last_verifier_prob = float(torch.sigmoid(meta["verifier_logit"][0]).item())
             if meta["emergent_symbols"] is not None:
@@ -1960,6 +2255,8 @@ class EvoOrganism(nn.Module):
             "jepa_pred": first_jepa_pred,
             "verifier_prob": round(last_verifier_prob, 3),
             "colony_primary_share": round(last_colony_share, 3),
+            "fixed_point_residual": round(last_fp_residual, 4),
+            "tissue_alive_shares": last_tissue_shares,
             "avg_adaptive_temp": (sum(adaptive_temps) / len(adaptive_temps)) if adaptive_temps else None,
         }
 
@@ -2024,6 +2321,7 @@ class EvoOrganism(nn.Module):
 
         last_symbols: List[List[int]] = [[] for _ in range(g)]
         verifier_probs: List[float] = [0.5] * g
+        fp_residuals: List[float] = [0.0] * g
         active_cells: List[int] = [0]
 
         decode_cache: Dict[str, Any] = {}
@@ -2044,6 +2342,8 @@ class EvoOrganism(nn.Module):
             active_cells = meta["active_cells"]
             if meta["verifier_logit"] is not None:
                 verifier_probs = torch.sigmoid(meta["verifier_logit"]).detach().cpu().tolist()
+            if meta.get("fixed_point_residual_per_sample") is not None:
+                fp_residuals = list(meta["fixed_point_residual_per_sample"])
             if step_i == 0 and meta["emergent_symbols"] is not None:
                 sym_mat = meta["emergent_symbols"].detach().cpu().tolist()
                 last_symbols = [[int(s) for s in row if int(s) >= 0] for row in sym_mat]
@@ -2125,6 +2425,7 @@ class EvoOrganism(nn.Module):
                     "active_cells": active_cells,
                     "jepa_vec": jepa_vec,
                     "verifier_prob": round(float(verifier_probs[b_i]), 3),
+                    "fixed_point_residual": round(float(fp_residuals[b_i]), 4) if b_i < len(fp_residuals) else 0.0,
                 }
             )
         return results

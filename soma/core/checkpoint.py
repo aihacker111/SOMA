@@ -28,8 +28,9 @@ from soma.memory.spores import EpisodicSporeBank
 def build_organism_config(organism: EvoOrganism, tokenizer_file: Optional[str] = None) -> Dict[str, Any]:
     """Build the canonical checkpoint config dict from a live EvoOrganism."""
     bus_max_radicals = int(getattr(organism.fsq_bus, "max_vocab", getattr(organism, "bus_max_radicals", 8)))
+    tissue = getattr(organism, "nca_tissue", None)
     return {
-        "version": "3.0",
+        "version": "3.3" if (tissue is not None or bool(getattr(organism, "equilibrium_mode", False))) else "3.0",
         "d_model": int(organism.d_model),
         "n_heads": int(organism.n_heads),
         "n_kv_heads": int(organism.n_kv_heads),
@@ -56,6 +57,13 @@ def build_organism_config(organism: EvoOrganism, tokenizer_file: Optional[str] =
         "bus_max_radicals": bus_max_radicals,
         "deltanet_loop_mode": str(getattr(organism, "deltanet_loop_mode", "ends")),
         "train_latent_steps": int(getattr(organism, "train_latent_steps", 0)),
+        "equilibrium_mode": bool(getattr(organism, "equilibrium_mode", False)),
+        "step_emb_scale": float(getattr(organism, "step_emb_scale", 1.0)),
+        "use_nca_tissue": tissue is not None,
+        "nca_tissue_cells": int(tissue.num_tissue_cells) if tissue is not None else 0,
+        "max_tissue_cells": int(tissue.max_tissue_cells) if tissue is not None else int(getattr(organism, "max_tissue_cells", 8)),
+        "nca_niche_mlp": int(tissue.niche_mlp) if tissue is not None else int(getattr(organism, "nca_niche_mlp", organism.mlp_hidden)),
+        "nca_specialties": list(tissue.cell_specialties) if tissue is not None else [],
         "tokenizer_file": tokenizer_file,
     }
 
@@ -193,7 +201,16 @@ def load_organism_checkpoint(
         bus_max_radicals=inferred_bus_radicals,
         deltanet_loop_mode=str(c.get("deltanet_loop_mode", "ends")),
         train_latent_steps=int(c.get("train_latent_steps", 0)),
+        equilibrium_mode=bool(c.get("equilibrium_mode", False)),
+        step_emb_scale=float(c["step_emb_scale"]) if "step_emb_scale" in c else None,
+        use_nca_tissue=bool(c.get("use_nca_tissue", False)),
+        nca_tissue_cells=max(1, int(c.get("nca_tissue_cells", 1))),
+        max_tissue_cells=max(1, int(c.get("max_tissue_cells", 8))),
+        nca_niche_mlp=int(c["nca_niche_mlp"]) if "nca_niche_mlp" in c else None,
     )
+    if organism.nca_tissue is not None and c.get("nca_specialties"):
+        for s_i, sp_n in enumerate(c["nca_specialties"][: organism.nca_tissue.num_tissue_cells]):
+            organism.nca_tissue.cell_specialties[s_i] = str(sp_n)
     meta = ckpt.get("cell_metadata", [])
     for i in range(1, int(c["num_cells"])):
         spec = meta[i]["specialty"] if i < len(meta) else f"cell_{i}"

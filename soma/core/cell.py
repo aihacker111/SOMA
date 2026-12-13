@@ -248,6 +248,10 @@ class CellOutput:
     streams_out: Optional[torch.Tensor] = None        # (B, 2, L, d_model) mHC 2-stream state for Round 2
     delta_states: Optional[List[Optional[torch.Tensor]]] = None  # Persistent Gated DeltaNet states per block
     vis_summary: Optional[torch.Tensor] = None        # (B, d_model) pooled visual input for shadow LP eval
+    fixed_point_residual: Optional[torch.Tensor] = None  # (B, L) RMS ||H_T - H_{T-1}|| / sqrt(D) (EqR diagnostic)
+    eq_residual_loss: Optional[torch.Tensor] = None      # Scalar fixed-point contraction loss (arXiv:2605.21488)
+    tissue_div_loss: Optional[torch.Tensor] = None       # Scalar Notch-Delta lateral inhibition loss (NCA Tissue)
+    tissue_alive_weights: Optional[torch.Tensor] = None  # (B, K, L) per-cell per-chunk alive consensus weights
 
 
 class LoopedCell(nn.Module):
@@ -277,6 +281,10 @@ class LoopedCell(nn.Module):
         n_kv_heads: Optional[int] = None,
         use_deltanet: bool = True,
         deltanet_loop_mode: str = "ends",
+        equilibrium_mode: bool = False,
+        step_emb_scale: Optional[float] = None,
+        eq_noise_std: float = 0.0,
+        async_fire_prob: float = 1.0,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -293,6 +301,15 @@ class LoopedCell(nn.Module):
         self.generation = generation
         self.use_deltanet = bool(use_deltanet)
         self.deltanet_loop_mode = str(deltanet_loop_mode)
+        # SOMA v3.3 Equilibrium Reasoner (arXiv:2605.21488) + NCA Async Firing (arXiv:2609.36126) — +0 params!
+        self.equilibrium_mode: bool = bool(equilibrium_mode)
+        self.step_emb_scale: float = (
+            float(step_emb_scale)
+            if step_emb_scale is not None
+            else (0.0 if self.equilibrium_mode else 1.0)
+        )
+        self.eq_noise_std: float = max(0.0, float(eq_noise_std))
+        self.async_fire_prob: float = max(0.25, min(1.0, float(async_fire_prob)))
 
         self.blocks = nn.ModuleList(
             [
@@ -474,8 +491,14 @@ class LoopedCell(nn.Module):
 
         # Read active thought vector from 2-stream highway
         h_in = r_w[0] * s0 + r_w[1] * s1
-        step_vec = (0.22 * F.normalize(self.loop_step_emb.weight[step], dim=-1)).view(1, 1, -1)
-        h_work = h_in + a_gate * anchor + step_vec
+        s_scale = float(getattr(self, "step_emb_scale", 1.0))
+        if s_scale > 0.0:
+            step_idx = min(int(step), self.loop_step_emb.num_embeddings - 1)
+            step_vec = (0.22 * s_scale * F.normalize(self.loop_step_emb.weight[step_idx], dim=-1)).view(1, 1, -1)
+            h_work = h_in + a_gate * anchor + step_vec
+        else:
+            # Purely Autonomous Time-Invariant Equilibrium Operator f_theta(z; x) (arXiv:2605.21488)!
+            h_work = h_in + a_gate * anchor
 
         if bus_tokens is not None:
             h_work = self.bus_cross_attn(h_work, bus_tokens)
@@ -540,30 +563,49 @@ class LoopedCell(nn.Module):
         delta_states: Optional[List[Optional[torch.Tensor]]] = None,
         return_delta_states: bool = False,
         last_valid_idx: Optional[torch.Tensor] = None,
+        init_noise_std: Optional[float] = None,
     ) -> CellOutput:
         bsz, seqlen, _ = x_in.shape
-        total_loops = min(loops if loops is not None else self.default_loops, self.max_loops)
+        req_loops = int(loops) if loops is not None else int(self.default_loops)
+        # Autonomous EqR (`step_emb_scale == 0`) extrapolates cleanly to arbitrary depth beyond `max_loops`!
+        is_autonomous = bool(getattr(self, "equilibrium_mode", False)) and float(getattr(self, "step_emb_scale", 1.0)) <= 0.0
+        total_loops = max(1, req_loops) if is_autonomous else max(1, min(req_loops, self.max_loops))
         s_loop = max(0, min(int(start_loop), total_loops - 1))
         e_loop = total_loops if end_loop is None else max(s_loop + 1, min(int(end_loop), total_loops))
         run_steps = e_loop - s_loop
 
         cos, sin = _build_rope_cache(seqlen, self.head_dim, x_in.device, x_in.dtype)
 
-        scale_loops = total_loops if use_step_res_scale else self.default_loops
+        scale_loops = total_loops if (use_step_res_scale and not is_autonomous) else self.default_loops
         res_scale = 1.0 / math.sqrt(max(scale_loops, 1))
 
         x_eff = (x_in + self.cell_persona.view(1, 1, -1)) if add_persona else x_in
         anchor = self.inject_norm(self.input_inject(x_eff))
         a_gate = torch.sigmoid(self.anchor_gate).view(1, 1, -1)
 
+        eff_noise = (
+            float(init_noise_std)
+            if init_noise_std is not None
+            else (float(getattr(self, "eq_noise_std", 0.0)) if self.training else 0.0)
+        )
         if init_streams is not None:
             streams = init_streams
+            if eff_noise > 0.0:
+                s1_p = self.loop_norm(streams[:, 1] + torch.randn_like(streams[:, 1]) * eff_noise)
+                streams = torch.stack([streams[:, 0], s1_p], dim=1)
             r_w = F.softmax(self.mhc_read.float(), dim=0).to(x_in.dtype)
             h = r_w[0] * streams[:, 0] + r_w[1] * streams[:, 1]
         else:
             h0 = self.loop_norm(x_eff)
-            streams = torch.stack([h0, h0], dim=1)  # (B, 2, L, D)
-            h = h0
+            if eff_noise > 0.0:
+                # EqR Randomized Scratchpad Init: Stream 0 anchors context; Stream 1 explores basin of attraction!
+                s1_0 = self.loop_norm(h0 + torch.randn_like(h0) * eff_noise)
+                streams = torch.stack([h0, s1_0], dim=1)
+                r_w = F.softmax(self.mhc_read.float(), dim=0).to(x_in.dtype)
+                h = r_w[0] * h0 + r_w[1] * s1_0
+            else:
+                streams = torch.stack([h0, h0], dim=1)  # (B, 2, L, D)
+                h = h0
 
         # Huginn-style Truncated Loop BPTT: run early loops in no_grad(), backprop through the last `bptt_loops`!
         eff_bptt = int(getattr(self, "bptt_loops", 0))
@@ -577,6 +619,8 @@ class LoopedCell(nn.Module):
             else max(s_loop, s_loop + (run_steps // 2) - 1)
         )
         mid_h = h
+        mid_res: Optional[torch.Tensor] = None
+        last_res: Optional[torch.Tensor] = None
 
         remaining = torch.ones(bsz, seqlen, 1, device=x_in.device, dtype=x_in.dtype)
         expected_steps = torch.zeros(bsz, seqlen, device=x_in.device, dtype=x_in.dtype)
@@ -585,16 +629,30 @@ class LoopedCell(nn.Module):
         final_delta_states: Optional[List[Optional[torch.Tensor]]] = delta_states
 
         # Zero-accuracy-loss DeltaNet loop schedule:
-        # In "ends" mode, run Gated DeltaNet on the first loop (read persistent O(1) memory) and last loop
-        # (consolidate + write O(1) memory), while middle thinking loops run pure FlashAttention + mHC-2 (~85% fewer WY solves!).
+        #   - "ends": run Gated DeltaNet on first & last loop (~85% fewer WY solves)
+        #   - "none": pure autonomous attention+SwiGLU fixed-point operator (Prelude/Coda keep full O(1) DeltaNet!)
         delta_mode = str(getattr(self, "deltanet_loop_mode", "ends"))
+        fire_p = float(getattr(self, "async_fire_prob", 1.0)) if self.training else 1.0
 
         def _use_delta_at(loop_step: int) -> bool:
-            if not self.use_deltanet:
+            if not self.use_deltanet or delta_mode == "none":
                 return False
             if delta_mode == "all" or run_steps <= 2:
                 return True
             return loop_step == s_loop or loop_step == (e_loop - 1)
+
+        def _apply_async_fire(
+            old_streams: torch.Tensor,
+            old_h: torch.Tensor,
+            new_streams: torch.Tensor,
+            new_h: torch.Tensor,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            if fire_p >= 0.999:
+                return new_streams, new_h
+            # Strictly causal per-position stochastic firing (NCA arXiv:2609.36126)
+            mask = (torch.rand(bsz, seqlen, 1, device=x_in.device) < fire_p).to(new_h.dtype)
+            m_s = mask.unsqueeze(1)
+            return old_streams + m_s * (new_streams - old_streams), old_h + mask * (new_h - old_h)
 
         if grad_start > s_loop:
             anchor_ng = anchor.detach()
@@ -603,7 +661,8 @@ class LoopedCell(nn.Module):
             with torch.no_grad():
                 for step in range(s_loop, grad_start):
                     h_prev = h
-                    streams, h, _ = self._mhc_step(
+                    s_prev = streams
+                    new_streams, new_h, _ = self._mhc_step(
                         streams=streams,
                         step=step,
                         anchor=anchor_ng,
@@ -617,6 +676,7 @@ class LoopedCell(nn.Module):
                         capture_states=False,
                         run_deltanet=_use_delta_at(step),
                     )
+                    streams, h = _apply_async_fire(s_prev, h_prev, new_streams, new_h)
                     p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
                     weight = remaining * p_halt
                     step_weights.append(weight)
@@ -639,8 +699,9 @@ class LoopedCell(nn.Module):
 
         for step in range(grad_start, e_loop):
             h_prev = h
+            s_prev = streams
             is_last = step == (e_loop - 1)
-            streams, h, captured = self._mhc_step(
+            new_streams, new_h, captured = self._mhc_step(
                 streams=streams,
                 step=step,
                 anchor=anchor,
@@ -654,10 +715,15 @@ class LoopedCell(nn.Module):
                 capture_states=(return_delta_states and is_last),
                 run_deltanet=_use_delta_at(step),
             )
+            # Keep final step deterministic (unmasked) so fixed-point residual is exact!
+            streams, h = (new_streams, new_h) if is_last else _apply_async_fire(s_prev, h_prev, new_streams, new_h)
             if captured is not None:
                 final_delta_states = captured
             if step == mid_idx:
                 mid_h = h
+                mid_res = (new_h - h_prev).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
+            if is_last:
+                last_res = (new_h - h_prev).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
 
             p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
             weight = remaining if is_last else (remaining * p_halt)
@@ -667,7 +733,7 @@ class LoopedCell(nn.Module):
 
             if record_trace:
                 with torch.no_grad():
-                    delta = float((h - h_prev).norm(dim=-1).mean().item())
+                    delta = float((new_h - h_prev).norm(dim=-1).mean().item())
                     trace.append(
                         LoopStepTrace(
                             loop_idx=step + 1,
@@ -677,10 +743,12 @@ class LoopedCell(nn.Module):
                     )
 
             ee_tol = float(getattr(self, "early_exit_tol", 0.0))
-            if (not self.training) and ee_tol > 0.0 and (step - s_loop + 1) >= 6:
+            if (not self.training) and ee_tol > 0.0 and (step - s_loop + 1) >= 4:
                 with torch.no_grad():
-                    cur_delta = float((h - h_prev).norm(dim=-1).mean().item())
+                    cur_rms = (new_h - h_prev).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
+                    cur_delta = float(cur_rms.max().item()) if is_autonomous else float((new_h - h_prev).norm(dim=-1).mean().item())
                 if cur_delta < ee_tol:
+                    last_res = cur_rms
                     if return_delta_states and final_delta_states is delta_states:
                         _, _, final_delta_states = self._mhc_step(
                             streams=streams, step=step, anchor=anchor, a_gate=a_gate,
@@ -692,6 +760,13 @@ class LoopedCell(nn.Module):
 
         halt_dist = torch.cat(step_weights, dim=-1)
         halt_kl = self._pondernet_kl(halt_dist)
+
+        eq_res_loss = torch.zeros((), device=x_in.device, dtype=x_in.dtype)
+        if last_res is not None and bool(getattr(self, "equilibrium_mode", False)) and run_steps >= 2:
+            eq_l = last_res.pow(2).mean()
+            if mid_res is not None:
+                eq_l = eq_l + 0.5 * F.relu(last_res - mid_res.detach()).mean()
+            eq_res_loss = eq_l.to(x_in.dtype)
 
         gate = self.out_gate.view(1, 1, -1)
         out_hidden = x_in + gate * (h - x_in)
@@ -734,4 +809,6 @@ class LoopedCell(nn.Module):
             streams_out=streams,
             delta_states=final_delta_states,
             vis_summary=vis_summary,
+            fixed_point_residual=last_res.detach() if last_res is not None else None,
+            eq_residual_loss=eq_res_loss,
         )

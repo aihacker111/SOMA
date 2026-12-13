@@ -27,6 +27,7 @@ from soma.core import (
 from soma.env import (
     DATASET_URLS,
     LANG_MATH_CORPUS_SOURCES,
+    LANGUAGE_ONLY_CORPUS_SOURCES,
     RealDatasetHub,
     ScientificUniverse,
     download_real_datasets,
@@ -95,12 +96,24 @@ def build_organism_from_cfg(
         bus_max_radicals=int(m.get("bus_max_radicals", 8)),
         deltanet_loop_mode=str(m.get("deltanet_loop_mode", "ends")),
         train_latent_steps=int(m.get("train_latent_steps", 0)),
+        equilibrium_mode=bool(m.get("equilibrium_mode", False)),
+        step_emb_scale=float(m["step_emb_scale"]) if "step_emb_scale" in m else None,
+        use_nca_tissue=bool(m.get("use_nca_tissue", False)),
+        nca_tissue_cells=int(m.get("nca_tissue_cells", 1)),
+        max_tissue_cells=int(m.get("max_tissue_cells", 8)),
+        nca_niche_mlp=int(m["nca_niche_mlp"]) if "nca_niche_mlp" in m else None,
     )
 
 
 def cmd_prepare_corpus(args: argparse.Namespace) -> None:
-    sources = [s.strip() for s in args.sources.split(",") if s.strip()]
-    print(f"\n[SOMA v2.0] Preparing tokenizer-free Raw UTF-8 Byte corpus -> {Path(args.corpus_dir).resolve()}")
+    raw_s = str(args.sources).strip().lower()
+    if raw_s in {"language_only", "lang_only", "language"}:
+        sources = list(LANGUAGE_ONLY_CORPUS_SOURCES)
+    elif raw_s in {"lang_math", "language_math"}:
+        sources = list(LANG_MATH_CORPUS_SOURCES)
+    else:
+        sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+    print(f"\n[SOMA v3.3] Preparing tokenizer-free Raw UTF-8 Byte corpus ({sources}) -> {Path(args.corpus_dir).resolve()}")
     prepare_pretraining_corpus(
         corpus_dir=Path(args.corpus_dir),
         data_dir=Path(args.data_dir),
@@ -134,6 +147,15 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         max_seq_len=args.seq_len,
     )
     eff_loops = args.loops if args.loops is not None else organism.default_loops
+    if getattr(args, "equilibrium", False):
+        organism.set_equilibrium_mode(
+            enabled=True,
+            step_emb_scale=0.0,
+            eq_noise_std=0.12,
+            async_fire_prob=0.82,
+            uniform_loop_core=True,
+        )
+        print("[SOMA v3.3] Enabled Pure Autonomous Equilibrium Reasoner (arXiv:2605.21488: step_emb=0, uniform core!)")
     if args.bptt_loops > 0:
         organism.set_bptt_loops(args.bptt_loops)
         print(f"[SOMA v2.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
@@ -218,10 +240,19 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     print(f"Neural Vocal Tract    : {stats['neural_vocal_tract']:>10,} params (warm glottal, 0 external TTS)")
     print(f"Meta-Surgeon Policy   : {stats['meta_surgeon']:>10,} params (14-dim LP+Empowerment self-surgery)")
     print(f"Epigenetic Plasmids   : {stats['epigenetic_plasmids']:>10,} params ({len(organism.plasmids)} absorbed Mitochondrial Plasmid(s))")
+    if organism.nca_tissue is not None:
+        print(
+            f"NCA Language Tissue   : {stats['nca_tissue']:>10,} params "
+            f"({organism.nca_tissue.num_tissue_cells}/{organism.nca_tissue.max_tissue_cells} cells, "
+            f"EqR={'ON' if organism.equilibrium_mode else 'OFF'}, step_emb={organism.cells[0].step_emb_scale:g})"
+        )
     print(f"Per LoopedCell (CPU)  : {stats['per_cell']:>10,} params (DeltaNet[{organism.deltanet_loop_mode}] + mHC2 + Gaussian JEPA + Verifier + DNA/ATP)")
     print("-----------------------------------------------------------------------")
     print(f"1-Cell (Day-0 Stem)   : {stats['organism_total']:>10,} params")
-    print(f"{organism.max_cells}-Cell (Hard Cap)     : {stats['max_cells_projected_total']:>10,} params (<= 5,000,000 hard cap)")
+    if organism.nca_tissue is not None:
+        print(f"{organism.nca_tissue.max_tissue_cells}-Cell NCA Tissue Cap : {stats['max_cells_projected_total']:>10,} params (<= 5,000,000 hard cap)")
+    else:
+        print(f"{organism.max_cells}-Cell (Hard Cap)     : {stats['max_cells_projected_total']:>10,} params (<= 5,000,000 hard cap)")
     print(f"Local Real Datasets   : {hub.summary()}")
     print("=======================================================================\n")
 
@@ -269,16 +300,43 @@ def cmd_evolve(args: argparse.Namespace) -> None:
     eff_loops = args.loops if args.loops is not None else organism.default_loops
     if args.train_latent_steps is not None:
         organism.train_latent_steps = max(0, min(int(args.train_latent_steps), 4))
+    if getattr(args, "equilibrium", False):
+        # When resuming a non-EqR pretrained base, keep initial step_emb_scale=1.0 so EvolutionEngine smoothly anneals it -> 0.0!
+        init_scale = float(getattr(organism, "step_emb_scale", 1.0)) if (resume_dir is not None and not organism.equilibrium_mode) else 0.0
+        organism.set_equilibrium_mode(
+            enabled=True,
+            step_emb_scale=init_scale,
+            eq_noise_std=0.06 if init_scale > 0.0 else 0.12,
+            async_fire_prob=0.80,
+            uniform_loop_core=(resume_dir is None),
+        )
+        print(
+            f"[SOMA v3.3] Equilibrium Reasoner ON (step_emb_scale={init_scale:.2f} -> 0.00, "
+            f"fixed-point contraction + async firing!)"
+        )
+    if getattr(args, "nca_tissue", False):
+        max_tc = max(1, int(getattr(args, "max_tissue_cells", 8)))
+        init_tc = max(1, min(int(getattr(args, "init_tissue_cells", 1)), max_tc))
+        organism.enable_nca_tissue(num_cells=init_tc, max_tissue_cells=max_tc)
+        t_stats = organism.parameter_breakdown()
+        print(
+            f"[SOMA v3.3] Two-Scale NCA Language Tissue ON (start={organism.nca_tissue.num_tissue_cells} -> "
+            f"target={max(init_tc, int(getattr(args, 'tissue_cells', max_tc)))}/{max_tc} cells | "
+            f"current={t_stats['organism_total']:,}, projected_max={t_stats['max_cells_projected_total']:,} <= 5,000,000)"
+        )
     if args.bptt_loops > 0:
         organism.set_bptt_loops(args.bptt_loops)
         print(f"[SOMA v3.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
 
     if args.compile and runtime.mode == "cuda":
-        try:
-            organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
-            print("[SOMA v3.0] Enabled torch.compile (Triton/Inductor fused kernels on CUDA)")
-        except Exception as exc:
-            print(f"[SOMA v3.0] torch.compile skipped: {exc}")
+        if organism.nca_tissue is not None:
+            print("[SOMA v3.3] NCA Tissue dynamic budding active — running eager batched einsum/FlashAttn (avoids compile graph breaks).")
+        else:
+            try:
+                organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
+                print("[SOMA v3.0] Enabled torch.compile (Triton/Inductor fused kernels on CUDA)")
+            except Exception as exc:
+                print(f"[SOMA v3.0] torch.compile skipped: {exc}")
 
     universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
 
@@ -316,6 +374,7 @@ def cmd_evolve(args: argparse.Namespace) -> None:
             batch_size=args.batch_size,
             loops=eff_loops,
             target_cells=args.target_cells,
+            target_tissue_cells=int(getattr(args, "tissue_cells", 0)),
             grpo_steps=args.grpo_steps,
             grpo_group_size=args.grpo_group,
         )
@@ -408,6 +467,9 @@ def cmd_chat(args: argparse.Namespace) -> None:
     if args.early_exit > 0.0:
         organism.set_early_exit(args.early_exit)
         print(f"[SOMA] Dynamic Early-Exit enabled (dH tol={args.early_exit:.2f}, max_loops={eff_loops})")
+    if int(getattr(args, "eq_breadth", 1)) > 1:
+        organism.set_eq_breadth(int(args.eq_breadth))
+        print(f"[SOMA v3.3] EqR Breadth Scaling ON (K={organism.eq_breadth} parallel attractors + NCA diversity pruning!)")
     temp_arg = str(args.temp).strip().lower()
     chat_temp: Optional[float] = None if temp_arg in {"auto", "adaptive", "none", ""} else float(temp_arg)
     mind = InteractiveTerminalMind(
@@ -522,6 +584,7 @@ def cmd_ecosystem(args: argparse.Namespace) -> None:
         evo_mode=str(args.evo_mode),
         es_pairs=int(args.es_pairs),
         be3_steps=args.be3_steps,
+        domain=str(getattr(args, "domain", "lang_math")),
         resume_ecosystem_dir=Path(args.resume_ecosystem) if args.resume_ecosystem else None,
         seed=args.seed,
     )
@@ -823,6 +886,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
     p_pre.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
     p_pre.add_argument("--no-muon", action="store_true", help="Disable Hybrid Muon optimizer and fall back to pure AdamW")
+    p_pre.add_argument("--equilibrium", action="store_true", help="Enable Pure Autonomous Equilibrium Reasoner (arXiv:2605.21488) from Step 0")
     p_pre.add_argument(
         "--preload-gpu",
         action="store_true",
@@ -870,6 +934,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--bptt-loops", type=int, default=0, help="Huginn Truncated BPTT: backprop only last K loops")
     p_evolve.add_argument("--max-cells", type=int, default=None, help="Max cells cap (defaults to config: 5 <= 5M)")
     p_evolve.add_argument("--target-cells", type=int, default=0, help="Target cells to evolve up to in this run (e.g. 5)")
+    p_evolve.add_argument("--equilibrium", action="store_true", help="Enable Equilibrium Reasoner (arXiv:2605.21488: autonomous attractors + fixed-point contraction)")
+    p_evolve.add_argument("--nca-tissue", action="store_true", help="Grow Two-Scale NCA Language Tissue (arXiv:2609.36126) organically from Mother Cell 0")
+    p_evolve.add_argument("--tissue-cells", type=int, default=8, help="Target number of NCA Tissue cells to bud progressively (default: 8 <= 5M)")
+    p_evolve.add_argument("--max-tissue-cells", type=int, default=8, help="Max capacity of NCA Tissue cells (default: 8)")
+    p_evolve.add_argument("--init-tissue-cells", type=int, default=1, help="Starting NCA Tissue cells before progressive budding (default: 1)")
     p_evolve.add_argument("--grpo-steps", type=int, default=0, help="Darwinian GRPO/RLVR steps per epoch using real Sandbox rewards (0=off, e.g. 30-60)")
     p_evolve.add_argument("--grpo-group", type=int, default=4, help="Competing rollouts per GRPO task (default: 4)")
     p_evolve.add_argument("--steps-per-epoch", type=int, default=60)
@@ -947,6 +1016,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eco.add_argument("--es-pairs", type=int, default=8, help="Antithetic perturbation pairs (2x candidates in ONE GPU forward) for B-E3 (default: 8)")
     p_eco.add_argument("--be3-steps", type=int, default=None, help="B-E3 backprop-free lifetime adaptation steps per newborn offspring (default: auto from dpo-steps)")
+    p_eco.add_argument(
+        "--domain",
+        default="lang_math",
+        choices=["lang_math", "language"],
+        help="Ecosystem planet suite: `language` (8 pure Language niches for NCA Tissue!) or `lang_math` (2 Lang + 6 Math)",
+    )
     p_eco.add_argument("--generations", type=int, default=400, help="Number of evolutionary generations across all 8 planets (default: 400)")
     p_eco.add_argument("--batch-size", type=int, default=32, help="H200 mini-batch size for Proof-DPO planet grounding (default: 32)")
     p_eco.add_argument("--rollouts-per-trial", type=int, default=2, help="Batched parallel rollouts per trial for on-policy Proof DPO (default: 2)")
@@ -995,6 +1070,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_chat.add_argument("--loops", type=int, default=None, help="Thinking loops per turn (defaults to checkpoint's trained loops)")
     p_chat.add_argument("--early-exit", type=float, default=0.0, help="Dynamic early-exit dH threshold (e.g. 2.0 for 3-5x faster chat!)")
+    p_chat.add_argument("--eq-breadth", type=int, default=1, help="EqR Test-Time Breadth (1..8 parallel stochastic attractors + NCA diversity pruning)")
     p_chat.add_argument("--temp", default="auto", help="Sampling temperature: 'auto' (self-regulated Entropy+Min-P) or float e.g. 0.0")
     p_chat.add_argument("--max-cells", type=int, default=5)
     p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")

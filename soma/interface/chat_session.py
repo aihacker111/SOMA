@@ -182,6 +182,7 @@ class InteractiveTerminalMind:
         # SOMA v3.0 GOD-Mode & Biological Deep Deliberation controls
         self.forced_talk_cell: Optional[int] = None
         self.deep_thinking: bool = False
+        self.eq_breadth: int = int(getattr(self.organism, "eq_breadth", 1))
         self.metabolism = CellMetabolism()
 
     def _cell_specialties(self) -> Dict[int, str]:
@@ -195,8 +196,14 @@ class InteractiveTerminalMind:
         print("  SOMA v3.0 Interactive Terminal Mind (GOD Mode | Colony | Vision | Voice)")
         print("=====================================================================")
         print(f"  Device      : {self.runtime.description}")
+        tissue = getattr(self.organism, "nca_tissue", None)
+        brain_extra = (
+            f" + NCA Tissue({tissue.num_tissue_cells} cells, EqR={'ON' if getattr(self.organism, 'equilibrium_mode', False) else 'OFF'})"
+            if tissue is not None
+            else (f" [EqR={'ON' if getattr(self.organism, 'equilibrium_mode', False) else 'OFF'}]" if getattr(self.organism, "equilibrium_mode", False) else "")
+        )
         print(
-            f"  Brain       : {stats['num_cells']} cell(s) + {n_plasmids} plasmid(s) | "
+            f"  Brain       : {stats['num_cells']} cell(s) + {n_plasmids} plasmid(s){brain_extra} | "
             f"{stats['organism_total']:,} params (Engram RAM={stats['engram_ram']:,}) | loops={self.loops}"
         )
         em_vocab = getattr(self.organism.fsq_bus, "num_active_symbols", self.organism.fsq_bus.vocab_size)
@@ -212,7 +219,7 @@ class InteractiveTerminalMind:
         )
         print(
             f"  Modes       : {samp_desc} | Deep Preplay={'ON' if self.deep_thinking else 'OFF'} | "
-            f"Neural Voice={'ON' if self.voice_enabled else 'OFF'}"
+            f"EqR Breadth={self.eq_breadth} | Neural Voice={'ON' if self.voice_enabled else 'OFF'}"
         )
         print(f"  Checkpoint  : {self.run_dir.resolve()}")
         print("---------------------------------------------------------------------")
@@ -224,6 +231,8 @@ class InteractiveTerminalMind:
         print("    /reward | /penalize    Grant or deduct biological ATP energy (+ boost GOD language)")
         print("    /lang                  Inspect Emergent Alphabet & Diachronic GOD Language stage")
         print("    /loops <N>             Change thinking loops live (e.g. /loops 16 or /loops 32)")
+        print("    /breadth <1..8>        Set EqR test-time breadth (parallel random attractors + pruning)")
+        print("    /clear                 Reset short-term multi-turn conversation memory")
         print("    /fast <tol|off>        Toggle dynamic early-exit (auto-stops once converged)")
         print("    /temp <auto|0.0..1.2>  Set sampling mode ('auto'=Entropy+Min-P, 0.0=greedy)")
         print("    /read <file_path>      Stream arbitrarily long file via O(1) DeltaNet + Spores")
@@ -379,6 +388,11 @@ class InteractiveTerminalMind:
                     mem_source_label = "from Mini-RAG ROM"
             if not mem_hint:
                 mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa, query_text=active_text, min_score=0.78)
+            if not mem_hint and self.recent_turns:
+                # Organic Multi-Turn Working Memory (exact match to `<MEM>Prev: U:... | A:...` training distribution!)
+                prev_u, prev_a = self.recent_turns[-1]
+                mem_hint = f"Prev: U:{prev_u[:48]} | A:{prev_a[:64]}"
+                mem_source_label = "from Multi-Turn Working Memory"
         else:
             mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa, query_text=None, min_score=0.75)
             if not mem_hint and self.rag_enabled:
@@ -464,6 +478,15 @@ class InteractiveTerminalMind:
                     f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_YELLOW}Biological Preplay  : branches={pp_stats.get('branches_tested')} | "
                     f"pruned={pp_stats.get('branches_pruned')} | backtracked={'YES' if pp_stats.get('backtracked') else 'NO'}{_ANSI_RESET}"
                 )
+            t_shares = meta_gen.get("tissue_alive_shares")
+            fp_res = float(meta_gen.get("fixed_point_residual") or 0.0)
+            if t_shares or fp_res > 0.0:
+                sh_str = ", ".join(f"C{i}:{v*100:.0f}%" for i, v in enumerate(t_shares)) if isinstance(t_shares, list) else ""
+                print(
+                    f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_CYAN}NCA Tissue & EqR    : residual={fp_res:.4f}"
+                    + (f" | Alive=[{sh_str}]" if sh_str else "")
+                    + f"{_ANSI_RESET}"
+                )
             stream_state["header_shown"] = True
 
         def _live_cb(kind: str, payload: object) -> None:
@@ -510,6 +533,7 @@ class InteractiveTerminalMind:
             temperature=self.temperature,
             top_p=self.top_p,
             stream_callback=_live_cb if use_live_stream else None,
+            eq_breadth=self.eq_breadth,
         )
         # Biological ACC System-1 -> System-2 Escalation (ZERO hardcoded string/length/symbol rules!):
         # Wake 4-branch Hippocampal Preplay ONLY when SOMA's OWN brain signals uncertainty (`verifier_prob` low,
@@ -697,6 +721,24 @@ class InteractiveTerminalMind:
                 print("  Usage: /loops <int>, e.g. /loops 16 or /loops 50")
             return True
 
+        if cmd == "/breadth":
+            if not arg:
+                print(f"  [EqR Breadth] Current eq_breadth={self.eq_breadth}. Usage: /breadth <1..8>")
+                return True
+            try:
+                b_val = max(1, min(8, int(arg)))
+                self.eq_breadth = b_val
+                self.organism.set_eq_breadth(b_val)
+                print(f"  [EqR Breadth] Set parallel stochastic attractors={b_val} (with NCA diversity pruning!)")
+            except ValueError:
+                print("  Usage: /breadth <int 1..8>, e.g. /breadth 4")
+            return True
+
+        if cmd == "/clear":
+            self.recent_turns.clear()
+            print("  [Memory] Cleared short-term multi-turn working memory.")
+            return True
+
         if cmd == "/fast":
             if arg.lower() in {"off", "0", "false"}:
                 self.organism.set_early_exit(0.0)
@@ -762,6 +804,16 @@ class InteractiveTerminalMind:
                 print(f"  [Epigenetic Mitochondrial Plasmids ({len(self.organism.plasmids)})]")
                 for pm in self.organism.plasmids.metadata():
                     print(f"    Plasmid[{pm['source_specialty']:<16}] rank={pm['rank']} params={pm['params']:,}")
+            tissue = getattr(self.organism, "nca_tissue", None)
+            if tissue is not None:
+                usages = tissue.cell_usage_ema.detach().cpu().tolist()
+                print(
+                    f"  [NCA Language Tissue ({tissue.num_tissue_cells}/{tissue.max_tissue_cells} cells | "
+                    f"params={tissue.count_parameters():,} | fp_res_ema={float(tissue.last_residual_ema.item()):.4f})]"
+                )
+                for idx_t, sp_t in enumerate(tissue.cell_specialties):
+                    u_t = usages[idx_t] if idx_t < len(usages) else 0.0
+                    print(f"    TissueCell {idx_t}: specialty={sp_t:<18} alive_share={u_t*100:5.1f}%")
             print()
             return True
 

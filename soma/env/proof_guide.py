@@ -391,11 +391,15 @@ def verify_first_principles(
     violations: List[str] = []
 
     if epoch == "language":
-        # For language tasks, score fluency/grounding cleanly without enforcing math equation syntax
-        a_clean = (answer or "").strip().lower()
-        g_clean = (gold_answer or "").strip().lower()
-        g_words = [w for w in re.findall(r"[a-z0-9]{3,}", g_clean)]
-        if not a_clean:
+        # First-Principles Language Quality & Reasoning Verifier (0 hardcoded dialogue answers!):
+        #   1. Anti-collapse fluency invariant (no empty output, tag leak, LaTeX/pipe noise, or repetition loops)
+        #   2. <MEM> Grounding & RAFT Distractor Immunity (faithful when <MEM> is relevant; ignores unrelated ROM!)
+        #   3. Semantic alignment (content-word F1 + direct match with real dataset gold)
+        ans_clean = (answer or "").strip()
+        think_clean = (thinking or "").strip()
+        lang_viols: List[str] = []
+
+        if not ans_clean:
             return ProofDiagnosis(
                 answer_equivalent=False,
                 step_validity_ratio=0.0,
@@ -406,18 +410,90 @@ def verify_first_principles(
                 axiom_violations=["empty_language_response"],
                 counterexample_hint="empty response",
             )
-        overlap = (sum(1 for w in g_words if w in a_clean) / max(len(g_words), 1)) if g_words else (1.0 if a_clean == g_clean else 0.0)
-        eq_ok = (g_clean in a_clean) or (overlap >= 0.45)
-        score = round(min(1.0, (0.65 if eq_ok else 0.0) + 0.35 * overlap), 4)
+
+        low_a = ans_clean.lower()
+        low_g = (gold_answer or "").strip().lower()
+        words_a = re.findall(r"[a-z0-9']+", low_a)
+        uniq_ratio = (len(set(words_a)) / float(len(words_a))) if words_a else 0.0
+        has_trigram_loop = False
+        if len(words_a) >= 9:
+            trigrams = [tuple(words_a[i : i + 3]) for i in range(len(words_a) - 2)]
+            if len(set(trigrams)) < len(trigrams) * 0.65:
+                has_trigram_loop = True
+        has_tag_leak = any(tg in ans_clean for tg in ("<THINK>", "</THINK>", "<MEM>", "</MEM>", "<LANG>", "<LATENT>"))
+        has_latex_garbage = any(sym in ans_clean for sym in ("\\rho", "\\delta", "\\psi", "| | |"))
+
+        fluency_score = 1.0
+        if len(words_a) >= 6 and uniq_ratio < 0.45:
+            fluency_score -= 0.50
+            lang_viols.append("repetition_collapse")
+        if has_trigram_loop:
+            fluency_score -= 0.35
+            lang_viols.append("trigram_loop")
+        if has_tag_leak:
+            fluency_score -= 0.40
+            lang_viols.append("special_tag_leak")
+        if has_latex_garbage:
+            fluency_score -= 0.50
+            lang_viols.append("latex_pipe_noise")
+        fluency_score = max(0.0, fluency_score)
+
+        _stop = {
+            "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
+            "have", "has", "had", "you", "your", "can", "will", "not", "but", "what", "how",
+        }
+        g_tokens = [w for w in re.findall(r"[a-z0-9']+", low_g) if len(w) >= 3 and w not in _stop]
+        p_tokens = [w for w in words_a if len(w) >= 3 and w not in _stop]
+        g_set = set(g_tokens)
+        p_set = set(p_tokens)
+        if low_g and low_g in low_a:
+            f1 = 1.0
+        elif g_set:
+            inter = len(g_set & p_set)
+            rec = inter / float(len(g_set))
+            prec = inter / float(max(len(p_set), 1))
+            f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        else:
+            raw_g = set(re.findall(r"[a-z0-9']+", low_g))
+            raw_p = set(words_a)
+            f1 = (len(raw_g & raw_p) / float(max(len(raw_g), 1))) if raw_g else 0.5
+
+        mem_score = 1.0
+        m_mem = re.search(r"<MEM>(.*?)</MEM>", prompt or "")
+        if m_mem:
+            mem_body = m_mem.group(1)
+            mem_toks = {w for w in re.findall(r"[a-z0-9']+", mem_body.lower()) if len(w) >= 4 and w not in _stop}
+            if mem_toks and g_set and ("prev:" not in mem_body.lower()):
+                mem_is_relevant = (len(mem_toks & g_set) / float(min(len(mem_toks), len(g_set)))) >= 0.25
+                pred_uses_mem = len(mem_toks & p_set) > 0
+                if mem_is_relevant and not pred_uses_mem:
+                    mem_score = 0.25
+                    lang_viols.append("mem_unfaithful")
+                elif (not mem_is_relevant) and pred_uses_mem:
+                    mem_score = 0.20
+                    lang_viols.append("distractor_hallucination")
+
+        think_ok = 1.0
+        if think_clean:
+            t_words = re.findall(r"[a-z0-9']+", think_clean.lower())
+            if len(t_words) >= 6 and (len(set(t_words)) / float(len(t_words))) < 0.45:
+                think_ok = 0.30
+                lang_viols.append("think_repetition")
+
+        eq_ok = (fluency_score >= 0.8) and (f1 >= 0.35) and (mem_score >= 0.5)
+        fp_lang = round(
+            max(0.0, min(1.0, (0.35 * fluency_score + 0.40 * f1 + 0.15 * mem_score + 0.10 * think_ok))),
+            4,
+        )
         return ProofDiagnosis(
             answer_equivalent=eq_ok,
-            step_validity_ratio=round(overlap, 4),
-            first_principles_score=score,
+            step_validity_ratio=round(0.5 * fluency_score + 0.5 * mem_score, 4),
+            first_principles_score=fp_lang,
             back_substitution_ok=None,
             valid_steps=1 if eq_ok else 0,
             total_steps=1,
-            axiom_violations=[] if eq_ok else ["semantic_drift"],
-            counterexample_hint="" if eq_ok else f"expected key concepts from '{gold_answer[:48]}'",
+            axiom_violations=lang_viols if lang_viols else ([] if eq_ok else ["semantic_drift"]),
+            counterexample_hint="" if eq_ok else (lang_viols[0] if lang_viols else f"expected key concepts from '{gold_answer[:48]}'"),
         )
 
     ans_eq, eq_note = are_mathematically_equivalent(answer, gold_answer)

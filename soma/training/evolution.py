@@ -29,6 +29,7 @@ from soma.core.checkpoint import save_organism_checkpoint
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.empowerment import VariationalEmpowermentOrgan
 from soma.core.genome import CellMetabolism, mutate_cell_genome
+from soma.core.nca_tissue import TissueReplayPool
 from soma.core.organism import EvoOrganism
 from soma.core.surgeon import (
     SURGERY_ACTIONS,
@@ -139,6 +140,12 @@ class CellularEvolutionEngine:
         self._lp_ema: float = 0.0
         self._lp_var_ema: float = 0.05
         self._emp_mi_ema: float = 0.0
+        self.tissue_replay_pool = TissueReplayPool(capacity=64, max_age=4)
+        self._anneal_step_emb: bool = (
+            bool(getattr(self.organism, "equilibrium_mode", False))
+            and float(getattr(self.organism, "step_emb_scale", 0.0)) > 0.0
+        )
+        self._init_step_emb_scale: float = float(getattr(self.organism, "step_emb_scale", 1.0))
 
         if resume_dir is not None and resume_dir.exists():
             self.hippocampus = SharedHippocampus.load(resume_dir / "hippocampus_memories.json")
@@ -153,8 +160,11 @@ class CellularEvolutionEngine:
                 self.history = [EvolutionEvent(**ev) for ev in json.loads(hist_p.read_text(encoding="utf-8"))]
             else:
                 self.history = []
-            # Only permanently protect Root Cell 0 on --resume (never freeze all older cells at 0.15x LR!)
-            self.protected_cells = {0} if self.organism.num_cells > 1 else set()
+            # Only permanently protect Root Cell 0 on --resume (works for BOTH legacy colonies & NCA Tissue!)
+            has_multi = self.organism.num_cells > 1 or (
+                self.organism.nca_tissue is not None and self.organism.nca_tissue.num_tissue_cells > 1
+            )
+            self.protected_cells = {0} if has_multi else set()
             self.protected_until: Dict[int, int] = {}
             self.global_step = self.history[-1].step if self.history else 0
         else:
@@ -313,6 +323,16 @@ class CellularEvolutionEngine:
 
         # Monotonic Depth Loss (+0 params): deeper recurrent loops MUST strictly improve over mid loops!
         mono_depth_loss = F.relu(lm_loss - mid_lm_loss.detach() + 0.01)
+        eq_res = (
+            out.eq_residual_loss
+            if getattr(out, "eq_residual_loss", None) is not None
+            else torch.zeros_like(lm_loss)
+        )
+        tissue_div = (
+            out.tissue_div_loss
+            if getattr(out, "tissue_div_loss", None) is not None
+            else torch.zeros_like(lm_loss)
+        )
 
         total = (
             lm_loss
@@ -327,6 +347,8 @@ class CellularEvolutionEngine:
             + 0.04 * niche_div
             + 0.03 * social_emp
             + 0.02 * mem_emp
+            + 0.04 * eq_res
+            + 0.04 * tissue_div
         )
         return {
             "total": total,
@@ -350,20 +372,48 @@ class CellularEvolutionEngine:
 
     def train_step(self, epoch: str, batch_size: int, loops: Optional[int] = None) -> Dict[str, object]:
         self.organism.train()
-        batch = self.universe.sample_batch(
-            epoch=epoch,
-            batch_size=batch_size,
-            tokenizer=self.tokenizer,
-            max_seq_len=self.organism.max_seq_len,
-            rng=self.rng,
-            latent_steps=int(getattr(self.organism, "train_latent_steps", 0)),
+        tissue = getattr(self.organism, "nca_tissue", None)
+        use_replay = (
+            tissue is not None
+            and len(self.tissue_replay_pool) >= 4
+            and (self.global_step % 4 == 3)
         )
-        images = batch["images"].to(self.runtime.device)
-        next_images = batch["next_images"].to(self.runtime.device)
-        input_ids = batch["input_ids"].to(self.runtime.device)
-        target_ids = batch["target_ids"].to(self.runtime.device)
-        prompt_lens = batch["prompt_lens"].to(self.runtime.device)
-        samples = batch["samples"]
+        replay_b = (
+            self.tissue_replay_pool.sample_batch(
+                batch_size=min(batch_size, 12),
+                num_cells=tissue.num_tissue_cells,
+                device=self.runtime.device,
+                rng=self.rng,
+                damage_prob=0.50,
+                damage_noise_std=0.14,
+            )
+            if (use_replay and tissue is not None)
+            else None
+        )
+        init_tissue_streams: Optional[torch.Tensor] = None
+        if replay_b is not None:
+            images = replay_b["images"]
+            next_images = replay_b["next_images"]
+            input_ids = replay_b["input_ids"]
+            target_ids = replay_b["target_ids"]
+            prompt_lens = replay_b["prompt_lens"]
+            init_tissue_streams = replay_b["init_streams"]
+            samples = []
+        else:
+            batch = self.universe.sample_batch(
+                epoch=epoch,
+                batch_size=batch_size,
+                tokenizer=self.tokenizer,
+                max_seq_len=self.organism.max_seq_len,
+                rng=self.rng,
+                latent_steps=int(getattr(self.organism, "train_latent_steps", 0)),
+            )
+            images = batch["images"].to(self.runtime.device)
+            next_images = batch["next_images"].to(self.runtime.device)
+            input_ids = batch["input_ids"].to(self.runtime.device)
+            target_ids = batch["target_ids"].to(self.runtime.device)
+            prompt_lens = batch["prompt_lens"].to(self.runtime.device)
+            samples = batch["samples"]
 
         # Variable-Loop Recurrence (+0 params): train across varying depths so inference loop scaling truly works!
         eff_loops = loops if loops is not None else self.organism.default_loops
@@ -385,6 +435,7 @@ class CellularEvolutionEngine:
                 loops=step_loops,
                 prompt_lens=prompt_lens,
                 asymmetric_colony=use_asym,
+                init_tissue_streams=init_tissue_streams,
             )
             losses = self._compute_losses(out, target_ids, label_smoothing=lm_smooth)
             total_loss = losses["total"]
@@ -392,7 +443,7 @@ class CellularEvolutionEngine:
             # Diachronic GOD-Contact Language Evolution (Proto -> Pidgin -> Creole -> English!)
             # Uses STRICTLY prompt-only concept bytes (ZERO future answer leakage!)
             god_lvl = float(getattr(self.organism.fsq_bus, "god_contact_level", torch.tensor(0.0)).item())
-            if out.bus_tokens is not None and god_lvl > 0.0 and hasattr(self.organism.fsq_bus, "compute_god_alignment_loss"):
+            if samples and out.bus_tokens is not None and god_lvl > 0.0 and hasattr(self.organism.fsq_bus, "compute_god_alignment_loss"):
                 c_ids_list = [
                     self.tokenizer.encode(self._strip_prompt_tags(s.prompt) or s.epoch, max_len=28, add_bos=True, add_eos=True)
                     for s in samples
@@ -403,7 +454,7 @@ class CellularEvolutionEngine:
                 )
                 total_loss = total_loss + (0.20 * god_lvl) * god_loss
 
-            if out.bus_tokens is not None and self.broca_loss_weight > 0.0:
+            if samples and out.bus_tokens is not None and self.broca_loss_weight > 0.0:
                 tr_inp_list, tr_tgt_list = [], []
                 for s in samples:
                     en_target = f"{s.epoch}: {s.thinking_trace}"
@@ -418,7 +469,7 @@ class CellularEvolutionEngine:
                 broca_loss_val = float(broca_loss.item())
 
             # Self-Evolving Neural Voice training (active in `voice` & `language` epochs via Differentiable STFT)
-            if epoch in {"voice", "language"} and self.vocal_loss_weight > 0.0:
+            if samples and epoch in {"voice", "language"} and self.vocal_loss_weight > 0.0:
                 vocal_texts = [s.target_expr for s in samples[: min(4, len(samples))]]
                 real_waves = [getattr(s, "target_wav", None) for s in samples[: min(4, len(samples))]]
                 v_loss = self.organism.compute_vocal_evolution_loss(
@@ -439,6 +490,12 @@ class CellularEvolutionEngine:
 
         self.organism.update_jepa_target(momentum=0.98)
         self.global_step += 1
+
+        # Push converged tissue states into paired NCA Replay Pool (for Self-Healing & multi-horizon attractors!)
+        if tissue is not None and getattr(out, "tissue_streams_out", None) is not None:
+            self.tissue_replay_pool.push(
+                images, next_images, input_ids, target_ids, prompt_lens, out.tissue_streams_out, max_store=4
+            )
 
         # Track arXiv:1703.01732 k-step Learning Progress + Variational Empowerment & bud Episodic Spores!
         lp_val = 0.0
@@ -468,8 +525,9 @@ class CellularEvolutionEngine:
         step_fitness = float(torch.exp(-losses["lm"].detach()).clamp(0.0, 1.0).item())
         with torch.no_grad():
             for idx in out.active_cell_indices:
-                c = self.organism.cells[idx]
-                c.fitness_ema.mul_(0.95).add_(0.05 * step_fitness)
+                if 0 <= idx < len(self.organism.cells):
+                    c = self.organism.cells[idx]
+                    c.fitness_ema.mul_(0.95).add_(0.05 * step_fitness)
 
         jepa_val = float(losses["jepa"].item())
         if out.emergent_symbols is not None:
@@ -522,9 +580,10 @@ class CellularEvolutionEngine:
                 self.organism.fsq_bus.last_invented_event = None
 
         # Biological ATP Energy Metabolism step (drives natural-selection Mitosis & Apoptosis!)
+        valid_cell_acts = [idx for idx in out.active_cell_indices if 0 <= idx < len(self.organism.cells)] or [0]
         atp_levels = self.metabolism.step_metabolism(
             cells=self.organism.cells,
-            active_indices=out.active_cell_indices,
+            active_indices=valid_cell_acts,
             lm_loss=float(losses["lm"].item()),
             lp_val=lp_val,
             emp_mi=emp_mi_val,
@@ -584,6 +643,8 @@ class CellularEvolutionEngine:
             "colony_share": round(float(getattr(out, "colony_primary_share", 1.0)), 3),
             "spores": len(self.organism.spore_bank),
             "halt_kl": round(float(losses["halt_kl"].item()), 4),
+            "fp_residual": round(float(getattr(out, "fixed_point_residual", 0.0)), 4),
+            "tissue_cells": int(tissue.num_tissue_cells) if tissue is not None else 0,
             "eff_loops": round(out.effective_loops, 2),
             "num_cells": self.organism.num_cells,
             "active_cells": out.active_cell_indices,
@@ -1075,8 +1136,8 @@ class CellularEvolutionEngine:
         # Mask structurally invalid actions so MetaSurgeon only picks feasible operations.
         # At epoch end (allow_cell_birth=False), block spawning brand-new 3-step-old baby cells right before saving!
         mask = torch.zeros_like(logits)
-        if (not allow_cell_birth) or self.organism.num_cells >= self.organism.max_cells:
-            mask[1] = -1e9  # MITOSIS belongs mid-epoch where newborn cells receive full training!
+        if (not allow_cell_birth) or self.organism.num_cells >= self.organism.max_cells or (self.organism.nca_tissue is not None):
+            mask[1] = -1e9  # MITOSIS disabled at cap, epoch-end, or when managed by NCA Language Tissue!
         if self.organism.num_cells < 4:
             mask[3] = -1e9  # MERGE_CELLS only merges non-root specialist cells (Cell 0 Broca always protected!)
         if (not allow_cell_birth) or self.organism.num_cells < 2:
@@ -1517,39 +1578,70 @@ class CellularEvolutionEngine:
         batch_size: int,
         loops: Optional[int] = None,
         target_cells: int = 0,
+        target_tissue_cells: int = 0,
         grpo_steps: int = 0,
         grpo_group_size: int = 4,
     ) -> None:
-        print(f"\n[SOMA v1.0] Starting evolution on {self.runtime.description} | data_mode={self.universe.data_mode.upper()}")
+        print(f"\n[SOMA v3.3] Starting evolution on {self.runtime.description} | data_mode={self.universe.data_mode.upper()}")
         if self.universe.real_hub is not None and self.universe.real_hub.has_any():
-            print(f"[SOMA v3.0] Real datasets loaded: {self.universe.real_hub.summary()}")
+            print(f"[SOMA v3.3] Real datasets loaded: {self.universe.real_hub.summary()}")
         stats = self.organism.parameter_breakdown()
-        goal_cells = min(max(int(target_cells), 0), self.organism.max_cells)
+        tissue = getattr(self.organism, "nca_tissue", None)
+        goal_cells = 1 if tissue is not None else min(max(int(target_cells), 0), self.organism.max_cells)
         total_planned_steps = max(1, len(epochs) * steps_per_epoch)
-        # Schedule evenly spaced evolutionary Mitosis Tournaments so the organism reaches `goal_cells` cleanly
-        # while giving the final 10th cell ~18% of total steps to specialize and mature!
+
+        # Progressive Zero-Disruption Morphogenetic Budding for NCA Language Tissue (1 -> K cells!)
+        scheduled_tissue_steps: List[int] = []
+        tissue_niche_names = (
+            "casual_dialogue",
+            "empathy_tone",
+            "instruction_follow",
+            "deep_explanation",
+            "science_knowledge",
+            "mem_grounding",
+            "raft_immunity",
+            "verbal_reasoning",
+        )
+        goal_tissue = (
+            min(max(int(target_tissue_cells), tissue.num_tissue_cells), tissue.max_tissue_cells)
+            if tissue is not None
+            else 0
+        )
+        if tissue is not None and goal_tissue > tissue.num_tissue_cells:
+            needed_t = goal_tissue - tissue.num_tissue_cells
+            usable_t = max(needed_t, int(total_planned_steps * 0.72))
+            stride_t = usable_t / needed_t
+            scheduled_tissue_steps = [max(1, int(round((k + 0.5) * stride_t))) for k in range(needed_t)]
+
+        # Schedule evenly spaced legacy Mitosis Tournaments ONLY when NOT using NCA Tissue
         scheduled_mitosis_steps: List[int] = []
-        if goal_cells > self.organism.num_cells:
+        if tissue is None and goal_cells > self.organism.num_cells:
             needed = goal_cells - self.organism.num_cells
             usable = max(needed, int(total_planned_steps * 0.82))
             stride = usable / needed
             scheduled_mitosis_steps = [max(1, int(round((k + 0.5) * stride))) for k in range(needed)]
 
+        tissue_banner = (
+            f" | NCA Tissue: {tissue.num_tissue_cells}->{goal_tissue} cells (max {tissue.max_tissue_cells}, EqR={'ON' if self.organism.equilibrium_mode else 'OFF'})"
+            if tissue is not None
+            else ""
+        )
         print(
-            f"[SOMA v3.0] Start state: {stats['num_cells']} cell(s) -> target={goal_cells or self.organism.max_cells} cell(s) | "
-            f"{stats['organism_total']:,} params (hard cap: 5,000,000) | "
+            f"[SOMA v3.3] Start state: {stats['num_cells']} cell(s) -> target={goal_cells or self.organism.max_cells} cell(s){tissue_banner} | "
+            f"{stats['organism_total']:,} params (projected cap={stats['max_cells_projected_total']:,} <= 5,000,000) | "
             f"Engram RAM={stats['engram_ram']:,} | Mini-RAG ROM={len(self.rom_rag)} facts | "
             f"Hippocampus={len(self.hippocampus)} | EcoSelection={'ON' if self.eco_selection else 'OFF'} | AsymColony={'ON' if self.asymmetric_colony else 'OFF'}\n"
         )
 
         cum_step = 0
         next_sched_idx = 0
+        next_tissue_idx = 0
         seen_epochs: List[str] = []
         if self.resume_dir is not None and epochs and epochs[0] != "language":
             seen_epochs.append("language")
 
         for ep_idx, epoch in enumerate(epochs):
-            if ep_idx > 0 and not scheduled_mitosis_steps:
+            if tissue is None and ep_idx > 0 and not scheduled_mitosis_steps:
                 ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size, loops=loops)
                 print(
                     f"  >>> [{ev.event_type.upper()}] Mother Cell {ev.mother_cell} -> "
@@ -1572,6 +1664,17 @@ class CellularEvolutionEngine:
             for step in range(1, steps_per_epoch + 1):
                 cum_step += 1
                 self._apply_cosine_lr(step, steps_per_epoch)
+                # Smooth Equilibrium Conversion Annealing: when upgrading a pretrained checkpoint with `step_emb_scale > 0`,
+                # anneal `step_emb_scale -> 0.0` over the first 25% of steps so Mother English fluency is NEVER shocked!
+                if self._anneal_step_emb:
+                    anneal_frac = min(1.0, cum_step / max(1.0, 0.25 * float(total_planned_steps)))
+                    cur_s = round(self._init_step_emb_scale * (1.0 - anneal_frac), 4)
+                    self.organism.set_equilibrium_mode(
+                        enabled=True,
+                        step_emb_scale=cur_s,
+                        eq_noise_std=0.04 + 0.10 * anneal_frac,
+                        async_fire_prob=0.80,
+                    )
                 # Diachronic GOD-Contact Ramp: first 15% pure primordial Proto-Language (0.0) -> smoothly ramps to 1.0!
                 if hasattr(self.organism.fsq_bus, "set_god_contact"):
                     cur_frac = cum_step / float(total_planned_steps)
@@ -1597,7 +1700,28 @@ class CellularEvolutionEngine:
                 metrics = self.train_step(epoch=step_epoch, batch_size=batch_size, loops=loops)
                 recent_losses.append(float(metrics["total_loss"]))
 
-                # Scheduled Darwinian Mitosis when `--target-cells` is set (grows smoothly 1 -> 10 specialist cells!)
+                # Progressive Zero-Disruption NCA Tissue Budding (1 -> K specialized Language cells!)
+                while (
+                    tissue is not None
+                    and next_tissue_idx < len(scheduled_tissue_steps)
+                    and cum_step >= scheduled_tissue_steps[next_tissue_idx]
+                    and tissue.num_tissue_cells < goal_tissue
+                ):
+                    ep_bar.clear()
+                    next_tissue_idx += 1
+                    niche_lbl = tissue_niche_names[tissue.num_tissue_cells % len(tissue_niche_names)]
+                    new_cid = self.organism.bud_nca_cell(specialty=niche_lbl)
+                    self._protect_mother(0)  # Protect pretrained Cell 0 English trunk at 0.15x LR!
+                    self._sync_optimizer_preserve_state(lr_mult=1.0)
+                    tot_p = self.organism.parameter_breakdown()["organism_total"]
+                    print(
+                        f"  >>> [NCA TISSUE BUDDING {tissue.num_tissue_cells}/{goal_tissue}] "
+                        f"Mother Cell 0 budded TissueCell {new_cid} ({niche_lbl}) | "
+                        f"Zero-Disruption Coupling ON | Total Params={tot_p:,} (<= 5,000,000)",
+                        flush=True,
+                    )
+
+                # Scheduled Darwinian Mitosis when `--target-cells` is set (legacy multi-cell mode)
                 while (
                     next_sched_idx < len(scheduled_mitosis_steps)
                     and cum_step >= scheduled_mitosis_steps[next_sched_idx]
@@ -1613,8 +1737,8 @@ class CellularEvolutionEngine:
                         flush=True,
                     )
 
-                # Natural-Selection ATP Economy (`--eco-selection`): high ATP -> organic Mitosis; ATP <= 0.15 -> Apoptosis!
-                if self.eco_selection and not scheduled_mitosis_steps:
+                # Natural-Selection ATP Economy (`--eco-selection`, legacy multi-cell mode only):
+                if tissue is None and self.eco_selection and not scheduled_mitosis_steps:
                     eco_mother = self.metabolism.check_mitosis_candidate(
                         self.organism.cells, self.global_step, self.organism.max_cells
                     )
@@ -1662,7 +1786,8 @@ class CellularEvolutionEngine:
                             )
 
                 if (
-                    not scheduled_mitosis_steps
+                    tissue is None
+                    and not scheduled_mitosis_steps
                     and not self.eco_selection
                     and not plateau_triggered
                     and step >= max(20, steps_per_epoch // 2)

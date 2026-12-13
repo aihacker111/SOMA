@@ -505,6 +505,16 @@ class LanguagePretrainer:
                         lm_loss = F.cross_entropy(out.logits.reshape(-1, out.logits.size(-1)), y1.reshape(-1))
                         mid_loss = F.cross_entropy(out.mid_logits.reshape(-1, out.mid_logits.size(-1)), y1.reshape(-1))
                         mtp_loss = F.cross_entropy(out.mtp_logits.reshape(-1, out.mtp_logits.size(-1)), y2.reshape(-1))
+                        eq_loss = (
+                            out.eq_residual_loss
+                            if getattr(out, "eq_residual_loss", None) is not None
+                            else torch.zeros_like(lm_loss)
+                        )
+                        tdiv_loss = (
+                            out.tissue_div_loss
+                            if getattr(out, "tissue_div_loss", None) is not None
+                            else torch.zeros_like(lm_loss)
+                        )
                         loss = (
                             lm_loss
                             + self.deep_supervision_weight * mid_loss
@@ -512,6 +522,8 @@ class LanguagePretrainer:
                             + self.halt_kl_weight * out.halt_kl_loss
                             + self.hnet_ratio_weight * out.hnet_ratio_loss
                             + self.mem_emp_weight * out.mem_emp_loss
+                            + 0.04 * eq_loss
+                            + 0.04 * tdiv_loss
                         ) / grad_accum
                     self.scaler.scale(loss).backward()
                     acc_lm_t = acc_lm_t + lm_loss.detach().float() / grad_accum

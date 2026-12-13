@@ -198,6 +198,23 @@ def apply_redo_neuron_surgery(organism: nn.Module, frac: float = 0.12) -> str:
     fresh incoming weights and zeroed outgoing weights (function-preserving plasticity restoration!).
     """
     reset_total = 0
+    tissue = getattr(organism, "nca_tissue", None)
+    if tissue is not None and tissue.num_tissue_cells > 1 and tissue.d_w_down.shape[0] > 0:
+        # In NCA Tissue mode, keep Mother Cell 0 untouched and regenerate dormant daughter SwiGLU channels!
+        n_d, h_dim, _ = tissue.d_w_down.shape
+        k = max(1, int(round(h_dim * frac)))
+        for d_i in range(n_d):
+            w_g = tissue.d_w_gate.data[d_i]   # (D, H)
+            w_u = tissue.d_w_up.data[d_i]     # (D, H)
+            w_dn = tissue.d_w_down.data[d_i]  # (H, D)
+            col_scores = w_dn.norm(dim=1) * (w_g.norm(dim=0) + w_u.norm(dim=0))
+            dormant_idx = torch.topk(col_scores, k=k, largest=False).indices
+            w_g[:, dormant_idx] = torch.randn_like(w_g[:, dormant_idx]) * 0.02
+            w_u[:, dormant_idx] = torch.randn_like(w_u[:, dormant_idx]) * 0.02
+            w_dn[dormant_idx, :] = 0.0
+            reset_total += k
+        return f"regenerated {reset_total} dormant SwiGLU channels across {n_d} NCA tissue daughter(s)"
+
     cells = organism.cells  # type: ignore[attr-defined]
     for c_idx, cell in enumerate(cells):
         if c_idx == 0 and len(cells) > 1:
@@ -265,14 +282,19 @@ def apply_rewire_loops_surgery(organism: nn.Module, recent_loss: float) -> str:
 
 
 def snapshot_organism_cells(organism: nn.Module) -> Dict[str, object]:
-    """Lightweight in-memory backup of all cells & router state before attempting brain surgery."""
+    """Lightweight in-memory backup of all cells, router & NCA tissue state before attempting brain surgery."""
+    tissue = getattr(organism, "nca_tissue", None)
     return {
         "cells": copy.deepcopy(organism.cells),  # type: ignore[attr-defined]
         "router_state": copy.deepcopy(organism.router.state_dict()),  # type: ignore[attr-defined]
+        "nca_tissue_state": copy.deepcopy(tissue.state_dict()) if tissue is not None else None,
     }
 
 
 def restore_organism_snapshot(organism: nn.Module, snap: Dict[str, object], device: torch.device) -> None:
-    """Instant rollback if a self-surgery operation degrades validation or Empowerment."""
+    """Instant atomic rollback if a self-surgery operation degrades validation or Empowerment."""
     organism.cells = snap["cells"].to(device)  # type: ignore[attr-defined,assignment]
     organism.router.load_state_dict(snap["router_state"])  # type: ignore[attr-defined]
+    tissue = getattr(organism, "nca_tissue", None)
+    if tissue is not None and snap.get("nca_tissue_state") is not None:
+        tissue.load_state_dict({k: v.to(device) for k, v in snap["nca_tissue_state"].items()}, strict=True)  # type: ignore[union-attr]

@@ -40,6 +40,8 @@ class ScientificSample:
 
     @property
     def full_target(self) -> str:
+        if not (self.thinking_trace or "").strip():
+            return f"<ANS>{self.target_expr}</ANS>"
         return f"<THINK>{self.thinking_trace}</THINK><ANS>{self.target_expr}</ANS>"
 
 
@@ -415,13 +417,18 @@ class ScientificUniverse:
             source_dataset="Articulatory-VocalTract",
         )
 
-    def _sample_real_for_epoch(self, ep: str, rng: random.Random) -> Optional[ScientificSample]:
+    def _sample_real_for_epoch(
+        self,
+        ep: str,
+        rng: random.Random,
+        niche: Optional[str] = None,
+    ) -> Optional[ScientificSample]:
         if self.real_hub is None:
             return None
         if ep == "voice":
             return self.real_hub.sample_real_voice(rng)
         if ep == "language":
-            return self.real_hub.sample_real_language(rng)
+            return self.real_hub.sample_real_language(rng, niche=niche)
         if ep in {"math", "physics"}:
             return self.real_hub.sample_real_physics_or_math(ep, rng)
         if ep == "proof":
@@ -432,14 +439,14 @@ class ScientificUniverse:
             return self.real_hub.sample_real_cs(rng)
         return None
 
-    def sample_one(self, epoch: str, rng: random.Random) -> ScientificSample:
+    def sample_one(self, epoch: str, rng: random.Random, niche: Optional[str] = None) -> ScientificSample:
         ep = epoch.lower()
         if self.data_mode == "real":
-            real_s = self._sample_real_for_epoch(ep, rng)
+            real_s = self._sample_real_for_epoch(ep, rng, niche=niche)
             if real_s is not None:
                 return real_s
         elif self.data_mode == "hybrid" and self.real_hub is not None and rng.random() < 0.70:
-            real_s = self._sample_real_for_epoch(ep, rng)
+            real_s = self._sample_real_for_epoch(ep, rng, niche=niche)
             if real_s is not None:
                 return real_s
 
@@ -481,8 +488,9 @@ class ScientificUniverse:
         max_seq_len: int,
         rng: random.Random,
         latent_steps: int = 0,
+        niche: Optional[str] = None,
     ) -> Dict[str, object]:
-        samples = [self.sample_one(epoch, rng) for _ in range(batch_size)]
+        samples = [self.sample_one(epoch, rng, niche=niche) for _ in range(batch_size)]
         images = torch.stack([s.image for s in samples], dim=0)
         next_images = torch.stack([s.next_image for s in samples], dim=0)
 

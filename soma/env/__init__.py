@@ -9,7 +9,7 @@ from .datasets import (
     download_real_datasets,
     render_text_structure_32,
 )
-from .pretrain_corpus import LANG_MATH_CORPUS_SOURCES, prepare_pretraining_corpus
+from .pretrain_corpus import LANG_MATH_CORPUS_SOURCES, LANGUAGE_ONLY_CORPUS_SOURCES, prepare_pretraining_corpus
 from .proof_guide import (
     ProofDiagnosis,
     are_mathematically_equivalent,
@@ -24,6 +24,7 @@ from .universe import ScientificSample, ScientificUniverse
 __all__ = [
     "DATASET_URLS",
     "LANG_MATH_CORPUS_SOURCES",
+    "LANGUAGE_ONLY_CORPUS_SOURCES",
     "LANG_MATH_DATASETS",
     "LANGUAGE_DATASETS",
     "MATH_DATASETS",

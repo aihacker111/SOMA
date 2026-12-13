@@ -193,7 +193,63 @@ Lệnh GOD Mode & Sinh học trong lúc chat:
 * `/reward [amt]` / `/penalize [amt]` — Thưởng/phạt ATP trực tiếp từ GOD (đồng thời đẩy nhanh tiến hóa ngôn ngữ về tiếng Anh).
 * `/status`, `/lang`, `/loops <N>`, `/fast <tol|off>`, `/read <file>`, `/see <img>`, `/voice on|off`, `/teach <think> | <ans>`, `/addfact <fact>`, `/surgery`, `/sleep`.
 
-### Chạy bộ kiểm thử tự động (`31/31 pytest`)
+### Chạy bộ kiểm thử tự động (`pytest`)
 ```bash
-pytest -v tests/test_soma_v2.py tests/test_soma_v3.py tests/test_soma_v31.py
+pytest -v tests/test_soma_v2.py tests/test_soma_v3.py tests/test_soma_v31.py tests/test_soma_v33_nca_eqr.py
+```
+
+---
+
+## SOMA v3.3 — Chế độ Language-Only Equilibrium NCA Neural Tissue (`arXiv:2605.21488` + `arXiv:2609.36126`)
+
+Mọc trực tiếp từ **1 Tế bào Mẹ Ngôn ngữ (`Cell 0`, `1,999,961` tham số gồm NCA Perception Engine)** thành **Mô Thần Kinh NCA `8` Tế bào Ngôn ngữ Chuyên biệt (`3,585,440 ≤ 5,000,000`)** — kết hợp **Hệ điểm hút tự trị (EqR)** + **Khuếch tán Laplacian cục bộ nhân quả** + **Cập nhật bất đồng bộ & Tự ngủ từng chunk** + **Hồ trạng thái `TissueReplayPool` & Tự chữa lành (Self-Healing)** + **8 Hành tinh Ngôn ngữ Backprop-Free B-E3**!
+
+### Phương án A — Nâng cấp trực tiếp từ `runs/soma_v31_base` đã Pretrain sẵn *(Tiết kiệm ~2.5 giờ GPU!)*
+```bash
+# A1. Mọc 1 -> 8 Tế bào Ngôn ngữ NCA (Zero-Disruption Budding + Smooth EqR Annealing + State Replay Pool!)
+PYTORCH_ALLOC_CONF=expandable_segments:True \
+python main.py evolve \
+  --resume runs/soma_v31_base --run-dir runs/soma_v33_lang_nca \
+  --device cuda:1 --amp --data-mode real --data-dir data \
+  --epochs language --steps-per-epoch 6000 --batch-size 48 \
+  --bptt-loops 8 --train-latent-steps 2 \
+  --equilibrium --nca-tissue --tissue-cells 8 --max-tissue-cells 8 \
+  --dashboard-host 127.0.0.1 --dashboard-port 28899
+
+# A2. Tiến hóa 100% Backprop-Free B-E3 trên 8 Hành tinh Ngôn ngữ Thuần túy (`--domain language`)!
+PYTORCH_ALLOC_CONF=expandable_segments:True \
+python main.py ecosystem \
+  --resume runs/soma_v33_lang_nca --run-dir runs/soma_v33_lang_eco \
+  --device cuda:1 --amp --data-mode real --data-dir data \
+  --domain language --evo-mode be3 --es-pairs 8 --be3-steps 8 \
+  --slots 10 --generations 300 --batch-size 32 --rollouts-per-trial 4 \
+  --eval-slots-per-gen 5 --eval-trials 4 \
+  --lr 6.0e-4 --mutation-std 0.005 --migrate-every 3 --max-new-tokens 192 \
+  --save-every 25 --dashboard-host 127.0.0.1 --dashboard-port 28899 --keep-dashboard
+
+# A3. Chat GOD Mode với EqR Breadth Scaling (4 điểm khởi đầu ngẫu nhiên + NCA Diversity Pruning + Multi-Turn Memory!)
+python main.py chat \
+  --run-dir runs/soma_v33_lang_eco --device cuda:1 \
+  --loops 24 --eq-breadth 4 --early-exit 0.04 --temp auto --deep
+```
+
+### Phương án B — Train Thuần Khiết Language-Only EqR v3.3 Từ Step 0 *(Không lẫn LaTeX Toán!)*
+```bash
+# B1. Đóng gói corpus Thuần Tiếng Anh (`cosmopedia, fineweb_edu, tinystories, local_chat, local_sciq`)
+python main.py prepare-corpus \
+  --sources language_only --max-mb 400 \
+  --corpus-dir data/corpus_lang_only --data-dir data
+
+# B2. Pretrain Base Tế bào Mẹ Thuần Equilibrium Reasoner (0 loop_step_emb, uniform loop core!)
+PYTORCH_ALLOC_CONF=expandable_segments:True \
+python main.py pretrain-lang \
+  --config configs/language_nca_v33.yaml \
+  --corpus-dir data/corpus_lang_only --chat-dir data --chat-mix 0.20 \
+  --run-dir runs/soma_v33_lang_base \
+  --device cuda:1 --amp --compile --preload-gpu \
+  --steps 25000 --batch-size 128 --grad-accum 4 --seq-len 512 \
+  --bptt-loops 8 --lr 2.5e-3 --warmup-steps 800 \
+  --eval-every 1000 --save-every 5000 --equilibrium
+
+# B3. Chạy tiếp A1 (với `--resume runs/soma_v33_lang_base`) -> A2 -> A3!
 ```
