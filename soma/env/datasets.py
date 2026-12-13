@@ -29,6 +29,7 @@ from .prover import LeanTheoremTask, render_goal_graph_32
 
 
 DATASET_URLS: Dict[str, str] = {
+    # --- Language Mother Datasets (8) ---
     "sciq": "https://s3-us-west-2.amazonaws.com/ai2-website/data/SciQ.zip",
     "daily_dialog": "hf://OpenRL/daily_dialog",
     "everyday_chat": "hf://HuggingFaceTB/everyday-conversations-llama3.1-2k",
@@ -37,9 +38,14 @@ DATASET_URLS: Dict[str, str] = {
     "dolly": "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl",
     "oasst2": "hf://OpenAssistant/oasst2",
     "empathetic": "hf://Estwld/empathetic_dialogues_llm",
+    # --- Super-Math Daughter Datasets (6, ZERO test-split contamination!) ---
     "gsm8k": "hf://openai/gsm8k",
     "metamath": "hf://meta-math/MetaMathQA",
     "orca_math": "hf://microsoft/orca-math-word-problems-200k",
+    "hendrycks_math": "hf://DigitalLearningGmbH/MATH-lighteval",
+    "numina_math": "hf://AI-MO/NuminaMath-TIR",
+    "svamp_asdiv": "hf://ChilleD/SVAMP",
+    # --- Optional Extra Science & Code Datasets (only downloaded on `--datasets all` or explicit name) ---
     "code_alpaca": "hf://iamtarun/python_code_instructions_18k_alpaca",
     "magicoder": "hf://ise-uiuc/Magicoder-OSS-Instruct-75K",
     "aifeynman": "https://space.mit.edu/home/tegmark/aifeynman/FeynmanEquations.csv",
@@ -48,6 +54,28 @@ DATASET_URLS: Dict[str, str] = {
     "mbpp": "https://raw.githubusercontent.com/google-research/google-research/master/mbpp/mbpp.jsonl",
     "dna_promoters": "https://archive.ics.uci.edu/ml/machine-learning-databases/molecular-biology/promoter-gene-sequences/promoters.data",
 }
+
+LANGUAGE_DATASETS: Tuple[str, ...] = (
+    "sciq",
+    "daily_dialog",
+    "everyday_chat",
+    "no_robots",
+    "smoltalk",
+    "dolly",
+    "oasst2",
+    "empathetic",
+)
+
+MATH_DATASETS: Tuple[str, ...] = (
+    "gsm8k",
+    "metamath",
+    "orca_math",
+    "hendrycks_math",
+    "numina_math",
+    "svamp_asdiv",
+)
+
+LANG_MATH_DATASETS: Tuple[str, ...] = LANGUAGE_DATASETS + MATH_DATASETS
 
 _CHAT_BLOCKLIST = (
     "as an ai",
@@ -345,7 +373,13 @@ def _download_daily_dialog_sft(data_dir: Path, max_pairs: int = 12000) -> str:
     out = data_dir / "daily_dialog_chat.jsonl"
     ds = None
     last_err = ""
-    for hf_repo in ("OpenRL/daily_dialog", "anezatra/dailydialog"):
+    for hf_repo in (
+        "OpenRL/daily_dialog",
+        "roskoN/dailydialog",
+        "ConvLab/dailydialog",
+        "li2017dailydialog/daily_dialog",
+        "anezatra/dailydialog",
+    ):
         try:
             ds = load_dataset(hf_repo, split="train", streaming=True)
             break
@@ -498,6 +532,70 @@ def _extract_python_code_block(raw: str, max_chars: int = 440, max_lines: int = 
     return ""
 
 
+def _extract_boxed_answer(text: str) -> str:
+    """Extract the final `\\boxed{...}` content cleanly even with nested braces like `\\boxed{\\frac{3}{4}}`."""
+    idx = text.rfind("\\boxed{")
+    if idx < 0:
+        return ""
+    i = idx + len("\\boxed{")
+    depth = 1
+    out: List[str] = []
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+            out.append(ch)
+        elif ch == "}":
+            depth -= 1
+            if depth > 0:
+                out.append(ch)
+        else:
+            out.append(ch)
+        i += 1
+    ans = " ".join("".join(out).split()).strip()
+    if ans.startswith("$") and ans.endswith("$") and len(ans) >= 2:
+        ans = ans[1:-1].strip()
+    return ans.replace(",", "") if re.fullmatch(r"-?\d+(?:,\d+)+(?:\.\d+)?", ans) else ans
+
+
+def _extract_python_pot_from_solution(text: str, max_chars: int = 180) -> str:
+    """Extract a safe, compact, AST-validated executable Python Program-of-Thoughts snippet from TIR math solutions."""
+    fences = re.findall(r"```(?:python|py)?\s*\n(.*?)```", str(text), flags=re.DOTALL | re.IGNORECASE)
+    if not fences:
+        return ""
+    forbidden = ("import os", "import sys", "subprocess", "open(", "eval(", "exec(", "__", "pathlib", "socket", "urllib", "sympy")
+    for raw_block in fences:
+        blk = raw_block.replace("\r\n", "\n").strip()
+        if not blk or len(blk) > max_chars + 40:
+            continue
+        low = blk.lower()
+        if any(bad in low for bad in forbidden):
+            continue
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        # Drop pure `import math` lines (sandbox provides math functions directly)
+        lines = [ln for ln in lines if not ln.startswith("import ") and not ln.startswith("from ")]
+        if not lines or len(lines) > 6:
+            continue
+        # Normalize final `print(expr)` into `ans = expr` so eval_pot_python captures it cleanly!
+        last = lines[-1]
+        m_pr = re.fullmatch(r"print\((.+)\)", last)
+        if m_pr:
+            lines[-1] = f"ans = {m_pr.group(1).strip()}"
+        elif "=" not in last:
+            lines[-1] = f"ans = {last}"
+        joined = "; ".join(lines)
+        if len(joined) > max_chars:
+            continue
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                ast.parse(joined, mode="exec")
+        except SyntaxError:
+            continue
+        return joined
+    return ""
+
+
 def _extract_gsm8k_pot(raw_steps: str) -> str:
     """Extract executable Program-of-Thoughts Python lines from GSM8K `<<expr=val>>` annotations."""
     annots = re.findall(r"<<([^>=]+)=([^>]+)>>", raw_steps)
@@ -556,7 +654,7 @@ def _download_gsm8k_sft(data_dir: Path, max_pairs: int = 7500) -> str:
 
 
 def _download_metamath_sft(data_dir: Path, max_pairs: int = 50000) -> str:
-    """Stream clean MetaMathQA (GSM8K + MATH branches) sized for 5M ctx=384 (~30-40 MB, zero large cache!)."""
+    """Stream clean MetaMathQA (GSM8K + MATH augmented train branches) with robust answer parsing."""
     try:
         from datasets import load_dataset  # type: ignore
     except ImportError:
@@ -573,25 +671,35 @@ def _download_metamath_sft(data_dir: Path, max_pairs: int = 50000) -> str:
             q = " ".join(str(row.get("query", "")).split()).strip()
             resp = str(row.get("response", "")).strip()
             qtype = str(row.get("type", "math")).lower()
-            if not q or not resp or "The answer is:" not in resp:
-                continue
-            if not (15 <= len(q) <= 240):
+            if not q or not resp or not (15 <= len(q) <= 240):
                 continue
             if not all(32 <= ord(ch) < 127 or ch in "\n\r\t" for ch in q + resp):
                 continue
-            steps_raw, ans_raw = resp.rsplit("The answer is:", 1)
-            steps_clean = " ".join(steps_raw.split()).strip()
-            ans_lines = [ln.strip() for ln in ans_raw.strip().splitlines() if ln.strip()]
-            if not ans_lines:
-                continue
-            ans_clean = ans_lines[0].rstrip(".").replace(",", "")
-            if not (10 <= len(steps_clean) <= 320 and 1 <= len(ans_clean) <= 36):
+            steps_clean = ""
+            ans_clean = ""
+            if "The answer is:" in resp:
+                steps_raw, ans_raw = resp.rsplit("The answer is:", 1)
+                steps_clean = " ".join(steps_raw.split()).strip()
+                ans_lines = [ln.strip() for ln in ans_raw.strip().splitlines() if ln.strip()]
+                if ans_lines:
+                    ans_clean = ans_lines[0].rstrip(".").strip()
+            if not ans_clean:
+                boxed = _extract_boxed_answer(resp)
+                if boxed:
+                    ans_clean = boxed
+                    steps_clean = " ".join(resp.split()).strip()
+            if ans_clean.startswith("$") and ans_clean.endswith("$") and len(ans_clean) >= 2:
+                ans_clean = ans_clean[1:-1].strip()
+            if re.fullmatch(r"-?\d+(?:,\d+)+(?:\.\d+)?", ans_clean):
+                ans_clean = ans_clean.replace(",", "")
+            if not (10 <= len(steps_clean) <= 340 and 1 <= len(ans_clean) <= 36):
                 continue
             key = q.lower()
             if key in seen:
                 continue
             seen.add(key)
-            cat = "math" if "math" in qtype else "gsm8k"
+            cat = "metamath_math" if "math" in qtype else "metamath_gsm8k"
+            diff = 2 if "math" in qtype else 1
             fout.write(
                 json.dumps(
                     {
@@ -600,6 +708,7 @@ def _download_metamath_sft(data_dir: Path, max_pairs: int = 50000) -> str:
                         "pot": "",
                         "answer": ans_clean,
                         "category": cat,
+                        "difficulty": diff,
                     },
                     ensure_ascii=True,
                 )
@@ -609,8 +718,8 @@ def _download_metamath_sft(data_dir: Path, max_pairs: int = 50000) -> str:
     return f"OK ({saved:,} MetaMathQA GSM8K+MATH problems -> {out.name})"
 
 
-def _download_orca_math_sft(data_dir: Path, max_pairs: int = 30000) -> str:
-    """Stream concise step-by-step Microsoft Orca-Math word problems (~15-20 MB)."""
+def _download_orca_math_sft(data_dir: Path, max_pairs: int = 35000) -> str:
+    """Stream concise step-by-step Microsoft Orca-Math word problems with clean final-answer extraction."""
     try:
         from datasets import load_dataset  # type: ignore
     except ImportError:
@@ -631,13 +740,27 @@ def _download_orca_math_sft(data_dir: Path, max_pairs: int = 30000) -> str:
             if not all(32 <= ord(ch) < 127 or ch in "\n\r\t" for ch in q + raw_a):
                 continue
             clean_steps = " ".join(raw_a.split()).strip()
-            if not (16 <= len(clean_steps) <= 320):
+            if not (16 <= len(clean_steps) <= 340):
                 continue
-            # Extract clean final numeric answer from the closing sentence
-            nums = re.findall(r"-?\d+(?:,\d+)*(?:\.\d+)?", clean_steps[-80:])
-            if not nums:
+            # Clean priority extraction: \boxed{} -> "The answer is ..." / "####" -> last numeric token
+            final_ans = _extract_boxed_answer(raw_a)
+            if not final_ans and "####" in raw_a:
+                final_ans = raw_a.rsplit("####", 1)[-1].strip().replace(",", "")
+            if not final_ans:
+                m_ans = re.search(
+                    r"(?:the\s+(?:final\s+)?answer\s+is|equals|is\s+equal\s+to)\s*[:$]?\s*(-?\d+(?:,\d+)*(?:\.\d+)?)",
+                    clean_steps[-120:],
+                    flags=re.IGNORECASE,
+                )
+                if m_ans:
+                    final_ans = m_ans.group(1).replace(",", "")
+            if not final_ans:
+                nums = re.findall(r"-?\d+(?:,\d+)*(?:\.\d+)?", clean_steps[-80:])
+                if not nums:
+                    continue
+                final_ans = nums[-1].replace(",", "")
+            if not (1 <= len(final_ans) <= 32):
                 continue
-            final_ans = nums[-1].replace(",", "")
             key = q.lower()
             if key in seen:
                 continue
@@ -650,6 +773,7 @@ def _download_orca_math_sft(data_dir: Path, max_pairs: int = 30000) -> str:
                         "pot": "",
                         "answer": final_ans[:32],
                         "category": "orca_math",
+                        "difficulty": 1,
                     },
                     ensure_ascii=True,
                 )
@@ -657,6 +781,281 @@ def _download_orca_math_sft(data_dir: Path, max_pairs: int = 30000) -> str:
             )
             saved += 1
     return f"OK ({saved:,} Orca-Math word problems -> {out.name})"
+
+
+def _download_hendrycks_math_train(data_dir: Path, max_pairs: int = 7500) -> str:
+    """
+    Download Competition MATH **TRAIN SPLIT ONLY** (7,500 problems across 7 subjects, Level 1..5).
+    STRICT ANTI-CONTAMINATION: NEVER touches `split='test'` (where HuggingFaceH4/MATH-500 comes from!).
+    """
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "hendrycks_math_train.jsonl"
+    rows_iter: List[dict] = []
+    loaded_src = ""
+    for repo_id, subconfigs in (
+        ("DigitalLearningGmbH/MATH-lighteval", [None]),
+        ("hendrycks/competition_math", [None]),
+        (
+            "EleutherAI/hendrycks_math",
+            [
+                "algebra",
+                "counting_and_probability",
+                "geometry",
+                "intermediate_algebra",
+                "number_theory",
+                "prealgebra",
+                "precalculus",
+            ],
+        ),
+    ):
+        try:
+            collected: List[dict] = []
+            for sub in subconfigs:
+                ds_part = load_dataset(repo_id, sub, split="train") if sub else load_dataset(repo_id, split="train")
+                for r in ds_part:
+                    collected.append(dict(r))
+            if collected:
+                rows_iter = collected
+                loaded_src = repo_id
+                break
+        except Exception:
+            continue
+    if not rows_iter:
+        return "FAILED (could not load Hendrycks MATH train split from HuggingFace)"
+
+    saved = 0
+    seen: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in rows_iter:
+            if saved >= max_pairs:
+                break
+            q = " ".join(str(row.get("problem") or row.get("question") or "").split()).strip()
+            sol = str(row.get("solution") or row.get("answer") or "").strip()
+            if not q or not sol or not (10 <= len(q) <= 260):
+                continue
+            if not all(32 <= ord(ch) < 127 or ch in "\n\r\t" for ch in q + sol):
+                continue
+            ans = _extract_boxed_answer(sol)
+            if not ans or not (1 <= len(ans) <= 36):
+                continue
+            steps_clean = " ".join(sol.split()).strip()
+            if len(steps_clean) > 360:
+                steps_clean = steps_clean[:357].rstrip() + "..."
+            lvl_str = str(row.get("level") or "Level 2")
+            m_lvl = re.search(r"(\d)", lvl_str)
+            diff = max(1, min(5, int(m_lvl.group(1)))) if m_lvl else 2
+            subj = str(row.get("type") or row.get("subject") or "math").lower().replace(" ", "_")[:20]
+            key = q.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            fout.write(
+                json.dumps(
+                    {
+                        "question": q,
+                        "steps": steps_clean,
+                        "pot": "",
+                        "answer": ans,
+                        "category": f"hendrycks_{subj}",
+                        "difficulty": diff,
+                    },
+                    ensure_ascii=True,
+                )
+                + "\n"
+            )
+            saved += 1
+    return f"OK ({saved:,} Competition MATH TRAIN-ONLY problems [{loaded_src}] -> {out.name})"
+
+
+def _download_numina_math_sft(data_dir: Path, max_pairs: int = 25000) -> str:
+    """
+    Stream AI-MO/NuminaMath-TIR (Tool-Integrated Python Reasoning) + NuminaMath-CoT fallback.
+    STRICT ANTI-CONTAMINATION: excludes any test/math500/aime_2024 source rows!
+    """
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "numina_math_sft.jsonl"
+    saved = 0
+    pot_count = 0
+    seen: set[str] = set()
+    used_sources: List[str] = []
+
+    with out.open("w", encoding="utf-8") as fout:
+        for repo_id, tag_lbl in (("AI-MO/NuminaMath-TIR", "numina_tir"), ("AI-MO/NuminaMath-CoT", "numina_cot")):
+            if saved >= max_pairs:
+                break
+            try:
+                ds = load_dataset(repo_id, split="train", streaming=True)
+            except Exception:
+                continue
+            added_here = 0
+            scanned = 0
+            for row in ds:
+                scanned += 1
+                if saved >= max_pairs or scanned > 180_000:
+                    break
+                src_tag = str(row.get("source") or "").lower()
+                if any(bad in src_tag for bad in ("test", "math500", "math_500", "aime_2024", "amc_2024")):
+                    continue
+                q = " ".join(str(row.get("problem") or "").split()).strip()
+                sol = str(row.get("solution") or "").strip()
+                if not q or not sol or not (12 <= len(q) <= 250):
+                    continue
+                if not all(32 <= ord(ch) < 127 or ch in "\n\r\t" for ch in q + sol):
+                    continue
+                ans = _extract_boxed_answer(sol)
+                if not ans or not (1 <= len(ans) <= 36):
+                    continue
+                pot_py = _extract_python_pot_from_solution(sol, max_chars=180)
+                # Strip markdown fences for compact prose steps
+                prose = re.sub(r"```.*?```", " ", sol, flags=re.DOTALL)
+                steps_clean = " ".join(prose.split()).strip()
+                if len(steps_clean) > 340:
+                    steps_clean = steps_clean[:337].rstrip() + "..."
+                if not pot_py and len(steps_clean) < 12:
+                    continue
+                key = q.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                fout.write(
+                    json.dumps(
+                        {
+                            "question": q,
+                            "steps": steps_clean or f"py: {pot_py}",
+                            "pot": pot_py,
+                            "answer": ans,
+                            "category": tag_lbl,
+                            "difficulty": 2 if pot_py else 3,
+                        },
+                        ensure_ascii=True,
+                    )
+                    + "\n"
+                )
+                saved += 1
+                added_here += 1
+                if pot_py:
+                    pot_count += 1
+            if added_here > 0:
+                used_sources.append(f"{tag_lbl}:{added_here:,}")
+    return f"OK ({saved:,} NuminaMath problems [with executable PoT={pot_count:,}; {', '.join(used_sources)}] -> {out.name})"
+
+
+def _download_svamp_asdiv_sft(data_dir: Path, max_pairs: int = 4000) -> str:
+    """Download SVAMP (train) + ASDiv elementary arithmetic word problems with exact executable equations."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "svamp_asdiv_sft.jsonl"
+    saved = 0
+    seen: set[str] = set()
+    used: List[str] = []
+
+    with out.open("w", encoding="utf-8") as fout:
+        # 1. ChilleD/SVAMP train split ONLY (700 crisp arithmetic word problems with exact Equation!)
+        try:
+            ds_sv = load_dataset("ChilleD/SVAMP", split="train")
+            sv_n = 0
+            for row in ds_sv:
+                if saved >= max_pairs:
+                    break
+                body = str(row.get("Body") or "").strip()
+                ques = str(row.get("Question") or "").strip()
+                q = " ".join(f"{body} {ques}".split()).strip()
+                ans = str(row.get("Answer") or "").strip()
+                eq = str(row.get("Equation") or "").strip()
+                if not q or not ans or len(q) > 240:
+                    continue
+                # Normalize SVAMP equation into executable Python `ans = ...` if purely arithmetic
+                pot = ""
+                if eq and re.fullmatch(r"[\d.\s\+\-\*\/\(\)]+", eq):
+                    pot = f"ans = {eq}"
+                if re.fullmatch(r"-?\d+\.0", ans):
+                    ans = ans[:-2]
+                key = q.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                steps = f"Compute {eq} = {ans}." if eq else f"The arithmetic result is {ans}."
+                fout.write(
+                    json.dumps(
+                        {
+                            "question": q,
+                            "steps": steps,
+                            "pot": pot,
+                            "answer": ans[:32],
+                            "category": "svamp",
+                            "difficulty": 1,
+                        },
+                        ensure_ascii=True,
+                    )
+                    + "\n"
+                )
+                saved += 1
+                sv_n += 1
+            if sv_n:
+                used.append(f"SVAMP:{sv_n:,}")
+        except Exception:
+            pass
+
+        # 2. EleutherAI/asdiv (elementary school word problems with exact arithmetic formula!)
+        try:
+            ds_as = load_dataset("EleutherAI/asdiv", split="validation")
+            as_n = 0
+            for row in ds_as:
+                if saved >= max_pairs:
+                    break
+                body = str(row.get("body") or "").strip()
+                ques = str(row.get("question") or "").strip()
+                q = " ".join(f"{body} {ques}".split()).strip()
+                raw_ans = str(row.get("answer") or "").strip()
+                formula = str(row.get("formula") or "").strip()
+                if not q or not raw_ans or len(q) > 240:
+                    continue
+                # ASDiv answers look like "9 (apples)" -> extract crisp leading value
+                ans = raw_ans.split("(")[0].strip().replace(",", "")
+                if not re.fullmatch(r"-?\d+(?:\.\d+)?(?:/\d+)?", ans):
+                    continue
+                pot = ""
+                if "=" in formula:
+                    lhs = formula.split("=", 1)[0].strip()
+                    if lhs and re.fullmatch(r"[\d.\s\+\-\*\/\(\)]+", lhs):
+                        pot = f"ans = {lhs}"
+                key = q.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                steps = f"Formula: {formula}. So the answer is {ans}." if formula else f"Result is {ans}."
+                fout.write(
+                    json.dumps(
+                        {
+                            "question": q,
+                            "steps": steps,
+                            "pot": pot,
+                            "answer": ans[:32],
+                            "category": "asdiv",
+                            "difficulty": 1,
+                        },
+                        ensure_ascii=True,
+                    )
+                    + "\n"
+                )
+                saved += 1
+                as_n += 1
+            if as_n:
+                used.append(f"ASDiv:{as_n:,}")
+        except Exception:
+            pass
+    return f"OK ({saved:,} arithmetic word problems [{', '.join(used)}] -> {out.name})"
 
 
 def _download_code_alpaca_sft(data_dir: Path, max_pairs: int = 12000) -> str:
@@ -779,9 +1178,32 @@ def _http_download(url: str, timeout: int = 30) -> bytes:
 
 
 def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) -> Dict[str, str]:
-    """Download real open scientific datasets into `data_dir` (total ~5-10 MB)."""
+    """
+    Download real open datasets into `data_dir`.
+    Supports domain presets:
+      - `lang_math` (default): ONLY Language Mother + Super-Math Daughter datasets (14 clean datasets)
+      - `language`           : ONLY Language Mother datasets (8)
+      - `math`               : ONLY Super-Math Daughter datasets (6)
+      - `all`                : Full multi-domain scientific + code suite
+    """
     data_dir.mkdir(parents=True, exist_ok=True)
-    selected = which if which and "all" not in which else list(DATASET_URLS.keys())
+    if not which:
+        selected = list(LANG_MATH_DATASETS)
+    else:
+        expanded: List[str] = []
+        for token in which:
+            t = token.strip().lower()
+            if t == "all":
+                expanded.extend(DATASET_URLS.keys())
+            elif t in {"lang_math", "language_math", "math_lang"}:
+                expanded.extend(LANG_MATH_DATASETS)
+            elif t == "language":
+                expanded.extend(LANGUAGE_DATASETS)
+            elif t == "math":
+                expanded.extend(MATH_DATASETS)
+            elif t:
+                expanded.append(t)
+        selected = list(dict.fromkeys(expanded))
     status: Dict[str, str] = {}
 
     for name in selected:
@@ -820,6 +1242,15 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
                 continue
             if name == "orca_math":
                 status[name] = _download_orca_math_sft(data_dir)
+                continue
+            if name == "hendrycks_math":
+                status[name] = _download_hendrycks_math_train(data_dir)
+                continue
+            if name == "numina_math":
+                status[name] = _download_numina_math_sft(data_dir)
+                continue
+            if name == "svamp_asdiv":
+                status[name] = _download_svamp_asdiv_sft(data_dir)
                 continue
             if name == "code_alpaca":
                 status[name] = _download_code_alpaca_sft(data_dir)
@@ -1025,6 +1456,7 @@ class Gsm8kRecord:
     answer: str
     pot: str = ""
     category: str = "gsm8k"
+    difficulty: int = 1
 
 
 @dataclass
@@ -1055,6 +1487,14 @@ class RealDatasetHub:
         self.oasst2_chat: List[ChatRecord] = []
         self.empathetic_chat: List[ChatRecord] = []
         self.gsm8k: List[Gsm8kRecord] = []
+        self.math_pools: Dict[str, List[Gsm8kRecord]] = {
+            "gsm8k": [],
+            "metamath": [],
+            "orca_math": [],
+            "hendrycks_math": [],
+            "numina_math": [],
+            "svamp_asdiv": [],
+        }
         self.code_instruct: List[CodeInstructRecord] = []
         self.speech_wavs: List[VoiceWavRecord] = []
         self.feynman: List[FeynmanRecord] = []
@@ -1078,9 +1518,15 @@ class RealDatasetHub:
             "dolly15k_chat": len(self.dolly_chat),
             "oasst2_human": len(self.oasst2_chat),
             "empathetic_chat": len(self.empathetic_chat),
+            "sciq_language": len(self.sciq),
+            "gsm8k_train": len(self.math_pools["gsm8k"]),
+            "metamath_sft": len(self.math_pools["metamath"]),
+            "orca_math_sft": len(self.math_pools["orca_math"]),
+            "hendrycks_math_train": len(self.math_pools["hendrycks_math"]),
+            "numina_math_sft": len(self.math_pools["numina_math"]),
+            "svamp_asdiv_sft": len(self.math_pools["svamp_asdiv"]),
             "math_sft_total": len(self.gsm8k),
             "python_code_sft": len(self.code_instruct),
-            "sciq_language": len(self.sciq),
             "speech_wavs": len(self.speech_wavs),
             "aifeynman_physics": len(self.feynman),
             "minif2f_valid_train": len(self.minif2f_valid),
@@ -1135,11 +1581,14 @@ class RealDatasetHub:
                 target_list.append(ChatRecord(user=u[:120], thinking=think, assistant=a[:220], source=src_label))
 
     def _load_gsm8k(self) -> None:
-        """Load GSM8K + MetaMathQA + Orca-Math into one curriculum-sorted Math SFT pool."""
-        for fname, default_cat in (
-            ("gsm8k_train.jsonl", "gsm8k"),
-            ("metamath_sft.jsonl", "metamath"),
-            ("orca_math_sft.jsonl", "orca_math"),
+        """Load all 6 Super-Math SFT pools (GSM8K + MetaMath + Orca + Hendrycks-MATH Train + Numina-TIR + SVAMP/ASDiv)."""
+        for fname, bucket, default_cat in (
+            ("gsm8k_train.jsonl", "gsm8k", "gsm8k"),
+            ("metamath_sft.jsonl", "metamath", "metamath"),
+            ("orca_math_sft.jsonl", "orca_math", "orca_math"),
+            ("hendrycks_math_train.jsonl", "hendrycks_math", "hendrycks_math"),
+            ("numina_math_sft.jsonl", "numina_math", "numina_tir"),
+            ("svamp_asdiv_sft.jsonl", "svamp_asdiv", "svamp"),
         ):
             path = self.data_dir / fname
             if not path.exists():
@@ -1152,14 +1601,24 @@ class RealDatasetHub:
                     q, st, a = str(r["question"]).strip(), str(r["steps"]).strip(), str(r["answer"]).strip()
                     pot = str(r.get("pot", "")).strip()
                     cat = str(r.get("category", default_cat)).strip()
+                    diff = int(r.get("difficulty", 1))
                     if q and st and a:
-                        self.gsm8k.append(
-                            Gsm8kRecord(question=q[:260], steps=st[:320], answer=a[:36], pot=pot[:160], category=cat)
+                        rec = Gsm8kRecord(
+                            question=q[:260],
+                            steps=st[:340],
+                            answer=a[:36],
+                            pot=pot[:180],
+                            category=cat,
+                            difficulty=max(1, min(5, diff)),
                         )
+                        self.gsm8k.append(rec)
+                        self.math_pools[bucket].append(rec)
                 except Exception:
                     continue
-        # Sort by step length so Easy -> Hard curriculum samples cleanly from prefix slices!
-        self.gsm8k.sort(key=lambda rec: len(rec.steps))
+        # Sort each pool Easy -> Hard by (difficulty, len(steps)) for clean curriculum progression!
+        self.gsm8k.sort(key=lambda rec: (rec.difficulty, len(rec.steps)))
+        for pool in self.math_pools.values():
+            pool.sort(key=lambda rec: (rec.difficulty, len(rec.steps)))
 
     def _load_code_instruct(self) -> None:
         """Load AST-verified multi-line Python tasks (Code-Alpaca + Magicoder/Evol-Code), sorted Easy -> Hard."""
@@ -1727,11 +2186,29 @@ class RealDatasetHub:
             source_dataset="SciQ-AllenAI",
         )
 
-    def _sample_procedural_pot_math(self, rng: random.Random):
-        """Procedural multi-step Program-of-Thoughts (`<PY>...`) word problems (0 memorized lookup, pure reasoning!)."""
+    def _sample_procedural_pot_math(self, rng: random.Random, forced_template: Optional[str] = None):
+        """
+        12 Infinite Procedural Program-of-Thoughts (`py: ...`) Math families (0 memorized lookup, exact verified!):
+        Covers arithmetic word problems, percentages, linear equations, 2x2 systems, ratios, geometry/Pythagoras,
+        arithmetic progressions, combined work rates, and modular/combinatorics counting.
+        """
         from .universe import ScientificSample
 
-        tpl = rng.choice(["rows", "shop", "speed", "split", "discount"])
+        all_tpls = (
+            "rows",
+            "shop",
+            "speed",
+            "split",
+            "discount",
+            "linear_eq",
+            "system_2x2",
+            "ratio_prop",
+            "geometry_area",
+            "arithmetic_seq",
+            "fractions_work",
+            "combinatorics_mod",
+        )
+        tpl = forced_template if forced_template in all_tpls else rng.choice(all_tpls)
         if tpl == "rows":
             r = rng.randint(4, 18)
             c = rng.randint(5, 25)
@@ -1761,12 +2238,69 @@ class RealDatasetHub:
             ans = each
             q = f"A teacher has {tot} pencils, keeps {rem} for herself, and splits the rest equally among {g} students. How many does each student get?"
             py = f"left = {tot} - {rem}; ans = left // {g}"
-        else:
+        elif tpl == "discount":
             p = rng.randint(5, 30) * 4
-            d = rng.choice([25, 50])
+            d = rng.choice([25, 50, 75])
             ans = p - (p * d) // 100
             q = f"A jacket costs ${p} and is {d}% off. What is the sale price?"
             py = f"disc = {p} * {d} // 100; ans = {p} - disc"
+        elif tpl == "linear_eq":
+            a = rng.randint(2, 12)
+            x_true = rng.randint(-15, 25)
+            b = rng.randint(1, 40)
+            c = a * x_true + b
+            ans = x_true
+            q = f"Solve for x: {a}x + {b} = {c}."
+            py = f"rhs = {c} - {b}; ans = rhs // {a}"
+        elif tpl == "system_2x2":
+            x_true = rng.randint(5, 40)
+            y_true = rng.randint(1, x_true - 1)
+            s_val = x_true + y_true
+            d_val = x_true - y_true
+            ans = x_true
+            q = f"Two numbers sum to {s_val} and their difference is {d_val}. What is the larger number?"
+            py = f"ans = ({s_val} + {d_val}) // 2"
+        elif tpl == "ratio_prop":
+            a = rng.randint(2, 7)
+            b = rng.randint(2, 7)
+            k = rng.randint(3, 15)
+            total = (a + b) * k
+            ans = a * k
+            q = f"Red and blue marbles are in the ratio {a}:{b}. If there are {total} marbles in total, how many are red?"
+            py = f"unit = {total} // ({a} + {b}); ans = {a} * unit"
+        elif tpl == "geometry_area":
+            scale = rng.randint(1, 8)
+            base_tri = rng.choice([(3, 4, 5), (5, 12, 13), (8, 15, 17)])
+            leg1, leg2, hyp = base_tri[0] * scale, base_tri[1] * scale, base_tri[2] * scale
+            if rng.random() < 0.5:
+                ans = (leg1 * leg2) // 2
+                q = f"A right triangle has legs of length {leg1} and {leg2}. What is its area?"
+                py = f"ans = ({leg1} * {leg2}) // 2"
+            else:
+                ans = hyp
+                q = f"A right triangle has legs of length {leg1} and {leg2}. What is the length of its hypotenuse?"
+                py = f"sq = {leg1} ** 2 + {leg2} ** 2; ans = int(sq ** 0.5)"
+        elif tpl == "arithmetic_seq":
+            a1 = rng.randint(1, 15)
+            d = rng.randint(2, 9)
+            n = rng.randint(5, 16)
+            an = a1 + (n - 1) * d
+            ans = (n * (a1 + an)) // 2
+            q = f"Find the sum of the first {n} terms of the arithmetic sequence starting at {a1} with common difference {d}."
+            py = f"an = {a1} + ({n} - 1) * {d}; ans = ({n} * ({a1} + an)) // 2"
+        elif tpl == "fractions_work":
+            m = rng.randint(1, 5)
+            a_base, b_base, tog_base = rng.choice([(6, 3, 2), (12, 4, 3), (12, 6, 4), (15, 10, 6), (20, 5, 4), (24, 8, 6)])
+            a_t, b_t, together = a_base * m, b_base * m, tog_base * m
+            ans = together
+            q = f"Pump A fills a tank in {a_t} hours and Pump B fills it in {b_t} hours. How many hours do both pumps together take?"
+            py = f"ans = ({a_t} * {b_t}) // ({a_t} + {b_t})"
+        else:  # combinatorics_mod
+            n = rng.randint(4, 12)
+            # Choose 2 pairs: n*(n-1)//2 handshakes / edges
+            ans = (n * (n - 1)) // 2
+            q = f"In a room of {n} people, everyone shakes hands with every other person exactly once. How many handshakes occur?"
+            py = f"ans = ({n} * ({n} - 1)) // 2"
 
         img = render_text_structure_32(q, accent_channel=0, size=self.image_size)
         nxt = render_text_structure_32(str(ans), accent_channel=1, size=self.image_size)
@@ -1781,39 +2315,62 @@ class RealDatasetHub:
             ood_y=[],
             concept_tags=("math", "arithmetic", "reasoning"),
             exact_label_target=str(ans),
-            source_dataset="ProgramOfThoughts-Math",
+            source_dataset=f"ProgramOfThoughts-{tpl}",
         )
 
     def sample_real_physics_or_math(self, epoch: str, rng: random.Random):
         from .sandbox import safe_eval_expression
         from .universe import ScientificSample
 
-        # In the `math` epoch: Easy -> Hard curriculum + Program-of-Thoughts (`py: ...`) + GSM8K/MetaMath/Orca + Feynman!
+        # Pure Super-Math Specialist Epoch (100% Math, ZERO physics curve-fitting bleed!):
+        #   - 20% Infinite 12-family Procedural Program-of-Thoughts (`py: ...`)
+        #   - 80% Balanced Stratified Real Math (GSM8K, Numina-TIR, Hendrycks-MATH Train, MetaMath, Orca, SVAMP/ASDiv)
         if epoch == "math":
             prog = max(0.15, min(1.0, float(getattr(self, "curriculum_progress", 1.0))))
-            r = rng.random()
-            if r < 0.22:
+            if rng.random() < 0.20 or not self.gsm8k:
                 return self._sample_procedural_pot_math(rng)
-            if self.gsm8k and (not self.feynman or r < 0.80):
-                # Curriculum slice: start from the easiest/shortest problems and unlock the full pool smoothly!
-                pool_end = max(min(256, len(self.gsm8k)), int(len(self.gsm8k) * min(1.0, 0.25 + 0.75 * prog)))
-                rec_g = self.gsm8k[rng.randrange(pool_end)]
-                think = f"py: {rec_g.pot} -> {rec_g.answer}" if (rec_g.pot and rng.random() < 0.55) else rec_g.steps[:220]
-                img = render_text_structure_32(rec_g.question, accent_channel=0, size=self.image_size)
-                nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
-                return ScientificSample(
-                    epoch="math",
-                    prompt=f"<MATH>{rec_g.question}|",
-                    thinking_trace=think,
-                    target_expr=rec_g.answer,
-                    image=torch.from_numpy(img),
-                    next_image=torch.from_numpy(nxt),
-                    ood_x=[],
-                    ood_y=[],
-                    concept_tags=("math", "arithmetic", "reasoning"),
-                    exact_label_target=rec_g.answer,
-                    source_dataset=f"Math-{rec_g.category}",
-                )
+
+            # Stratified source sampling so large datasets (MetaMath 50K) NEVER drown out GSM8K-PoT or MATH-Train!
+            pool_weights = (
+                ("gsm8k", 0.22),
+                ("numina_math", 0.22),
+                ("hendrycks_math", 0.20),
+                ("metamath", 0.18),
+                ("orca_math", 0.12),
+                ("svamp_asdiv", 0.06),
+            )
+            avail = [(name, w) for name, w in pool_weights if self.math_pools.get(name)]
+            if avail:
+                tot_w = sum(w for _, w in avail)
+                pick = rng.random() * tot_w
+                chosen_pool = self.math_pools[avail[0][0]]
+                acc_w = 0.0
+                for name, w in avail:
+                    acc_w += w
+                    if pick <= acc_w:
+                        chosen_pool = self.math_pools[name]
+                        break
+            else:
+                chosen_pool = self.gsm8k
+
+            pool_end = max(min(128, len(chosen_pool)), int(len(chosen_pool) * min(1.0, 0.25 + 0.75 * prog)))
+            rec_g = chosen_pool[rng.randrange(pool_end)]
+            think = f"py: {rec_g.pot} -> {rec_g.answer}" if (rec_g.pot and rng.random() < 0.60) else rec_g.steps[:240]
+            img = render_text_structure_32(rec_g.question, accent_channel=0, size=self.image_size)
+            nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
+            return ScientificSample(
+                epoch="math",
+                prompt=f"<MATH>{rec_g.question}|",
+                thinking_trace=think,
+                target_expr=rec_g.answer,
+                image=torch.from_numpy(img),
+                next_image=torch.from_numpy(nxt),
+                ood_x=[],
+                ood_y=[],
+                concept_tags=("math", "arithmetic", "reasoning"),
+                exact_label_target=rec_g.answer,
+                source_dataset=f"Math-{rec_g.category}",
+            )
 
         if not self.feynman:
             return None

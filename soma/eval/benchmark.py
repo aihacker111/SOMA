@@ -61,6 +61,16 @@ ALL_BENCHMARK_TASKS: Tuple[str, ...] = (
     "minif2f",
 )
 
+LANG_MATH_BENCHMARK_TASKS: Tuple[str, ...] = (
+    "arc_easy",
+    "arc_challenge",
+    "sciq",
+    "hellaswag",
+    "mmlu_math",
+    "gsm8k",
+    "math500",
+)
+
 _RANDOM_BASELINES: Dict[str, float] = {
     "arc_easy": 25.0,
     "arc_challenge": 25.0,
@@ -400,6 +410,8 @@ def _eval_gsm8k(
 
     correct = 0
     organism.eval()
+    # Raw UTF-8 byte codec needs ~224 bytes for full <THINK> + <ANS> without truncating step-by-step math!
+    math_max_new = 224 if int(getattr(organism, "vocab_size", 280)) == 280 else 96
     for row in ds:
         q = " ".join(str(row["question"]).split()).strip()[:240]
         raw_a = str(row["answer"])
@@ -411,7 +423,7 @@ def _eval_gsm8k(
                 prompt=f"<MATH>{q}|",
                 tokenizer=tokenizer,
                 num_rollouts=best_of,
-                max_new_tokens=96,
+                max_new_tokens=math_max_new,
                 loops=loops,
             )
         else:
@@ -420,7 +432,7 @@ def _eval_gsm8k(
                     image=img,
                     prompt=f"<MATH>{q}|",
                     tokenizer=tokenizer,
-                    max_new_tokens=96,
+                    max_new_tokens=math_max_new,
                     loops=loops,
                     temperature=0.0,
                     include_broca=False,
@@ -462,6 +474,7 @@ def _eval_math500(
 
     correct = 0
     organism.eval()
+    math_max_new = 224 if int(getattr(organism, "vocab_size", 280)) == 280 else 96
     for row in ds:
         q = " ".join(str(row["problem"]).split()).strip()[:240]
         gold = _normalize_math_ans(str(row["answer"]))
@@ -472,7 +485,7 @@ def _eval_math500(
                 prompt=f"<MATH>{q}|",
                 tokenizer=tokenizer,
                 num_rollouts=best_of,
-                max_new_tokens=96,
+                max_new_tokens=math_max_new,
                 loops=loops,
             )
         else:
@@ -481,7 +494,7 @@ def _eval_math500(
                     image=img,
                     prompt=f"<MATH>{q}|",
                     tokenizer=tokenizer,
-                    max_new_tokens=96,
+                    max_new_tokens=math_max_new,
                     loops=loops,
                     temperature=0.0,
                     include_broca=False,

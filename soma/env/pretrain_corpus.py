@@ -1,19 +1,18 @@
-"""Ultra-Fast Tokenizer-Free Raw UTF-8 Byte Corpus Downloader & uint16 Memmap Packer (SOMA v2.0 — ZERO BPE!).
+"""Ultra-Fast Tokenizer-Free Raw UTF-8 Byte Corpus Downloader & uint16 Memmap Packer (SOMA v3.0 — ZERO BPE!).
 
 Supports streaming FULL or capped (`--max-mb`) open corpora from HuggingFace & local files:
+  --- Language Mother + Super-Math Daughter Default Preset (`LANG_MATH_CORPUS_SOURCES`) ---
   - `cosmopedia`   : HuggingFaceTB/smollm-corpus cosmopedia-v2 (textbooks, tutorials, explanations)
   - `fineweb_edu`  : HuggingFaceFW/fineweb-edu (sample-10BT high-educational web prose)
-  - `finemath`     : HuggingFaceTB/finemath (step-by-step math reasoning)
-  - `python_code`  : Clean Python source code & algorithms
   - `tinystories`  : roneneldan/TinyStories (clean English grammar & narrative)
+  - `finemath`     : HuggingFaceTB/finemath (finemath-4plus step-by-step math reasoning)
+  - `openwebmath`  : open-web-math/open-web-math (clean mathematical web derivations & textbooks)
+  - `local_chat`   : All local downloaded everyday conversation JSONLs
+  - `local_math`   : All 6 local downloaded Super-Math SFT JSONLs (GSM8K, MetaMath, Orca, MATH-Train, Numina-TIR, SVAMP/ASDiv)
+  --- Optional Extra Sources ---
   - `simple_wiki`  : Simple English Wikipedia
   - `local_sciq`   : Local downloaded SciQ science Q&A
-  - `local_chat`   : All local downloaded everyday conversation JSONLs
-
-Key Speed Optimization (ZERO accuracy loss):
-  - ZERO BPE training step! Encodes raw UTF-8 bytes directly via C-speed NumPy (`~50-100M bytes/sec`!).
-  - Supports `reuse_raw=True` to instantly repack an existing `raw_corpus.txt` into raw UTF-8 `train.bin`/`val.bin`
-    in seconds without re-downloading gigabytes from HuggingFace!
+  - `python_code`  : Clean Python source code & algorithms
 """
 
 from __future__ import annotations
@@ -21,11 +20,19 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import Dict, Iterator, List, Sequence
+from typing import Dict, Iterator, List, Sequence, Tuple
 
 import numpy as np
 
 from soma.core.byte_codec import BYTE_VOCAB_SIZE, RawByteCodec
+
+LANG_MATH_CORPUS_SOURCES: Tuple[str, ...] = (
+    "cosmopedia",
+    "fineweb_edu",
+    "tinystories",
+    "finemath",
+    "local_chat",
+)
 
 
 def _stream_hf_source(source_name: str, max_bytes: int) -> Iterator[str]:
@@ -56,6 +63,9 @@ def _stream_hf_source(source_name: str, max_bytes: int) -> Iterator[str]:
             ds = load_dataset("HuggingFaceTB/finemath", "finemath-4plus", split="train", streaming=True)
         except Exception:
             ds = load_dataset("HuggingFaceTB/finemath", "infiwebmath-4plus", split="train", streaming=True)
+        field = "text"
+    elif source_name == "openwebmath":
+        ds = load_dataset("open-web-math/open-web-math", split="train", streaming=True)
         field = "text"
     elif source_name == "python_code":
         ds = None
@@ -140,6 +150,35 @@ def _stream_local_chat(data_dir: Path) -> Iterator[str]:
                 yield f"<LANG>{u[:160]}|<ANS>{a[:280]}</ANS>"
 
 
+def _stream_local_math(data_dir: Path) -> Iterator[str]:
+    """Stream all local downloaded Super-Math SFT JSONLs cleanly in SOMA `<MATH>...<THINK>...<ANS>` format."""
+    for fname in (
+        "gsm8k_train.jsonl",
+        "metamath_sft.jsonl",
+        "orca_math_sft.jsonl",
+        "hendrycks_math_train.jsonl",
+        "numina_math_sft.jsonl",
+        "svamp_asdiv_sft.jsonl",
+    ):
+        p = data_dir / fname
+        if not p.exists():
+            continue
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            q = " ".join(str(r.get("question", "")).split()).strip()
+            st = " ".join(str(r.get("steps", "")).split()).strip()
+            pot = str(r.get("pot", "")).strip()
+            ans = str(r.get("answer", "")).strip()
+            if q and ans and (st or pot):
+                think = f"py: {pot} -> {ans}" if pot else st[:260]
+                yield f"<MATH>{q[:240]}|<THINK>{think[:260]}</THINK><ANS>{ans[:36]}</ANS>"
+
+
 def prepare_pretraining_corpus(
     corpus_dir: Path,
     data_dir: Path,
@@ -175,6 +214,8 @@ def prepare_pretraining_corpus(
                     doc_iter = _stream_local_sciq(data_dir)
                 elif src_l == "local_chat":
                     doc_iter = _stream_local_chat(data_dir)
+                elif src_l == "local_math":
+                    doc_iter = _stream_local_math(data_dir)
                 else:
                     doc_iter = _stream_hf_source(src_l, max_bytes)
                 n_docs = 0

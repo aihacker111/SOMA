@@ -548,3 +548,106 @@ def test_god_mode_chat_commands(tmp_path: Path) -> None:
 
     assert mind.handle_command("/status") is True
     assert mind.handle_command("/listen colony") is True
+
+
+# ---------------------------------------------------------------------------
+# 10. Language-Mother + Super-Math-Daughter ONLY Dataset Suite & Zero Bleed
+# ---------------------------------------------------------------------------
+
+
+def test_lang_math_only_dataset_presets_parsers_and_stratified_sampling(tmp_path: Path) -> None:
+    from soma.env import (
+        LANG_MATH_CORPUS_SOURCES,
+        LANG_MATH_DATASETS,
+        LANGUAGE_DATASETS,
+        MATH_DATASETS,
+        RealDatasetHub,
+        prepare_pretraining_corpus,
+    )
+    from soma.env.datasets import _extract_boxed_answer, _extract_python_pot_from_solution
+    from soma.env.sandbox import eval_pot_python
+    from soma.eval import LANG_MATH_BENCHMARK_TASKS
+
+    # 1. Presets MUST strictly exclude Code / Physics / Biology / Lean!
+    excluded_ds = {"code_alpaca", "magicoder", "aifeynman", "minif2f", "arc_agi", "mbpp", "dna_promoters"}
+    assert set(LANG_MATH_DATASETS) == set(LANGUAGE_DATASETS) | set(MATH_DATASETS)
+    assert excluded_ds.isdisjoint(set(LANG_MATH_DATASETS))
+    assert "python_code" not in LANG_MATH_CORPUS_SOURCES
+    assert {"humaneval", "mbpp", "minif2f", "mmlu_cs"}.isdisjoint(set(LANG_MATH_BENCHMARK_TASKS))
+
+    # 2. Nested \boxed{} and safe TIR Python PoT extractors
+    assert _extract_boxed_answer(r"Therefore the fraction is \boxed{\frac{3}{4}}.") == r"\frac{3}{4}"
+    assert _extract_boxed_answer(r"Total = \boxed{12,345}") == "12345"
+    assert _extract_boxed_answer(r"Value is \boxed{$42$}") == "42"
+
+    safe_tir = "Step 1:\n```python\nx = 6 * 7\nprint(x + 3)\n```\nSo \\boxed{45}."
+    pot_ok = _extract_python_pot_from_solution(safe_tir)
+    assert pot_ok == "x = 6 * 7; ans = x + 3"
+    assert eval_pot_python(f"py: {pot_ok}") == "45"
+
+    unsafe_tir = "```python\nimport os\nos.system('echo pwned')\nprint(1)\n```"
+    assert _extract_python_pot_from_solution(unsafe_tir) == ""
+
+    # 3. Build synthetic data_dir containing all 6 Math JSONLs + 1 Chat JSONL + 1 AI-Feynman CSV
+    data_dir = tmp_path / "data_lm"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "everyday_chat.jsonl").write_text(
+        json.dumps({"user": "How are you?", "assistant": "I am doing great!", "category": "everyday"}) + "\n",
+        encoding="utf-8",
+    )
+    math_files = {
+        "gsm8k_train.jsonl": {"question": "What is 12 + 15?", "steps": "12+15=27", "pot": "ans = 12 + 15", "answer": "27", "category": "gsm8k", "difficulty": 1},
+        "metamath_sft.jsonl": {"question": "Solve 3x = 18", "steps": "Divide by 3 to get 6", "pot": "", "answer": "6", "category": "metamath_math", "difficulty": 2},
+        "orca_math_sft.jsonl": {"question": "Buy 4 apples at 3 dollars", "steps": "4*3=12", "pot": "", "answer": "12", "category": "orca_math", "difficulty": 1},
+        "hendrycks_math_train.jsonl": {"question": "Find 2^5 - 2", "steps": "32 - 2 = 30", "pot": "", "answer": "30", "category": "hendrycks_algebra", "difficulty": 3},
+        "numina_math_sft.jsonl": {"question": "Compute sum 1..10", "steps": "10*11/2=55", "pot": "ans = 10 * 11 // 2", "answer": "55", "category": "numina_tir", "difficulty": 2},
+        "svamp_asdiv_sft.jsonl": {"question": "9 birds minus 4 birds", "steps": "9-4=5", "pot": "ans = 9 - 4", "answer": "5", "category": "svamp", "difficulty": 1},
+    }
+    for fname, rec in math_files.items():
+        (data_dir / fname).write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    # Also drop a Feynman file to verify epoch="math" NEVER bleeds physics curves!
+    (data_dir / "FeynmanEquations.csv").write_text(
+        "Filename,Formula,v1_name,v1_low,v1_high\nI.6.2a,x*2,x,1,5\n",
+        encoding="utf-8",
+    )
+
+    hub = RealDatasetHub(data_dir, image_size=16)
+    s = hub.summary()
+    assert s["math_sft_total"] == 6
+    assert s["gsm8k_train"] == 1
+    assert s["hendrycks_math_train"] == 1
+    assert s["numina_math_sft"] == 1
+    assert s["svamp_asdiv_sft"] == 1
+
+    # Verify all 12 procedural PoT math templates execute with 100% exact ground truth in real sandbox!
+    rng = random.Random(101)
+    all_tpls = (
+        "rows", "shop", "speed", "split", "discount", "linear_eq",
+        "system_2x2", "ratio_prop", "geometry_area", "arithmetic_seq",
+        "fractions_work", "combinatorics_mod",
+    )
+    for tpl in all_tpls:
+        samp = hub._sample_procedural_pot_math(rng, forced_template=tpl)
+        got = eval_pot_python(samp.thinking_trace)
+        assert got == samp.target_expr, f"Procedural PoT '{tpl}' mismatch: got={got} vs expected={samp.target_expr}"
+
+    # Verify 120 samples from epoch="math" hit multiple real math pools & ZERO AI-Feynman bleed!
+    seen_sources = set()
+    for _ in range(120):
+        ms = hub.sample_real_physics_or_math("math", rng)
+        assert ms is not None
+        assert ms.source_dataset != "AI-Feynman", "AI-Feynman physics MUST NOT bleed into pure Math epoch!"
+        seen_sources.add(ms.source_dataset)
+    assert len(seen_sources) >= 5
+
+    # 4. Verify pretrain_corpus packs `local_chat,local_math` cleanly into Raw UTF-8 uint16 memmaps
+    corpus_dir = tmp_path / "corpus_lm"
+    info = prepare_pretraining_corpus(
+        corpus_dir=corpus_dir,
+        data_dir=data_dir,
+        sources=("local_chat", "local_math"),
+        max_mb_per_source=1.0,
+    )
+    assert (corpus_dir / "train.bin").exists() and (corpus_dir / "byte_codec.json").exists()
+    assert int(info["train_tokens"]) > 0
+

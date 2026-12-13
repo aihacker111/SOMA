@@ -26,13 +26,14 @@ from soma.core import (
 )
 from soma.env import (
     DATASET_URLS,
+    LANG_MATH_CORPUS_SOURCES,
     RealDatasetHub,
     ScientificUniverse,
     download_real_datasets,
     prepare_pretraining_corpus,
     verify_in_sandbox,
 )
-from soma.eval import ALL_BENCHMARK_TASKS, run_benchmark_suite
+from soma.eval import ALL_BENCHMARK_TASKS, LANG_MATH_BENCHMARK_TASKS, run_benchmark_suite
 from soma.interface import InteractiveTerminalMind
 from soma.memory import CellularLanguageTranslator, EpisodicSporeBank, SharedHippocampus, format_reasoning_report
 from soma.training import CellularEvolutionEngine, LanguagePretrainer, run_endosymbiotic_assimilation
@@ -580,8 +581,11 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
         run_dir, runtime.device, allow_migrate=bool(args.allow_migrate)
     )
 
-    if args.tasks.strip().lower() == "all":
+    t_arg = args.tasks.strip().lower()
+    if t_arg == "all":
         tasks = list(ALL_BENCHMARK_TASKS)
+    elif t_arg in {"lang_math", "language_math", "math_lang"}:
+        tasks = list(LANG_MATH_BENCHMARK_TASKS)
     else:
         tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
 
@@ -640,16 +644,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_dl = sub.add_parser("download-data", help="Download real open datasets (Smol-SmolTalk, Dolly-15k, SciQ, AI Feynman, MiniF2F, ARC-AGI, MBPP, DNA)")
+    p_dl = sub.add_parser("download-data", help="Download real open datasets (default: `lang_math` = Language Mother + Super-Math Daughter ONLY!)")
     p_dl.add_argument("--data-dir", default="data")
-    p_dl.add_argument("--datasets", default="all", help=f"Comma-separated list from: all,{','.join(DATASET_URLS.keys())}")
+    p_dl.add_argument(
+        "--datasets",
+        default="lang_math",
+        help=f"Presets (`lang_math`, `language`, `math`, `all`) or comma-separated names from: {','.join(DATASET_URLS.keys())}",
+    )
     p_dl.set_defaults(func=cmd_download_data)
 
-    p_prep = sub.add_parser("prepare-corpus", help="Pack raw UTF-8 byte stream into train.bin/val.bin (ZERO BPE!)")
+    p_prep = sub.add_parser("prepare-corpus", help="Pack raw UTF-8 byte stream into train.bin/val.bin (ZERO BPE! Default: Language + Math ONLY)")
     p_prep.add_argument(
         "--sources",
-        default="cosmopedia,fineweb_edu,finemath,python_code,tinystories",
-        help="Sources: cosmopedia,fineweb_edu,finemath,python_code,tinystories,simple_wiki,local_sciq,local_chat",
+        default=",".join(LANG_MATH_CORPUS_SOURCES),
+        help="Sources: cosmopedia,fineweb_edu,tinystories,finemath,openwebmath,local_chat,local_math,simple_wiki,local_sciq,python_code",
     )
     p_prep.add_argument("--max-mb", type=float, default=0.0, help="MB cap per source (0 = FULL dataset!)")
     p_prep.add_argument("--vocab-size", type=int, default=BYTE_VOCAB_SIZE, help="Raw UTF-8 byte sensory size (fixed 280, 0 BPE!)")
@@ -710,7 +718,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--steps-per-epoch", type=int, default=60)
     p_evolve.add_argument("--batch-size", type=int, default=32)
     p_evolve.add_argument("--tournament-candidates", type=int, default=3)
-    p_evolve.add_argument("--epochs", default="language,math,proof,physics,biology,cs")
+    p_evolve.add_argument("--epochs", default="language,math", help="Comma-separated epochs (default: `language,math` for Language Mother + Super-Math Daughters)")
     p_evolve.add_argument("--native-lean", action="store_true")
     p_evolve.add_argument("--no-self-surgery", action="store_true", help="Disable Level 1+2 Meta-Surgeon self-surgery (for ablation)")
     p_evolve.add_argument("--eco-selection", action="store_true", help="Enable biological ATP-driven organic Mitosis & Apoptosis")
@@ -725,7 +733,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_assim = sub.add_parser("assimilate", help="Endosymbiotic Assimilation: compress multi-cell Colony into 1 Mother + Mitochondrial Plasmids (~1.78M)")
     p_assim.add_argument("--resume", required=True, help="Source multi-cell Colony checkpoint directory")
     p_assim.add_argument("--run-dir", required=True, help="Destination directory for assimilated compact 1-cell Mother")
-    p_assim.add_argument("--epochs", default="language,math,cs", help="Comma-separated domains to preserve during distillation")
+    p_assim.add_argument("--epochs", default="language,math", help="Comma-separated domains to preserve during distillation (default: `language,math`)")
     p_assim.add_argument("--steps", type=int, default=400, help="Colony-to-Mother KL + CE + Fisher EWC self-distillation steps")
     p_assim.add_argument("--batch-size", type=int, default=16)
     p_assim.add_argument("--loops", type=int, default=None)
@@ -744,7 +752,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_reason = sub.add_parser("reason", help="Show step-by-step reasoning + Hippocampus <MEM> + English FSQ translation")
     p_reason.add_argument("--run-dir", required=True)
-    p_reason.add_argument("--epoch", default="proof", choices=["language", "voice", "math", "proof", "physics", "biology", "cs"])
+    p_reason.add_argument("--epoch", default="math", choices=["language", "voice", "math", "proof", "physics", "biology", "cs"])
     p_reason.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
     p_reason.add_argument("--data-dir", default="data")
     p_reason.add_argument("--samples", type=int, default=3)
@@ -779,8 +787,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--amp", action="store_true", help="Enable AMP mixed precision on CUDA")
     p_bench.add_argument(
         "--tasks",
-        default="arc_easy,sciq,mmlu_math,mmlu_cs,gsm8k,math500,humaneval,mbpp,minif2f",
-        help=f"Comma-separated tasks or 'all'. Valid: {','.join(ALL_BENCHMARK_TASKS)}",
+        default="lang_math",
+        help=f"Presets (`lang_math`, `all`) or comma-separated tasks. Valid: {','.join(ALL_BENCHMARK_TASKS)}",
     )
     p_bench.add_argument("--loops", type=int, default=24, help="Thinking loops for evaluation")
     p_bench.add_argument("--loop-sweep", default="", help="Optional comma-separated loop depths to compare (e.g. 6,12,24)")

@@ -70,47 +70,50 @@ pip install -r requirements.txt
 python main.py inspect --device cpu --data-mode synthetic
 ```
 
-### 2. Tải dữ liệu thật & đóng gói Byte Corpus (ZERO BPE)
+### 2. Tải dữ liệu Language + Super-Math ONLY & đóng gói Byte Corpus (ZERO BPE)
 ```bash
-python main.py download-data --data-dir data
-python main.py prepare-corpus --corpus-dir data/corpus_v2 --data-dir data --max-mb 0
+# Mặc định `--datasets lang_math` chỉ tải 14 bộ Language Mẹ (8) + Super-Math Con (6) — ZERO code/physics/bio/lean!
+python main.py download-data --data-dir data --datasets lang_math
+
+# Mặc định đóng gói raw UTF-8 thuần Ngôn ngữ + Toán (`cosmopedia,fineweb_edu,tinystories,finemath,local_chat`)
+python main.py prepare-corpus --corpus-dir data/corpus_lang_math --data-dir data --max-mb 0
 ```
+*(Tùy chọn nâng cao: thêm `openwebmath,local_math` vào `--sources` để tăng đậm toán ngay từ Phase 1, hoặc dùng `--datasets all` nếu muốn mở rộng sang code/vật lý/sinh học về sau.)*
 
 ### 3. Giai đoạn 1 — Pretraining Tế bào Mẹ Ngôn ngữ (Muon + H-Net + DeltaNet + MTP)
 ```bash
 python main.py pretrain-lang \
-  --corpus-dir data/corpus_v2 \
+  --corpus-dir data/corpus_lang_math \
   --chat-dir data --chat-mix 0.12 \
-  --run-dir runs/soma_v3_pretrain \
+  --run-dir runs/soma_v3_lang_mother \
   --device cuda:0 --amp --compile \
   --steps 12000 --batch-size 128 --grad-accum 2 --seq-len 512 \
   --loops 16 --bptt-loops 8 --max-cells 5 \
   --lr 2.0e-3 --warmup-steps 400
 ```
 
-### 4. Giai đoạn 2 — Tiến hóa Quần thể Sinh học (DNA/ATP + Asymmetric Colony + GOD Language + Causal COCONUT + Process GRPO)
+### 4. Giai đoạn 2 — Tiến hóa Tế bào Mẹ Ngôn ngữ + Tế bào Con Siêu Toán (DNA/ATP + Asymmetric Colony + GOD Language + Causal COCONUT + Process GRPO)
 ```bash
 python main.py evolve \
-  --resume runs/soma_v3_pretrain \
-  --run-dir runs/soma_v3_colony \
+  --resume runs/soma_v3_lang_mother \
+  --run-dir runs/soma_v3_lang_math_colony \
   --device cuda:0 --amp \
   --data-mode real --data-dir data \
-  --epochs language,math,proof,physics,biology,cs \
-  --steps-per-epoch 1500 --batch-size 48 \
+  --epochs language,math \
+  --steps-per-epoch 2500 --batch-size 48 \
   --loops 16 --bptt-loops 8 --target-cells 5 --max-cells 5 \
   --train-latent-steps 2 --eco-selection \
-  --grpo-steps 100 --grpo-group 4
+  --grpo-steps 250 --grpo-group 4
 ```
-*(Bật `--eco-selection` để phân bào/chết rụng chạy bằng năng lượng ATP tự nhiên; bỏ `--eco-selection` nếu muốn lịch phân bào định sẵn. GRPO ở epoch `proof` tự động bỏ qua nếu chưa bật `--native-lean`.)*
 
-### 5. Giai đoạn 3 — Thôn phệ Nội cộng sinh (`5 tế bào 4.74M -> 1 Tế bào Mẹ + 4 Plasmid Ti thể ~1.78M`)
+### 5. Giai đoạn 3 — Thôn phệ Nội cộng sinh (`5 tế bào 4.74M -> 1 Tế bào Mẹ + Plasmid Ti thể ~1.78M`)
 ```bash
 python main.py assimilate \
-  --resume runs/soma_v3_colony \
+  --resume runs/soma_v3_lang_math_colony \
   --run-dir runs/soma_v3_mother_assimilated \
   --device cuda:0 --amp \
   --data-mode real --data-dir data \
-  --epochs language,math,cs,physics,biology \
+  --epochs language,math \
   --steps 600 --batch-size 24 --loops 16 \
   --plasmid-rank 12 --ewc-lambda 0.08 --max-lang-degrade 0.12
 ```
@@ -126,12 +129,12 @@ Lệnh GOD Mode & Sinh học trong terminal:
 * `/reward [amt]` / `/penalize [amt]` — Thưởng/phạt ATP trực tiếp từ GOD (đồng thời đẩy nhanh tiến hóa ngôn ngữ về tiếng Anh).
 * `/status`, `/lang`, `/loops <N>`, `/fast <tol|off>`, `/read <file>`, `/see <img>`, `/voice on|off`, `/teach <think> | <ans>`, `/addfact <fact>`, `/surgery`, `/sleep`.
 
-### 7. Phân tích Quần thể, Nhật ký Ngôn ngữ & Chấm điểm Chuẩn
+### 7. Phân tích Quần thể, Nhật ký Ngôn ngữ & Chấm điểm Chuẩn (Language + Math)
 ```bash
 python main.py analyze --run-dir runs/soma_v3_mother_assimilated
 python main.py benchmark \
   --run-dir runs/soma_v3_mother_assimilated \
-  --tasks arc_easy,sciq,mmlu_math,mmlu_cs,gsm8k,math500,humaneval,mbpp,minif2f \
+  --tasks lang_math \
   --loop-sweep 8,16,24 --limit 200 --device cuda:0 --amp
 ```
 
