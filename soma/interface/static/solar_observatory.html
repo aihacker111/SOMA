@@ -1,0 +1,812 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SOMA v3.1 — 3D Solar-System Evolutionary Observatory (8 Planets × 10 Monster Slots)</title>
+  <style>
+    :root {
+      --bg: #030712;
+      --panel: rgba(9, 15, 30, 0.78);
+      --border: rgba(56, 189, 248, 0.24);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --magenta: #e879f9;
+      --red: #f87171;
+      --gold: #facc15;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: radial-gradient(circle at 50% 45%, #0a142d 0%, #030712 72%);
+      color: var(--text);
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #viewport { position: fixed; inset: 0; width: 100%; height: 100%; }
+    #fallback2d { position: fixed; inset: 0; width: 100%; height: 100%; display: none; }
+
+    /* Top Telemetry Bar */
+    .topbar {
+      position: fixed; top: 12px; left: 12px; right: 12px; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 16px; border-radius: 14px;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-dot {
+      width: 11px; height: 11px; border-radius: 50%;
+      background: var(--emerald); box-shadow: 0 0 14px var(--emerald);
+      animation: pulse 1.8s infinite;
+    }
+    @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.82); } }
+    .brand h1 { font-size: 14px; font-weight: 700; letter-spacing: 0.04em; }
+    .badge {
+      font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+      padding: 3px 8px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .badge.stage { background: rgba(232, 121, 249, 0.16); color: var(--magenta); border-color: rgba(232, 121, 249, 0.35); }
+    .metrics-strip { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+    .kpi { display: flex; flex-direction: column; min-width: 72px; }
+    .kpi .lbl { font-size: 10px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.06em; }
+    .kpi .val { font-size: 15px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .controls { display: flex; gap: 6px; align-items: center; }
+    button {
+      cursor: pointer; border: 1px solid rgba(148, 163, 184, 0.28);
+      background: rgba(15, 23, 42, 0.85); color: var(--text);
+      padding: 6px 10px; border-radius: 9px; font-size: 11px; font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    button:hover { border-color: var(--cyan); color: #fff; transform: translateY(-1px); }
+    button.primary { background: rgba(56, 189, 248, 0.22); border-color: var(--cyan); color: var(--cyan); }
+    button.gold { background: rgba(250, 204, 21, 0.18); border-color: var(--gold); color: var(--gold); }
+    button.danger { background: rgba(248, 113, 113, 0.18); border-color: var(--red); color: var(--red); }
+
+    /* Side Panels */
+    .panel {
+      position: fixed; top: 76px; bottom: 132px; z-index: 15;
+      width: 300px; padding: 12px; border-radius: 14px;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); overflow-y: auto;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .panel.left { left: 12px; }
+    .panel.right { right: 12px; width: 325px; }
+    .panel h2 {
+      font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--cyan); border-bottom: 1px solid rgba(148, 163, 184, 0.16); padding-bottom: 6px;
+    }
+    .planet-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 9px; border-radius: 10px; cursor: pointer;
+      background: rgba(15, 23, 42, 0.55); border: 1px solid transparent; transition: all 0.15s;
+    }
+    .planet-row:hover, .planet-row.active {
+      border-color: var(--cyan); background: rgba(30, 41, 59, 0.85);
+    }
+    .p-swatch { width: 11px; height: 11px; border-radius: 50%; flex-shrink: 0; }
+    .p-info { flex: 1; min-width: 0; }
+    .p-name { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .p-sub { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .p-stat { font-size: 11px; font-family: ui-monospace, monospace; color: var(--emerald); text-align: right; }
+
+    /* Slot Grid */
+    .slot-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; }
+    .slot-chip {
+      padding: 5px 4px; border-radius: 8px; text-align: center; cursor: pointer;
+      background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.22);
+      font-size: 10px; font-family: ui-monospace, monospace; transition: all 0.15s;
+    }
+    .slot-chip:hover, .slot-chip.active { border-color: var(--gold); background: rgba(250, 204, 21, 0.15); }
+    .slot-chip .sid { font-weight: 700; display: block; }
+    .slot-chip .satp { font-size: 9px; color: var(--emerald); }
+
+    /* Inspector details */
+    .kv { display: flex; justify-content: space-between; font-size: 11px; padding: 2px 0; }
+    .kv .k { color: var(--muted); }
+    .kv .v { font-family: ui-monospace, monospace; font-weight: 600; }
+    .bar-wrap { margin: 3px 0; }
+    .bar-head { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-bottom: 2px; }
+    .bar-track { height: 6px; border-radius: 99px; background: rgba(148, 163, 184, 0.18); overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 99px; transition: width 0.35s ease; }
+    .codebox {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; line-height: 1.45;
+      background: rgba(2, 6, 23, 0.82); border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 8px; padding: 7px 9px; color: #cbd5e1; word-break: break-word;
+    }
+    .codebox.ok { border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0; }
+    .codebox.err { border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
+    .utterance {
+      font-style: italic; color: var(--magenta); font-size: 11.5px;
+      padding: 6px 9px; border-radius: 8px; background: rgba(232, 121, 249, 0.08);
+      border: 1px solid rgba(232, 121, 249, 0.25);
+    }
+    #sparkCanvas { width: 100%; height: 92px; border-radius: 8px; background: rgba(2, 6, 23, 0.65); }
+
+    /* Bottom Event Log Ticker */
+    .bottombar {
+      position: fixed; left: 12px; right: 12px; bottom: 12px; height: 108px; z-index: 15;
+      padding: 10px 14px; border-radius: 14px;
+      background: var(--panel); border: 1px solid var(--border); backdrop-filter: blur(14px);
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .bottombar-head { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--cyan); text-transform: uppercase; letter-spacing: 0.07em; }
+    .events-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; font-family: ui-monospace, monospace; font-size: 11px; }
+    .ev-item { display: flex; gap: 8px; align-items: baseline; }
+    .ev-tag { font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 4px; text-transform: uppercase; flex-shrink: 0; }
+    .ev-birth { background: rgba(52, 211, 153, 0.2); color: var(--emerald); }
+    .ev-death { background: rgba(248, 113, 113, 0.2); color: var(--red); }
+    .ev-migration { background: rgba(56, 189, 248, 0.2); color: var(--cyan); }
+    .ev-counterexample { background: rgba(232, 121, 249, 0.22); color: var(--magenta); }
+    .ev-god_reward { background: rgba(250, 204, 21, 0.22); color: var(--gold); }
+    .ev-god_penalize { background: rgba(248, 113, 113, 0.25); color: var(--red); }
+
+    /* Floating 3D labels */
+    #labelsLayer { position: fixed; inset: 0; pointer-events: none; z-index: 8; overflow: hidden; }
+    .p3d-label {
+      position: absolute; transform: translate(-50%, -100%);
+      font-size: 10px; font-weight: 700; white-space: nowrap;
+      padding: 2px 6px; border-radius: 6px;
+      background: rgba(2, 6, 23, 0.72); border: 1px solid rgba(148, 163, 184, 0.28);
+      text-shadow: 0 1px 4px #000;
+    }
+    @media (max-width: 1050px) { .panel { width: 245px; } .panel.right { width: 265px; } }
+  </style>
+</head>
+<body>
+  <div id="viewport"></div>
+  <canvas id="fallback2d"></canvas>
+  <div id="labelsLayer"></div>
+
+  <!-- Top Cosmology Telemetry Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot" id="liveDot"></div>
+      <div>
+        <h1>SOMA v3.1 · 3D Solar-System Observatory</h1>
+      </div>
+      <span class="badge" id="modeBadge">CONNECTING</span>
+      <span class="badge stage" id="langBadge">PROTO -> GOD</span>
+    </div>
+
+    <div class="metrics-strip">
+      <div class="kpi"><span class="lbl">Generation</span><span class="val" id="kGen">0</span></div>
+      <div class="kpi"><span class="lbl">Born / Died</span><span class="val" id="kLife">0 / 0</span></div>
+      <div class="kpi"><span class="lbl">Proof FP</span><span class="val" style="color:var(--emerald)" id="kFP">0.0%</span></div>
+      <div class="kpi"><span class="lbl">Isomorphic</span><span class="val" style="color:var(--cyan)" id="kIso">0.0%</span></div>
+      <div class="kpi"><span class="lbl">Migrations</span><span class="val" style="color:var(--amber)" id="kMig">0</span></div>
+      <div class="kpi"><span class="lbl">Proof Tool</span><span class="val" style="font-size:12px;color:var(--magenta)" id="kBackend">sympy</span></div>
+    </div>
+
+    <div class="controls">
+      <button class="primary" onclick="focusTarget('sun')">☀ Sun</button>
+      <button onclick="resetCamera()">⟳ Reset View</button>
+      <button id="pauseBtn" onclick="sendGodAction('toggle_pause')">⏸ Pause</button>
+    </div>
+  </header>
+
+  <!-- Left Panel: 8 Solar Planets + Fitness Curves -->
+  <aside class="panel left">
+    <h2>8 Ecological Planets (Language + Math)</h2>
+    <div id="planetsList"></div>
+    <h2>First-Principles Evolution Curve</h2>
+    <canvas id="sparkCanvas" width="272" height="92"></canvas>
+    <div style="font-size:10px;color:var(--muted);display:flex;justify-content:space-between;">
+      <span style="color:var(--emerald)">● First-Principles Proof</span>
+      <span style="color:var(--cyan)">● Isomorphic</span>
+      <span style="color:var(--gold)">● Mean Fit</span>
+    </div>
+  </aside>
+
+  <!-- Right Panel: 10 Monster Slots + Deep Inspector + GOD Controls -->
+  <aside class="panel right">
+    <h2>10 Living Monster Slots (Click to Inspect)</h2>
+    <div class="slot-grid" id="slotGrid"></div>
+    <h2 id="inspTitle">Monster #1 Inspector</h2>
+    <div id="inspectorBody"></div>
+    <h2>GOD Intervention Controls</h2>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+      <button class="gold" onclick="godActSelected('reward')">⚡ Reward ATP</button>
+      <button class="danger" onclick="godActSelected('penalize')">🔥 Penalize ATP</button>
+      <button class="primary" onclick="godActSelected('migrate')">🚀 Migrate Planet</button>
+      <button onclick="godActSelected('inject_counterexample')">🧪 Fire Counterex.</button>
+    </div>
+  </aside>
+
+  <!-- Bottom Live Cosmology Event Feed -->
+  <footer class="bottombar">
+    <div class="bottombar-head">
+      <span>Live Proof-Guided Evolution Stream (Birth · Crossover · Migration · Counterexamples · Death)</span>
+      <span style="color:var(--muted);font-size:10px;">Drag 3D Space to Orbit · Scroll to Zoom · Click Planet/Monster</span>
+    </div>
+    <div class="events-list" id="eventsList"></div>
+  </footer>
+
+  <!-- Three.js WebGL (with seamless built-in 2.5D Canvas fallback if offline!) -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+  <script>
+    const ARCHETYPE_COLORS = {
+      Explorer: 0x38bdf8,
+      Communicator: 0xe879f9,
+      Precision: 0x34d399,
+      Skeptic: 0xfbbf24,
+      Balanced: 0x94a3b8,
+      Root: 0xfacc15,
+    };
+
+    function colorForSlot(slot) {
+      if (slot.is_root) return ARCHETYPE_COLORS.Root;
+      const a = (slot.archetype || "");
+      for (const k of Object.keys(ARCHETYPE_COLORS)) {
+        if (a.includes(k)) return ARCHETYPE_COLORS[k];
+      }
+      return ARCHETYPE_COLORS.Balanced;
+    }
+    function hexStr(n) { return "#" + n.toString(16).padStart(6, "0"); }
+
+    let latestState = null;
+    let selectedSlotId = 0;
+    let selectedPlanetIdx = null;
+    let lastEventCount = 0;
+    let seenEventKeys = new Set();
+
+    // =========================================================================
+    // 3D Three.js Solar-System Engine (with automatic 2.5D Canvas fallback!)
+    // =========================================================================
+    let useThree = typeof window.THREE !== "undefined";
+    let scene, camera, renderer, sunMesh, sunCorona, raycaster;
+    let planetMeshes = [];
+    let planetAngles = [0.4, 1.3, 2.1, 3.2, 4.3, 5.1, 0.9, 3.9];
+    let monsterMeshes = [];
+    let activeEffects = []; // { mesh, type, t, dur, from, to, ctrl }
+    let camYaw = 0.65, camPitch = 0.56, camDist = 76;
+    let camTarget = { x: 0, y: 0, z: 0 };
+    let focusMode = "sun"; // "sun" | "planet:<idx>" | "slot:<id>"
+    let dragging = false, lastMX = 0, lastMY = 0;
+    let labelEls = [];
+
+    function makePlanetTexture(baseHex, accentHex, idx) {
+      const c = document.createElement("canvas");
+      c.width = 256; c.height = 128;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = baseHex;
+      ctx.fillRect(0, 0, 256, 128);
+      for (let i = 0; i < 18; i++) {
+        ctx.fillStyle = accentHex;
+        ctx.globalAlpha = 0.14 + (i % 4) * 0.06;
+        const y = (i * 11 + idx * 7) % 128;
+        ctx.fillRect(0, y, 256, 3 + (i % 5));
+      }
+      for (let k = 0; k < 24; k++) {
+        ctx.beginPath();
+        ctx.fillStyle = k % 2 === 0 ? accentHex : "#020617";
+        ctx.globalAlpha = 0.16;
+        ctx.arc((k * 43 + idx * 29) % 256, (k * 31 + idx * 17) % 128, 3 + (k % 9), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    function initThree() {
+      const vp = document.getElementById("viewport");
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.5, 600);
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      vp.appendChild(renderer.domElement);
+      raycaster = new THREE.Raycaster();
+
+      // Lighting: bright solar core + soft cosmic ambient
+      scene.add(new THREE.AmbientLight(0x64748b, 0.85));
+      const sunLight = new THREE.PointLight(0xfff3c4, 2.8, 220);
+      scene.add(sunLight);
+
+      // Deep 3D Starfield (2,200 stars)
+      const starPos = new Float32Array(2200 * 3);
+      const starCol = new Float32Array(2200 * 3);
+      const palette = [new THREE.Color(0xffffff), new THREE.Color(0x93c5fd), new THREE.Color(0xfde68a), new THREE.Color(0xe879f9)];
+      for (let i = 0; i < 2200; i++) {
+        const r = 110 + Math.random() * 230;
+        const th = Math.random() * Math.PI * 2;
+        const ph = Math.acos(2 * Math.random() - 1);
+        starPos[i * 3] = r * Math.sin(ph) * Math.cos(th);
+        starPos[i * 3 + 1] = r * Math.cos(ph);
+        starPos[i * 3 + 2] = r * Math.sin(ph) * Math.sin(th);
+        const c = palette[i % palette.length];
+        starCol[i * 3] = c.r; starCol[i * 3 + 1] = c.g; starCol[i * 3 + 2] = c.b;
+      }
+      const starGeo = new THREE.BufferGeometry();
+      starGeo.setAttribute("position", new THREE.BufferAttribute(starPos, 3));
+      starGeo.setAttribute("color", new THREE.BufferAttribute(starCol, 3));
+      scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ size: 0.9, vertexColors: true, transparent: true, opacity: 0.85 })));
+
+      // Central Sun (SOMA Language Mother + GOD Sun)
+      const sunTex = makePlanetTexture("#f59e0b", "#fef08a", 99);
+      sunMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(4.2, 36, 36),
+        new THREE.MeshBasicMaterial({ map: sunTex })
+      );
+      sunMesh.userData = { kind: "sun" };
+      scene.add(sunMesh);
+
+      sunCorona = new THREE.Mesh(
+        new THREE.SphereGeometry(5.15, 32, 32),
+        new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.22, wireframe: false, side: THREE.BackSide })
+      );
+      scene.add(sunCorona);
+
+      // Orbit drag & click raycast
+      const dom = renderer.domElement;
+      dom.addEventListener("pointerdown", (e) => { dragging = true; lastMX = e.clientX; lastMY = e.clientY; });
+      window.addEventListener("pointerup", () => { dragging = false; });
+      window.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - lastMX, dy = e.clientY - lastMY;
+        lastMX = e.clientX; lastMY = e.clientY;
+        camYaw -= dx * 0.0055;
+        camPitch = Math.max(0.12, Math.min(1.42, camPitch + dy * 0.0055));
+      });
+      dom.addEventListener("wheel", (e) => {
+        camDist = Math.max(18, Math.min(140, camDist + e.deltaY * 0.045));
+      }, { passive: true });
+      dom.addEventListener("click", (e) => {
+        const rect = dom.getBoundingClientRect();
+        const mouse = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+        raycaster.setFromCamera(mouse, camera);
+        const objs = [...monsterMeshes, ...planetMeshes, sunMesh];
+        const hits = raycaster.intersectObjects(objs, false);
+        if (hits.length > 0) {
+          const ud = hits[0].object.userData || {};
+          if (ud.kind === "monster") { selectedSlotId = ud.slotId; focusMode = "slot:" + ud.slotId; renderInspector(); }
+          else if (ud.kind === "planet") { selectedPlanetIdx = ud.planetIdx; focusMode = "planet:" + ud.planetIdx; renderPanels(); }
+          else if (ud.kind === "sun") { focusTarget("sun"); }
+        }
+      });
+      window.addEventListener("resize", () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+    }
+
+    function ensureSolarEntities(state) {
+      if (!useThree || planetMeshes.length > 0) return;
+      const labelsRoot = document.getElementById("labelsLayer");
+      labelsRoot.innerHTML = "";
+      labelEls = [];
+
+      state.planets.forEach((p, idx) => {
+        // Elliptical Orbit Track
+        const pts = [];
+        for (let a = 0; a <= 96; a++) {
+          const t = (a / 96) * Math.PI * 2;
+          pts.push(new THREE.Vector3(Math.cos(t) * p.orbit_radius, 0, Math.sin(t) * p.orbit_radius));
+        }
+        const orbitGeo = new THREE.BufferGeometry().setFromPoints(pts);
+        const orbitMat = new THREE.LineBasicMaterial({
+          color: p.is_adversarial ? 0xc084fc : 0x38bdf8,
+          transparent: true,
+          opacity: p.is_adversarial ? 0.36 : 0.20,
+        });
+        scene.add(new THREE.Line(orbitGeo, orbitMat));
+
+        const tex = makePlanetTexture(p.color_hex, p.accent_hex, idx);
+        const mesh = new THREE.Mesh(
+          new THREE.SphereGeometry(p.radius, 28, 28),
+          new THREE.MeshStandardMaterial({ map: tex, roughness: 0.62, metalness: 0.12 })
+        );
+        mesh.userData = { kind: "planet", planetIdx: idx };
+        if (p.has_rings) {
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(p.radius * 1.35, p.radius * 2.25, 48),
+            new THREE.MeshBasicMaterial({ color: 0xfef08a, side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+          );
+          ring.rotation.x = Math.PI / 2.4;
+          mesh.add(ring);
+        }
+        if (p.is_adversarial) {
+          const shield = new THREE.Mesh(
+            new THREE.SphereGeometry(p.radius * 1.32, 18, 18),
+            new THREE.MeshBasicMaterial({ color: 0xc084fc, wireframe: true, transparent: true, opacity: 0.28 })
+          );
+          mesh.add(shield);
+        }
+        scene.add(mesh);
+        planetMeshes.push(mesh);
+
+        const lbl = document.createElement("div");
+        lbl.className = "p3d-label";
+        lbl.style.color = p.accent_hex;
+        lbl.textContent = `${p.planet_name} · ${p.title}`;
+        labelsRoot.appendChild(lbl);
+        labelEls.push(lbl);
+      });
+
+      // Create K = 10 Living Monster Slot Meshes (bio-crystalline octahedra + glowing halo!)
+      state.slots.forEach((slot) => {
+        const col = colorForSlot(slot);
+        const m = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.62, 1),
+          new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.55, roughness: 0.25, metalness: 0.4 })
+        );
+        const halo = new THREE.Mesh(
+          new THREE.TorusGeometry(0.95, 0.05, 8, 28),
+          new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.65 })
+        );
+        halo.rotation.x = Math.PI / 2;
+        m.add(halo);
+        m.userData = { kind: "monster", slotId: slot.slot_id };
+        scene.add(m);
+        monsterMeshes.push(m);
+      });
+    }
+
+    function spawn3DEventEffect(ev) {
+      if (!useThree || !planetMeshes.length) return;
+      if (ev.kind === "migration" && ev.from_planet != null && ev.to_planet != null) {
+        const fromP = planetMeshes[ev.from_planet].position.clone();
+        const toP = planetMeshes[ev.to_planet].position.clone();
+        const ctrl = fromP.clone().lerp(toP, 0.5).add(new THREE.Vector3(0, 8.5, 0));
+        const comet = new THREE.Mesh(
+          new THREE.SphereGeometry(0.42, 12, 12),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+        );
+        scene.add(comet);
+        activeEffects.push({ mesh: comet, type: "arc", t: 0, dur: 1.5, from: fromP, to: toP, ctrl });
+      } else if (ev.kind === "counterexample" && ev.from_planet != null) {
+        const fromP = planetMeshes[ev.from_planet].position.clone();
+        const toP = planetMeshes[7].position.clone();
+        const ctrl = fromP.clone().lerp(toP, 0.5).add(new THREE.Vector3(0, 11.0, 0));
+        const bolt = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.45, 0),
+          new THREE.MeshBasicMaterial({ color: 0xe879f9 })
+        );
+        scene.add(bolt);
+        activeEffects.push({ mesh: bolt, type: "arc", t: 0, dur: 1.2, from: fromP, to: toP, ctrl });
+      } else if ((ev.kind === "birth" || ev.kind === "death") && ev.planet_idx != null) {
+        const pos = planetMeshes[ev.planet_idx].position.clone();
+        const col = ev.kind === "birth" ? 0x34d399 : 0xf87171;
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(0.6, 1.0, 32),
+          new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+        );
+        ring.position.copy(pos);
+        ring.rotation.x = Math.PI / 2;
+        scene.add(ring);
+        activeEffects.push({ mesh: ring, type: "burst", t: 0, dur: 1.1 });
+      } else if ((ev.kind === "god_reward" || ev.kind === "god_penalize") && ev.planet_idx != null) {
+        const toP = planetMeshes[ev.planet_idx].position.clone();
+        const col = ev.kind === "god_reward" ? 0xfacc15 : 0xf87171;
+        const flare = new THREE.Mesh(
+          new THREE.SphereGeometry(0.55, 14, 14),
+          new THREE.MeshBasicMaterial({ color: col })
+        );
+        scene.add(flare);
+        activeEffects.push({ mesh: flare, type: "arc", t: 0, dur: 0.9, from: new THREE.Vector3(0, 0, 0), to: toP, ctrl: toP.clone().multiplyScalar(0.5).add(new THREE.Vector3(0, 5, 0)) });
+      }
+    }
+
+    function animateThree(nowMs) {
+      requestAnimationFrame(animateThree);
+      const t = nowMs * 0.001;
+      if (sunMesh) {
+        sunMesh.rotation.y += 0.003;
+        const sPulse = 1.0 + 0.05 * Math.sin(t * 2.4);
+        sunCorona.scale.set(sPulse, sPulse, sPulse);
+      }
+
+      if (latestState && planetMeshes.length === latestState.planets.length) {
+        latestState.planets.forEach((p, idx) => {
+          planetAngles[idx] += p.orbit_speed * 0.0045;
+          const m = planetMeshes[idx];
+          m.position.set(Math.cos(planetAngles[idx]) * p.orbit_radius, 0, Math.sin(planetAngles[idx]) * p.orbit_radius);
+          m.rotation.y += 0.008;
+
+          // Update 2D projected screen label
+          const v = m.position.clone().add(new THREE.Vector3(0, p.radius + 1.0, 0)).project(camera);
+          const lbl = labelEls[idx];
+          if (lbl) {
+            if (v.z < 1) {
+              lbl.style.display = "block";
+              lbl.style.left = ((v.x * 0.5 + 0.5) * window.innerWidth) + "px";
+              lbl.style.top = ((-v.y * 0.5 + 0.5) * window.innerHeight) + "px";
+            } else {
+              lbl.style.display = "none";
+            }
+          }
+        });
+
+        // Position 10 living monsters orbiting their home planet!
+        latestState.slots.forEach((slot, idx) => {
+          const m = monsterMeshes[idx];
+          if (!m) return;
+          const pMesh = planetMeshes[slot.planet_idx] || sunMesh;
+          const pRadius = (latestState.planets[slot.planet_idx] || { radius: 2 }).radius;
+          const orbitR = pRadius + 1.8 + (idx % 3) * 0.55;
+          const ang = t * (1.1 + 0.14 * idx) + idx * 1.9;
+          const yOff = Math.sin(t * 1.5 + idx) * 0.85;
+          m.position.set(pMesh.position.x + Math.cos(ang) * orbitR, yOff, pMesh.position.z + Math.sin(ang) * orbitR);
+          m.rotation.y += 0.03;
+          m.rotation.x += 0.015;
+          const sc = Math.max(0.55, Math.min(1.45, 0.65 + 0.42 * (slot.atp_energy || 1.0)));
+          m.scale.set(sc, sc, sc);
+          const col = colorForSlot(slot);
+          m.material.color.setHex(col);
+          m.material.emissive.setHex(col);
+          m.material.emissiveIntensity = slot.slot_id === selectedSlotId ? 1.1 : 0.48;
+        });
+      }
+
+      // Advance 3D event effects (arcs & supernova bursts)
+      for (let i = activeEffects.length - 1; i >= 0; i--) {
+        const ef = activeEffects[i];
+        ef.t += 0.016;
+        const u = ef.t / ef.dur;
+        if (u >= 1.0) {
+          scene.remove(ef.mesh);
+          activeEffects.splice(i, 1);
+          continue;
+        }
+        if (ef.type === "arc") {
+          const inv = 1 - u;
+          const x = inv * inv * ef.from.x + 2 * inv * u * ef.ctrl.x + u * u * ef.to.x;
+          const y = inv * inv * ef.from.y + 2 * inv * u * ef.ctrl.y + u * u * ef.to.y;
+          const z = inv * inv * ef.from.z + 2 * inv * u * ef.ctrl.z + u * u * ef.to.z;
+          ef.mesh.position.set(x, y, z);
+        } else if (ef.type === "burst") {
+          const sc = 1 + u * 5.0;
+          ef.mesh.scale.set(sc, sc, sc);
+          ef.mesh.material.opacity = 1 - u;
+        }
+      }
+
+      // Smooth camera target tracking
+      let want = { x: 0, y: 0, z: 0 };
+      if (focusMode.startsWith("planet:")) {
+        const pi = parseInt(focusMode.split(":")[1], 10);
+        if (planetMeshes[pi]) want = planetMeshes[pi].position;
+      } else if (focusMode.startsWith("slot:")) {
+        const si = parseInt(focusMode.split(":")[1], 10);
+        if (monsterMeshes[si]) want = monsterMeshes[si].position;
+      }
+      camTarget.x += (want.x - camTarget.x) * 0.08;
+      camTarget.y += (want.y - camTarget.y) * 0.08;
+      camTarget.z += (want.z - camTarget.z) * 0.08;
+
+      camera.position.set(
+        camTarget.x + camDist * Math.cos(camPitch) * Math.sin(camYaw),
+        camTarget.y + camDist * Math.sin(camPitch),
+        camTarget.z + camDist * Math.cos(camPitch) * Math.cos(camYaw)
+      );
+      camera.lookAt(camTarget.x, camTarget.y, camTarget.z);
+      renderer.render(scene, camera);
+    }
+
+    // Graceful Offline 2.5D Canvas Fallback (guarantees 8 planets + 10 monsters ALWAYS render even with 0 internet!)
+    function animateFallback2D(nowMs) {
+      requestAnimationFrame(animateFallback2D);
+      const cvs = document.getElementById("fallback2d");
+      cvs.width = window.innerWidth; cvs.height = window.innerHeight;
+      const ctx = cvs.getContext("2d");
+      const cx = cvs.width / 2, cy = cvs.height / 2;
+      const scale = Math.min(cvs.width, cvs.height) / 128;
+      ctx.clearRect(0, 0, cvs.width, cvs.height);
+      const t = nowMs * 0.001;
+
+      // Central Sun
+      const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, 34);
+      grad.addColorStop(0, "#fef08a"); grad.addColorStop(0.5, "#f59e0b"); grad.addColorStop(1, "rgba(245,158,11,0)");
+      ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(cx, cy, 34, 0, Math.PI * 2); ctx.fill();
+
+      if (!latestState) return;
+      const pCoords = [];
+      latestState.planets.forEach((p, idx) => {
+        planetAngles[idx] += p.orbit_speed * 0.005;
+        const rx = p.orbit_radius * scale, ry = p.orbit_radius * scale * 0.56;
+        ctx.strokeStyle = p.is_adversarial ? "rgba(192,132,252,0.35)" : "rgba(56,189,248,0.20)";
+        ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2); ctx.stroke();
+        const px = cx + Math.cos(planetAngles[idx]) * rx;
+        const py = cy + Math.sin(planetAngles[idx]) * ry;
+        pCoords.push({ x: px, y: py });
+        ctx.fillStyle = p.color_hex;
+        ctx.beginPath(); ctx.arc(px, py, Math.max(5, p.radius * 4.5), 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = p.accent_hex; ctx.font = "bold 10px monospace";
+        ctx.fillText(p.planet_name, px + 10, py - 8);
+      });
+
+      latestState.slots.forEach((s, idx) => {
+        const pc = pCoords[s.planet_idx] || { x: cx, y: cy };
+        const ang = t * (1.2 + idx * 0.12) + idx;
+        const mx = pc.x + Math.cos(ang) * 18, my = pc.y + Math.sin(ang) * 11;
+        ctx.fillStyle = hexStr(colorForSlot(s));
+        ctx.beginPath(); ctx.arc(mx, my, 4.2, 0, Math.PI * 2); ctx.fill();
+      });
+    }
+
+    // =========================================================================
+    // UI Panels, Sparkline Chart & Real-Time SSE Streaming
+    // =========================================================================
+    function renderSparkline(hist) {
+      const cvs = document.getElementById("sparkCanvas");
+      const ctx = cvs.getContext("2d");
+      const w = cvs.width, h = cvs.height;
+      ctx.clearRect(0, 0, w, h);
+      if (!hist || hist.length < 2) return;
+
+      ctx.strokeStyle = "rgba(148,163,184,0.12)";
+      for (let g = 1; g <= 3; g++) {
+        ctx.beginPath(); ctx.moveTo(0, (h * g) / 4); ctx.lineTo(w, (h * g) / 4); ctx.stroke();
+      }
+      const drawLine = (key, col) => {
+        ctx.strokeStyle = col; ctx.lineWidth = 1.8; ctx.beginPath();
+        hist.forEach((pt, i) => {
+          const x = (i / (hist.length - 1)) * (w - 8) + 4;
+          const y = h - 6 - Math.max(0, Math.min(1, pt[key] || 0)) * (h - 14);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+      drawLine("mean_fitness", "#facc15");
+      drawLine("mean_iso", "#38bdf8");
+      drawLine("mean_fp", "#34d399");
+    }
+
+    function renderInspector() {
+      if (!latestState) return;
+      const slot = latestState.slots.find((s) => s.slot_id === selectedSlotId) || latestState.slots[0];
+      if (!slot) return;
+      document.getElementById("inspTitle").textContent =
+        `Slot ${slot.slot_id} · Monster #${slot.monster_id} ${slot.is_root ? "(MOTHER ROOT)" : ""}`;
+
+      const dnaNames = ["Curiosity", "Empowerment", "Precision", "Skepticism"];
+      const dnaCols = ["#38bdf8", "#e879f9", "#34d399", "#fbbf24"];
+      const dnaHtml = dnaNames.map((n, i) => {
+        const v = slot.temperament_dna[i] || 0.5;
+        const pct = Math.min(100, Math.round((v / 1.5) * 100));
+        return `<div class="bar-wrap"><div class="bar-head"><span>${n}</span><span>${v.toFixed(2)}</span></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${dnaCols[i]}"></div></div></div>`;
+      }).join("");
+
+      const atpPct = Math.min(100, Math.round((slot.atp_energy / 2.5) * 100));
+      const isErr = (slot.last_diagnosis || "").startsWith("ERR");
+      document.getElementById("inspectorBody").innerHTML = `
+        <div class="kv"><span class="k">Home Planet</span><span class="v" style="color:var(--cyan)">${slot.planet_name} (${slot.domain_id})</span></div>
+        <div class="kv"><span class="k">Soul Archetype</span><span class="v" style="color:${hexStr(colorForSlot(slot))}">${slot.archetype}</span></div>
+        <div class="kv"><span class="k">Lineage</span><span class="v">Gen ${slot.generation} · Age ${slot.age_gens} · Parents ${slot.parents.length ? slot.parents.map(p => "#"+p).join(" × ") : "Genesis"}</span></div>
+        <div class="kv"><span class="k">First-Principles / Iso</span><span class="v" style="color:var(--emerald)">${(slot.first_principles_score*100).toFixed(1)}% / ${(slot.isomorphic_score*100).toFixed(1)}%</span></div>
+        <div class="bar-wrap">
+          <div class="bar-head"><span>ATP Vitality Energy</span><span>${slot.atp_energy.toFixed(2)} / 2.50</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${atpPct}%;background:linear-gradient(90deg,#f59e0b,#34d399)"></div></div>
+        </div>
+        ${dnaHtml}
+        <div style="font-size:10px;color:var(--muted);margin-top:6px;">Formal Proof Guide Diagnosis:</div>
+        <div class="codebox ${isErr ? 'err' : 'ok'}">${slot.last_diagnosis || "awaiting trial"}</div>
+        <div style="font-size:10px;color:var(--muted);margin-top:4px;">Latest &lt;THINK&gt; &rarr; &lt;ANS&gt;:</div>
+        <div class="codebox">${(slot.last_thinking || "(thinking...)").replace(/</g, "&lt;")} &rArr; <b>${(slot.last_answer || "-").replace(/</g, "&lt;")}</b></div>
+        <div style="font-size:10px;color:var(--muted);margin-top:4px;">Living Utterance (${(latestState.language_stage || "proto").toUpperCase()} &rarr; GOD):</div>
+        <div class="utterance">"${(slot.living_utterance || "...").replace(/</g, "&lt;")}"</div>
+      `;
+    }
+
+    function renderPanels() {
+      if (!latestState) return;
+      const st = latestState;
+      document.getElementById("modeBadge").textContent = st.mode === "live" ? "LIVE TRAINING" : "3D SIMULATOR";
+      document.getElementById("langBadge").textContent = `${(st.language_stage || "proto").toUpperCase()} (${Math.round((st.god_contact_level || 0)*100)}% GOD)`;
+      document.getElementById("kGen").textContent = st.generation;
+      document.getElementById("kLife").textContent = `${st.total_born} / ${st.total_died}`;
+      document.getElementById("kFP").textContent = `${(st.mean_first_principles * 100).toFixed(1)}%`;
+      document.getElementById("kIso").textContent = `${(st.mean_isomorphic * 100).toFixed(1)}%`;
+      document.getElementById("kMig").textContent = st.total_migrations;
+      document.getElementById("kBackend").textContent = st.proof_backend || "sympy";
+      document.getElementById("pauseBtn").textContent = st.paused ? "▶ Resume" : "⏸ Pause";
+
+      // 8 Planets list
+      document.getElementById("planetsList").innerHTML = st.planets.map((p) => {
+        const residents = st.slots.filter((s) => s.planet_idx === p.planet_idx).length;
+        const extra = p.is_adversarial ? `CE:${p.counterexamples_queued}` : `FP:${(p.first_principles_ema*100).toFixed(0)}%`;
+        return `
+          <div class="planet-row ${selectedPlanetIdx === p.planet_idx ? 'active' : ''}" onclick="focusTarget('planet:${p.planet_idx}')">
+            <div class="p-swatch" style="background:${p.color_hex};box-shadow:0 0 8px ${p.accent_hex}"></div>
+            <div class="p-info">
+              <div class="p-name">${p.planet_name} · ${p.title}</div>
+              <div class="p-sub">${residents} monster(s) · Champ ${p.champion_monster_id ? '#'+p.champion_monster_id : '-'}</div>
+            </div>
+            <div class="p-stat">${extra}</div>
+          </div>`;
+      }).join("");
+
+      // 10 Monster Slots grid
+      document.getElementById("slotGrid").innerHTML = st.slots.map((s) => `
+        <div class="slot-chip ${s.slot_id === selectedSlotId ? 'active' : ''}" onclick="selectSlot(${s.slot_id})">
+          <span class="sid" style="color:${hexStr(colorForSlot(s))}">#${s.monster_id}</span>
+          <span class="satp">S${s.slot_id} · ${(s.atp_energy).toFixed(1)}</span>
+        </div>
+      `).join("");
+
+      renderInspector();
+      renderSparkline(st.fitness_history);
+
+      // Events feed + trigger 3D particle bursts on brand-new events!
+      const evs = st.recent_events || [];
+      evs.forEach((ev) => {
+        const key = `${ev.ts}:${ev.gen}:${ev.kind}:${ev.monster_id || ''}:${ev.slot_id || ''}`;
+        if (!seenEventKeys.has(key)) {
+          seenEventKeys.add(key);
+          if (lastEventCount > 0) spawn3DEventEffect(ev);
+        }
+      });
+      lastEventCount = evs.length;
+
+      const rev = [...evs].reverse().slice(0, 24);
+      document.getElementById("eventsList").innerHTML = rev.map((ev) => `
+        <div class="ev-item">
+          <span style="color:var(--muted)">G${ev.gen}</span>
+          <span class="ev-tag ev-${ev.kind}">${ev.kind.replace("_", " ")}</span>
+          <span>${(ev.note || "").replace(/</g, "&lt;")}</span>
+        </div>
+      `).join("");
+    }
+
+    function selectSlot(sid) {
+      selectedSlotId = sid;
+      focusMode = "slot:" + sid;
+      camDist = 26;
+      renderPanels();
+    }
+    function focusTarget(mode) {
+      focusMode = mode;
+      if (mode === "sun") { selectedPlanetIdx = null; camDist = 76; }
+      else if (mode.startsWith("planet:")) { selectedPlanetIdx = parseInt(mode.split(":")[1], 10); camDist = 28; }
+      renderPanels();
+    }
+    function resetCamera() {
+      focusMode = "sun"; selectedPlanetIdx = null;
+      camYaw = 0.65; camPitch = 0.56; camDist = 76;
+    }
+
+    async function sendGodAction(action, extra = {}) {
+      try {
+        await fetch("/api/god_action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, ...extra }),
+        });
+        const r = await fetch("/api/state");
+        onStateUpdate(await r.json());
+      } catch (e) { console.error(e); }
+    }
+    function godActSelected(action) {
+      sendGodAction(action, { slot_id: selectedSlotId });
+    }
+
+    function onStateUpdate(st) {
+      latestState = st;
+      ensureSolarEntities(st);
+      renderPanels();
+    }
+
+    // Boot 3D WebGL or graceful 2.5D Canvas fallback
+    if (useThree) {
+      initThree();
+      requestAnimationFrame(animateThree);
+    } else {
+      document.getElementById("fallback2d").style.display = "block";
+      requestAnimationFrame(animateFallback2D);
+    }
+
+    // Initial fetch + live Server-Sent Events stream!
+    fetch("/api/state").then((r) => r.json()).then(onStateUpdate).catch(() => {});
+    const es = new EventSource("/api/stream");
+    es.onmessage = (e) => {
+      try { onStateUpdate(JSON.parse(e.data)); } catch (_) {}
+    };
+  </script>
+</body>
+</html>

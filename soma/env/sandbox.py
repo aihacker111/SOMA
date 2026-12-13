@@ -657,6 +657,15 @@ def verify_in_sandbox(
                 else:
                     score = 0.0
 
+        # Formal SymPy / Fraction symbolic equivalence for Competition MATH (e.g. `\frac{1}{2} == 0.5`, `(x+1)^2 == x^2+2x+1`)
+        if not ok and sample.epoch == "math" and pred_clean:
+            from .proof_guide import are_mathematically_equivalent
+
+            sym_ok, _ = are_mathematically_equivalent(expr, sample.exact_label_target)
+            if sym_ok:
+                ok = True
+                score = 1.0
+
         # Dense Python AST + token overlap credit for Code SFT without explicit unit tests
         if not ok and sample.epoch == "cs" and "def " in sample.exact_label_target:
             ast_ok = _is_safe_python_snippet(expr.strip())

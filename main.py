@@ -34,9 +34,15 @@ from soma.env import (
     verify_in_sandbox,
 )
 from soma.eval import ALL_BENCHMARK_TASKS, LANG_MATH_BENCHMARK_TASKS, run_benchmark_suite
-from soma.interface import InteractiveTerminalMind
+from soma.interface import InteractiveTerminalMind, SolarObservatoryServer
 from soma.memory import CellularLanguageTranslator, EpisodicSporeBank, SharedHippocampus, format_reasoning_report
-from soma.training import CellularEvolutionEngine, LanguagePretrainer, run_endosymbiotic_assimilation
+from soma.training import (
+    CellularEvolutionEngine,
+    LanguagePretrainer,
+    ProofGuidedEcosystem,
+    run_endosymbiotic_assimilation,
+    run_optimal_architecture_search,
+)
 
 
 def load_yaml_config(path: Path) -> Dict[str, Any]:
@@ -407,6 +413,106 @@ def cmd_chat(args: argparse.Namespace) -> None:
     mind.run_repl()
 
 
+def cmd_arch_search(args: argparse.Namespace) -> None:
+    """First-Principles Constrained Optimal Architecture Search (Iso-Param / Pareto Frontier -> optimal YAML)."""
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    universe = ScientificUniverse(image_size=32, data_mode=args.data_mode, data_dir=Path(args.data_dir))
+    out_cfg = Path(args.out_config) if args.out_config else None
+    run_optimal_architecture_search(
+        universe=universe,
+        runtime=runtime,
+        run_dir=Path(args.run_dir),
+        out_config_path=out_cfg,
+        steps_per_candidate=args.steps_per_candidate,
+        batch_size=args.batch_size,
+        max_seq_len=args.seq_len,
+        max_colony_params=args.max_params,
+        max_cells=args.max_cells,
+        lr=args.lr,
+        seed=args.seed,
+    )
+
+
+def cmd_ecosystem(args: argparse.Namespace) -> None:
+    """Run the 8-Planet x K-Slot First-Principles Proof-Guided Evolutionary Ecosystem + optional live 3D Observatory!"""
+    cfg = load_yaml_config(Path(args.config))
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    run_dir = Path(args.run_dir)
+
+    if args.resume:
+        organism, _, tokenizer = load_organism_checkpoint(
+            Path(args.resume),
+            runtime.device,
+            override_max_cells=args.max_cells,
+            allow_migrate=bool(args.allow_migrate),
+        )
+        print(f"[SOMA v3.1 Ecosystem] Loaded Base Organism from {Path(args.resume).resolve()} ({organism.num_cells} cells)")
+    else:
+        organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
+        tokenizer = RawByteCodec() if organism.vocab_size == BYTE_VOCAB_SIZE else SymbolTokenizer(organism.vocab_size)
+
+    eff_loops = args.loops if args.loops is not None else organism.default_loops
+    if args.bptt_loops > 0:
+        organism.set_bptt_loops(args.bptt_loops)
+
+    universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
+    eco = ProofGuidedEcosystem(
+        organism=organism,
+        tokenizer=tokenizer,
+        universe=universe,
+        runtime=runtime,
+        run_dir=run_dir,
+        num_slots=args.slots,
+        loops=eff_loops,
+        dpo_beta=args.dpo_beta,
+        adapt_lr=args.lr,
+        mutation_std=args.mutation_std,
+        migrate_every=args.migrate_every,
+        seed=args.seed,
+    )
+
+    obs: Optional[SolarObservatoryServer] = None
+    if args.dashboard_port > 0:
+        obs = SolarObservatoryServer(run_dir=run_dir, host=args.dashboard_host, port=args.dashboard_port, demo_mode=False)
+        url = obs.start(background=True)
+        print(f"[SOMA v3.1 3D Solar-System Observatory] Live dashboard streaming at: {url} (open in browser!)", flush=True)
+
+    try:
+        eco.evolve(
+            generations=args.generations,
+            eval_trials=args.eval_trials,
+            dpo_steps=args.dpo_steps,
+            max_new_tokens=args.max_new_tokens,
+            eval_slots_per_gen=args.eval_slots_per_gen,
+        )
+    finally:
+        if obs is not None and not args.keep_dashboard:
+            obs.stop()
+        elif obs is not None and args.keep_dashboard:
+            print(f"[SOMA Observatory] Evolution finished; keeping 3D Solar System live at http://{args.dashboard_host}:{obs.port} (Ctrl+C to exit).")
+            try:
+                import time as _t
+
+                while True:
+                    _t.sleep(1.0)
+            except KeyboardInterrupt:
+                obs.stop()
+
+
+def cmd_observatory(args: argparse.Namespace) -> None:
+    """Launch standalone Real-Time 3D Solar-System Web Observatory (watch live `--run-dir` or run `--demo`!)."""
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    obs = SolarObservatoryServer(
+        run_dir=run_dir,
+        host=args.host,
+        port=args.port,
+        demo_mode=bool(args.demo),
+    )
+    obs.start(background=False)
+
+
 def cmd_assimilate(args: argparse.Namespace) -> None:
     """Endosymbiotic Assimilation: absorb specialist daughters into Mother Cell 0 + compact Mitochondrial Plasmids."""
     runtime = resolve_device(args.device, use_amp=args.amp)
@@ -749,6 +855,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_assim.add_argument("--amp", action="store_true")
     p_assim.add_argument("--seed", type=int, default=42)
     p_assim.set_defaults(func=cmd_assimilate)
+
+    p_arch = sub.add_parser("arch-search", help="First-Principles Optimal Architecture Search (Iso-Param / Pareto Frontier -> optimal YAML)")
+    p_arch.add_argument("--device", default="auto")
+    p_arch.add_argument("--amp", action="store_true")
+    p_arch.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
+    p_arch.add_argument("--data-dir", default="data")
+    p_arch.add_argument("--steps-per-candidate", type=int, default=80, help="Matched training steps per Pareto frontier candidate")
+    p_arch.add_argument("--batch-size", type=int, default=16)
+    p_arch.add_argument("--seq-len", type=int, default=256)
+    p_arch.add_argument("--max-params", type=int, default=5_000_000, help="Hard colony parameter cap (default: 5,000,000)")
+    p_arch.add_argument("--max-cells", type=int, default=5)
+    p_arch.add_argument("--lr", type=float, default=2.0e-3)
+    p_arch.add_argument("--run-dir", default="runs/arch_search")
+    p_arch.add_argument("--out-config", default="configs/optimal_lang_math.yaml")
+    p_arch.add_argument("--seed", type=int, default=42)
+    p_arch.set_defaults(func=cmd_arch_search)
+
+    p_eco = sub.add_parser("ecosystem", help="8-Planet x K-Slot Proof-Guided First-Principles Evolution (+ Proof DPO & Live 3D Solar Observatory)")
+    p_eco.add_argument("--resume", default=None, help="Base Organism checkpoint directory (trained via pretrain-lang / evolve)")
+    p_eco.add_argument("--run-dir", default="runs/soma_v31_ecosystem")
+    p_eco.add_argument("--config", default="configs/default.yaml")
+    p_eco.add_argument("--device", default="auto")
+    p_eco.add_argument("--amp", action="store_true")
+    p_eco.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
+    p_eco.add_argument("--data-dir", default="data")
+    p_eco.add_argument("--slots", type=int, default=10, help="Fixed monster carrying-capacity slots (continuous birth/death, default: 10)")
+    p_eco.add_argument("--generations", type=int, default=40, help="Number of evolutionary generations across all 8 planets")
+    p_eco.add_argument("--eval-trials", type=int, default=2, help="Proof-guided trials per evaluated monster")
+    p_eco.add_argument("--eval-slots-per-gen", type=int, default=3, help="How many monster slots evaluate per generation")
+    p_eco.add_argument("--dpo-steps", type=int, default=3, help="Proof-verified DPO + counterexample adaptation steps per offspring")
+    p_eco.add_argument("--dpo-beta", type=float, default=0.15)
+    p_eco.add_argument("--lr", type=float, default=8.0e-4)
+    p_eco.add_argument("--mutation-std", type=float, default=0.008)
+    p_eco.add_argument("--migrate-every", type=int, default=3, help="Inter-planet island migration cadence (generations)")
+    p_eco.add_argument("--loops", type=int, default=None)
+    p_eco.add_argument("--bptt-loops", type=int, default=8)
+    p_eco.add_argument("--max-cells", type=int, default=5)
+    p_eco.add_argument("--max-new-tokens", type=int, default=96)
+    p_eco.add_argument("--dashboard-port", type=int, default=8080, help="Start live 3D Solar-System Web Observatory on this port (0=off)")
+    p_eco.add_argument("--dashboard-host", default="127.0.0.1")
+    p_eco.add_argument("--keep-dashboard", action="store_true", help="Keep 3D Solar-System server alive after evolution finishes")
+    p_eco.add_argument("--allow-migrate", action="store_true")
+    p_eco.add_argument("--seed", type=int, default=42)
+    p_eco.set_defaults(func=cmd_ecosystem)
+
+    p_obs = sub.add_parser("observatory", help="Launch Real-Time 3D Solar-System Web Observatory (8 Planets x 10 Monster Slots)")
+    p_obs.add_argument("--run-dir", default="runs/soma_v31_ecosystem", help="Ecosystem directory to watch live (auto-falls back to 3D simulator if empty)")
+    p_obs.add_argument("--host", default="127.0.0.1")
+    p_obs.add_argument("--port", type=int, default=8080)
+    p_obs.add_argument("--demo", action="store_true", help="Run built-in interactive 3D Solar-System evolutionary simulator immediately")
+    p_obs.set_defaults(func=cmd_observatory)
 
     p_reason = sub.add_parser("reason", help="Show step-by-step reasoning + Hippocampus <MEM> + English FSQ translation")
     p_reason.add_argument("--run-dir", required=True)

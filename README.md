@@ -80,9 +80,18 @@ python main.py prepare-corpus --corpus-dir data/corpus_lang_math --data-dir data
 ```
 *(Tùy chọn nâng cao: thêm `openwebmath,local_math` vào `--sources` để tăng đậm toán ngay từ Phase 1, hoặc dùng `--datasets all` nếu muốn mở rộng sang code/vật lý/sinh học về sau.)*
 
+### 2b. (MỚI SOMA v3.1) Tìm Nghiệm Kiến trúc Gốc Tối ưu bằng First-Principles (Không chọn bừa layer/loop!)
+```bash
+python main.py arch-search \
+  --data-mode real --data-dir data \
+  --steps-per-candidate 120 --batch-size 24 --max-params 5000000 \
+  --out-config configs/optimal_lang_math.yaml --device cuda:0 --amp
+```
+
 ### 3. Giai đoạn 1 — Pretraining Tế bào Mẹ Ngôn ngữ (Muon + H-Net + DeltaNet + MTP)
 ```bash
 python main.py pretrain-lang \
+  --config configs/optimal_lang_math.yaml \
   --corpus-dir data/corpus_lang_math \
   --chat-dir data --chat-mix 0.12 \
   --run-dir runs/soma_v3_lang_mother \
@@ -92,19 +101,19 @@ python main.py pretrain-lang \
   --lr 2.0e-3 --warmup-steps 400
 ```
 
-### 4. Giai đoạn 2 — Tiến hóa Tế bào Mẹ Ngôn ngữ + Tế bào Con Siêu Toán (DNA/ATP + Asymmetric Colony + GOD Language + Causal COCONUT + Process GRPO)
+### 4. Giai đoạn 2 — Hệ sinh thái 8 Hành tinh × 10 Slot Tiến hóa Có Proof Dẫn đường + Quan sát 3D Thời gian thực
 ```bash
-python main.py evolve \
+# Chạy Tiến hóa 8 Hành tinh x 10 Slot (SymPy Proof Guide + Isomorphic Test + Proof DPO + Live 3D Web tại cổng 8080)
+python main.py ecosystem \
   --resume runs/soma_v3_lang_mother \
-  --run-dir runs/soma_v3_lang_math_colony \
-  --device cuda:0 --amp \
-  --data-mode real --data-dir data \
-  --epochs language,math \
-  --steps-per-epoch 2500 --batch-size 48 \
-  --loops 16 --bptt-loops 8 --target-cells 5 --max-cells 5 \
-  --train-latent-steps 2 --eco-selection \
-  --grpo-steps 250 --grpo-group 4
+  --run-dir runs/soma_v31_ecosystem \
+  --device cuda:0 --amp --data-mode real --data-dir data \
+  --slots 10 --generations 60 --dpo-steps 3 --migrate-every 3 \
+  --dashboard-host 0.0.0.0 --dashboard-port 8080 --keep-dashboard
 ```
+*(Hoặc mở ngay Đài Quan sát Hệ Mặt Trời 3D chế độ mô phỏng trực quan trên máy local bất cứ lúc nào: `python main.py observatory --port 8080 --demo` rồi mở `http://127.0.0.1:8080`!)*
+
+*(Bạn vẫn có thể dùng `python main.py evolve --epochs language,math ...` cho giai đoạn SFT/GRPO truyền thống trước hoặc xen kẽ với `ecosystem`.)*
 
 ### 5. Giai đoạn 3 — Thôn phệ Nội cộng sinh (`5 tế bào 4.74M -> 1 Tế bào Mẹ + Plasmid Ti thể ~1.78M`)
 ```bash
