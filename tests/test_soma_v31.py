@@ -321,3 +321,98 @@ def test_solar_observatory_http_api_god_action_and_html_integrity(tmp_path: Path
         assert mig_res["ok"] is True and mig_res["planet_idx"] == 5
     finally:
         obs.stop()
+
+
+# ---------------------------------------------------------------------------
+# 5. Ecosystem Batched Rollouts, Atomic Checkpoint Resume & Live Stage Telemetry
+# ---------------------------------------------------------------------------
+
+
+def test_ecosystem_batched_rollouts_resume_and_live_stage_telemetry(tmp_path: Path) -> None:
+    from soma.interface import SolarStageTelemetry
+
+    set_seed(61)
+    org = EvoOrganism(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        mlp_hidden=96,
+        n_blocks_per_cell=1,
+        prelude_layers=1,
+        coda_layers=1,
+        engram_buckets=128,
+        engram_dim=16,
+        jepa_hidden=48,
+        vocab_size=BYTE_VOCAB_SIZE,
+        max_seq_len=144,
+        image_size=16,
+        default_loops=2,
+        max_loops=12,
+        max_cells=5,
+        top_k_cells=2,
+        msg_len=4,
+        use_hnet=True,
+        use_deltanet=True,
+        bus_max_radicals=8,
+        train_latent_steps=2,
+    )
+    codec = RawByteCodec()
+    universe = ScientificUniverse(image_size=16, data_mode="synthetic")
+    eco_dir = tmp_path / "eco_resume"
+
+    # Run 2 generations with batched `rollouts_per_trial=2`, custom `batch_size=6`, `save_every=1`
+    eco1 = ProofGuidedEcosystem(
+        organism=org,
+        tokenizer=codec,
+        universe=universe,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=eco_dir,
+        num_slots=6,
+        loops=2,
+        batch_size=6,
+        rollouts_per_trial=2,
+        migrate_every=2,
+        seed=61,
+    )
+    eco1.evolve(generations=2, eval_trials=1, dpo_steps=1, max_new_tokens=10, eval_slots_per_gen=2, save_every=1)
+    assert (eco_dir / "ecosystem_ckpt.pt").exists()
+    gen_mid = eco1.generation
+    born_mid = eco1.total_born
+
+    # Resume cleanly into a fresh ProofGuidedEcosystem instance via `resume_ecosystem_dir`!
+    eco2 = ProofGuidedEcosystem(
+        organism=org,
+        tokenizer=codec,
+        universe=universe,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=eco_dir,
+        num_slots=6,
+        loops=2,
+        batch_size=6,
+        rollouts_per_trial=2,
+        resume_ecosystem_dir=eco_dir,
+        seed=62,
+    )
+    assert eco2.generation == gen_mid
+    assert eco2.total_born == born_mid
+    eco2.evolve(generations=1, eval_trials=1, dpo_steps=1, max_new_tokens=10, eval_slots_per_gen=2, save_every=1)
+    assert eco2.generation == gen_mid + 1
+
+    # Verify live SolarStageTelemetry writes valid LIVE state readable by SolarObservatoryServer
+    stage_dir = tmp_path / "live_pretrain"
+    tel = SolarStageTelemetry(stage_dir, stage="pretrain", min_interval_s=0.0)
+    tel.publish(organism=org, step=10, lm_loss=1.25, epoch="language", val_loss=1.18, force=True)
+
+    obs = SolarObservatoryServer(run_dir=stage_dir, host="127.0.0.1", port=0, demo_mode=False)
+    url = obs.start(background=True)
+    try:
+        with urllib.request.urlopen(f"{url}/api/state", timeout=5) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        assert st["mode"] == "live"
+        assert st["stage"] == "pretrain"
+        assert st["generation"] == 10
+        assert len(st["planets"]) == 8
+        assert len(st["slots"]) == org.num_cells
+    finally:
+        obs.stop()
+

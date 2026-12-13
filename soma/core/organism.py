@@ -1976,6 +1976,7 @@ class EvoOrganism(nn.Module):
         loops: Optional[int] = None,
         repetition_penalty: float = 1.10,
         temps: Optional[Sequence[float]] = None,
+        forced_cell_idx: Optional[int] = None,
     ) -> List[Dict[str, object]]:
         """VRAM-Safe Batched Parallel Rollouts with Self-Verifier Confidence Scores (powers GRPO & Best-of-N!)."""
         self.eval()
@@ -2037,7 +2038,7 @@ class EvoOrganism(nn.Module):
                 cached_vis=cached_vis,
                 prompt_lens=plens_t,
                 loops=loops,
-                forced_cell_idx=None,
+                forced_cell_idx=forced_cell_idx,
                 record_trace=False,
                 latent_steps=0,
                 cache=decode_cache,

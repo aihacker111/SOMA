@@ -32,6 +32,7 @@ from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.genome import extract_mitochondrial_plasmid
 from soma.core.organism import EvoOrganism
 from soma.env.universe import ScientificUniverse
+from soma.interface.live_telemetry import SolarStageTelemetry
 from .evolution import _LiveProgressBar
 from .muon import build_hybrid_muon_optimizer, set_hybrid_muon_lr
 
@@ -334,6 +335,15 @@ def run_endosymbiotic_assimilation(
 
     name_to_param = dict(organism.named_parameters())
     bar = _LiveProgressBar("ASSIMILATE", total=max(1, steps), width=20, min_interval=0.25)
+    telemetry = SolarStageTelemetry(run_dir, stage="assimilate", min_interval_s=1.2)
+    telemetry.emit_event(
+        0,
+        "birth",
+        f"Endosymbiosis started: absorbing {cells_before - 1} daughter(s) into Mother + {len(organism.plasmids)} Plasmid(s)",
+        slot_id=0,
+        monster_id=1,
+        planet_idx=0,
+    )
 
     for step in range(1, max(1, steps) + 1):
         prog = step / max(steps, 1)
@@ -391,6 +401,14 @@ def run_endosymbiotic_assimilation(
         scaler.update()
 
         bar.update(step, info=f"ep={ep:<8} ce={ce_loss.item():.3f} kl={kl_loss.item():.3f} ewc={ewc_loss.item():.4f}")
+        telemetry.publish(
+            organism=organism,
+            step=step,
+            lm_loss=float(ce_loss.item()),
+            epoch=ep,
+            extra_diag=f"OK [assimilate] kl={kl_loss.item():.3f} ewc={ewc_loss.item():.4f} plasmids={len(organism.plasmids)}",
+            force=(step == 1 or step == max(1, steps)),
+        )
 
     bar.close(keep_final=False)
 

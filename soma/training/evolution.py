@@ -44,6 +44,7 @@ from soma.core.surgeon import (
 from soma.core.tokenizer import SymbolTokenizer
 from soma.env.sandbox import SymbolicLibrary, evaluate_process_steps, verify_in_sandbox
 from soma.env.universe import ScientificUniverse
+from soma.interface.live_telemetry import SolarStageTelemetry
 from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
 from soma.memory.spores import EpisodicSporeBank
@@ -246,6 +247,7 @@ class CellularEvolutionEngine:
         self.lang_log_path = self.run_dir / "emergent_language.jsonl"
         self.chronicle_log_path = self.run_dir / "language_chronicle.jsonl"
         self.metrics_log_path = self.run_dir / "metrics.jsonl"
+        self.telemetry = SolarStageTelemetry(self.run_dir, stage="evolve", min_interval_s=1.5)
         if resume_dir is None or resume_dir.resolve() != self.run_dir.resolve():
             for p in (self.lang_log_path, self.chronicle_log_path, self.metrics_log_path):
                 if p.exists():
@@ -1766,6 +1768,24 @@ class CellularEvolutionEngine:
                         f"lp={metrics['learning_progress']:+.3f}, emp={metrics['emp_mi']:.2f}, hnet={metrics['hnet_ratio']:.1f}x) | "
                         f"loops={metrics['eff_loops']:.1f} | cells={metrics['active_cells']} (spores={metrics['spores']})",
                         flush=True,
+                    )
+                    self.telemetry.consume_god_commands(self.organism, self.global_step)
+                    self.telemetry.publish(
+                        organism=self.organism,
+                        step=self.global_step,
+                        lm_loss=float(metrics["lm_loss"]),
+                        epoch=epoch,
+                        val_loss=val_lm_val,
+                        extra_diag=f"OK [evolve:{epoch}] val={val_lm_val:.4f} emp={metrics['emp_mi']:.2f} cells={self.organism.num_cells}",
+                        force=True,
+                    )
+                else:
+                    self.telemetry.consume_god_commands(self.organism, self.global_step)
+                    self.telemetry.publish(
+                        organism=self.organism,
+                        step=self.global_step,
+                        lm_loss=float(metrics["lm_loss"]),
+                        epoch=epoch,
                     )
                 if ep_bar.is_tty or not is_milestone:
                     ep_bar.update(

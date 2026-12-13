@@ -250,11 +250,14 @@ class ProofGuidedEcosystem:
         run_dir: Path,
         num_slots: int = 10,
         loops: Optional[int] = None,
+        batch_size: int = 32,
+        rollouts_per_trial: int = 2,
         dpo_beta: float = 0.15,
         adapt_lr: float = 8.0e-4,
         mutation_std: float = 0.008,
         migrate_every: int = 3,
         max_slot_age: int = 18,
+        resume_ecosystem_dir: Optional[Path] = None,
         seed: int = 42,
     ) -> None:
         self.organism = organism.to(runtime.device)
@@ -265,6 +268,8 @@ class ProofGuidedEcosystem:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.num_slots = max(4, min(int(num_slots), 24))
         self.loops = loops if loops is not None else self.organism.default_loops
+        self.batch_size = max(2, int(batch_size))
+        self.rollouts_per_trial = max(1, min(int(rollouts_per_trial), 8))
         self.dpo_beta = float(dpo_beta)
         self.adapt_lr = float(adapt_lr)
         self.mutation_std = float(mutation_std)
@@ -323,10 +328,83 @@ class ProofGuidedEcosystem:
         self.state_path = self.run_dir / "ecosystem_state.json"
         self.events_path = self.run_dir / "ecosystem_events.jsonl"
         self.god_cmd_path = self.run_dir / "god_commands.jsonl"
+        self.ckpt_path = self.run_dir / "ecosystem_ckpt.pt"
 
         self.slots: List[MonsterSlot] = []
-        self._init_population()
+        if resume_ecosystem_dir is not None and (Path(resume_ecosystem_dir) / "ecosystem_ckpt.pt").exists():
+            self.load_ecosystem_checkpoint(Path(resume_ecosystem_dir))
+        else:
+            self._init_population()
         self._write_telemetry_snapshot()
+
+    def save_ecosystem_checkpoint(self) -> Path:
+        """Atomically persist all K Monster Slots + evolutionary lineage so 500-1000+ gen runs resume cleanly!"""
+        payload = {
+            "version": "3.1",
+            "generation": self.generation,
+            "next_monster_id": self.next_monster_id,
+            "total_born": self.total_born,
+            "total_died": self.total_died,
+            "total_migrations": self.total_migrations,
+            "total_crossovers": self.total_crossovers,
+            "total_counterexamples": self.total_counterexamples,
+            "base_mother_state": self.base_mother_state,
+            "planet_stats": self.planet_stats,
+            "fitness_history": self.fitness_history[-120:],
+            "slots": [
+                {
+                    "slot_id": s.slot_id,
+                    "monster_id": s.monster_id,
+                    "generation": s.generation,
+                    "planet_idx": s.planet_idx,
+                    "specialty": s.specialty,
+                    "parents": list(s.parents),
+                    "cell_state_cpu": s.cell_state_cpu,
+                    "temperament_dna": list(s.temperament_dna),
+                    "archetype": s.archetype,
+                    "atp_energy": float(s.atp_energy),
+                    "age_gens": int(s.age_gens),
+                    "is_root": bool(s.is_root),
+                    "proof_score": float(s.proof_score),
+                    "first_principles_score": float(s.first_principles_score),
+                    "isomorphic_score": float(s.isomorphic_score),
+                    "fitness_ema": float(s.fitness_ema),
+                    "planet_scores": dict(s.planet_scores),
+                    "verified_hashes": list(s.verified_hashes[-64:]),
+                    "last_thinking": s.last_thinking,
+                    "last_answer": s.last_answer,
+                    "last_diagnosis": s.last_diagnosis,
+                    "living_utterance": s.living_utterance,
+                }
+                for s in self.slots
+            ],
+        }
+        tmp = self.ckpt_path.with_suffix(".pt.tmp")
+        torch.save(payload, tmp)
+        tmp.replace(self.ckpt_path)
+        return self.ckpt_path
+
+    def load_ecosystem_checkpoint(self, src_dir: Path) -> None:
+        """Restore exact 8-Planet x K-Slot state using `weights_only=True` safe loading."""
+        ckpt_file = src_dir / "ecosystem_ckpt.pt"
+        data = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+        self.generation = int(data["generation"])
+        self.next_monster_id = int(data["next_monster_id"])
+        self.total_born = int(data["total_born"])
+        self.total_died = int(data["total_died"])
+        self.total_migrations = int(data["total_migrations"])
+        self.total_crossovers = int(data["total_crossovers"])
+        self.total_counterexamples = int(data["total_counterexamples"])
+        self.base_mother_state = {k: v.clone() for k, v in data["base_mother_state"].items()}
+        self.planet_stats = {int(k): dict(v) for k, v in data["planet_stats"].items()}
+        self.fitness_history = list(data.get("fitness_history", []))
+        self.slots = [MonsterSlot(**sd) for sd in data["slots"]]
+        self.num_slots = len(self.slots)
+        print(
+            f"[SOMA v3.1 Ecosystem] Resumed Gen {self.generation} ({self.num_slots} slots | "
+            f"born={self.total_born} died={self.total_died}) from {ckpt_file.resolve()}",
+            flush=True,
+        )
 
     def _emit_event(self, kind: str, **payload: Any) -> Dict[str, Any]:
         ev = {
@@ -472,30 +550,55 @@ class ProofGuidedEcosystem:
 
         for _ in range(max(1, num_trials)):
             sample, _ = self._sample_planet_task(planet_idx)
-            gen = self.organism.generate_with_reasoning(
-                image=sample.image,
-                prompt=sample.prompt,
-                tokenizer=self.tokenizer,
-                max_new_tokens=max_new_tokens,
-                loops=self.loops,
-                forced_cell_idx=cell_idx,
-                include_broca=False,
-                temperature=0.0,
-            )
+            # Use batched GPU parallel rollouts when rollouts_per_trial > 1 -> uncovers TRUE on-policy (winner, loser) DPO pairs!
+            if self.rollouts_per_trial > 1:
+                temps = [0.0] + [round(0.25 + 0.45 * i / max(self.rollouts_per_trial - 1, 1), 3) for i in range(1, self.rollouts_per_trial)]
+                rollouts = self.organism.generate_batch_rollouts(
+                    image=sample.image,
+                    prompt=sample.prompt,
+                    tokenizer=self.tokenizer,
+                    num_rollouts=self.rollouts_per_trial,
+                    max_new_tokens=max_new_tokens,
+                    loops=self.loops,
+                    temps=temps,
+                    forced_cell_idx=cell_idx,
+                )
+            else:
+                rollouts = [
+                    self.organism.generate_with_reasoning(
+                        image=sample.image,
+                        prompt=sample.prompt,
+                        tokenizer=self.tokenizer,
+                        max_new_tokens=max_new_tokens,
+                        loops=self.loops,
+                        forced_cell_idx=cell_idx,
+                        include_broca=False,
+                        temperature=0.0,
+                    )
+                ]
+
+            scored_r: List[Tuple[ProofDiagnosis, Dict[str, Any]]] = []
+            for r_gen in rollouts:
+                r_diag = verify_first_principles(
+                    prompt=sample.prompt,
+                    thinking=str(r_gen.get("thinking") or ""),
+                    answer=str(r_gen.get("answer") or ""),
+                    gold_answer=sample.target_expr,
+                    epoch=p.epoch,
+                )
+                scored_r.append((r_diag, r_gen))
+            scored_r.sort(key=lambda pair: (1 if pair[0].answer_equivalent else 0, pair[0].first_principles_score), reverse=True)
+            diag, gen = scored_r[0]
+            worst_diag, worst_gen = scored_r[-1]
+
             think_s = str(gen.get("thinking") or "")
             ans_s = str(gen.get("answer") or "")
             raw_s = str(gen.get("raw") or "")
             last_think = think_s
             last_ans = ans_s
-            last_utt = str(gen.get("living_utterance") or "")
+            if gen.get("living_utterance"):
+                last_utt = str(gen.get("living_utterance") or "")
 
-            diag: ProofDiagnosis = verify_first_principles(
-                prompt=sample.prompt,
-                thinking=think_s,
-                answer=ans_s,
-                gold_answer=sample.target_expr,
-                epoch=p.epoch,
-            )
             proof_scores.append(1.0 if diag.answer_equivalent else 0.0)
             fp_scores.append(diag.first_principles_score)
             last_diag = (
@@ -506,6 +609,9 @@ class ProofGuidedEcosystem:
 
             if diag.answer_equivalent:
                 solved_now.append(_sample_hash(sample))
+                # If another rollout in the same batch failed -> TRUE on-policy Proof-Verified DPO pair!
+                if (not worst_diag.answer_equivalent) and str(worst_gen.get("raw") or "").strip() != raw_s.strip():
+                    dpo_pairs.append((sample, raw_s, str(worst_gen.get("raw") or "")))
                 # First-Principles Anti-Memorization: test axiom-isomorphic perturbation with fresh numbers!
                 if run_isomorphic and p.epoch == "math":
                     iso_s = generate_isomorphic_perturbation(sample, self.universe.real_hub, self.rng)
@@ -543,12 +649,13 @@ class ProofGuidedEcosystem:
         mean_fp = sum(fp_scores) / max(len(fp_scores), 1)
         mean_iso = (sum(iso_scores) / len(iso_scores)) if iso_scores else (0.5 * mean_fp)
 
-        # Also measure exact cross-entropy fitness on a micro-batch for smooth gradient-scale signal even at Gen 0!
+        # Measure exact cross-entropy fitness on scaled planet validation batch (uses configurable batch_size!)
+        eval_bsz = max(2, min(self.batch_size, 16))
         vb = self.universe.sample_batch(
             epoch=p.epoch,
-            batch_size=4,
+            batch_size=eval_bsz,
             tokenizer=self.tokenizer,
-            max_seq_len=min(self.organism.max_seq_len, 224),
+            max_seq_len=min(self.organism.max_seq_len, 256),
             rng=self.rng,
             latent_steps=int(getattr(self.organism, "train_latent_steps", 0)),
         )
@@ -639,11 +746,11 @@ class ProofGuidedEcosystem:
         mean_loss = 0.0
 
         try:
-            # Precompute frozen reference log-probs for true DPO
+            # Precompute frozen reference log-probs across ALL collected DPO pairs (up to 16 per generation!)
             ref_cache: List[Tuple[ScientificSample, torch.Tensor, int, torch.Tensor, int, float, float]] = []
             self.organism.eval()
             with torch.no_grad():
-                for samp, win_txt, lose_txt in dpo_pairs[:2]:
+                for samp, win_txt, lose_txt in dpo_pairs[:16]:
                     w_ids, p_len = self._encode_prompt_and_response(samp.prompt, win_txt, max_len)
                     l_ids, _ = self._encode_prompt_and_response(samp.prompt, lose_txt, max_len)
                     if w_ids.shape[1] >= 4 and l_ids.shape[1] >= 4:
@@ -680,10 +787,10 @@ class ProofGuidedEcosystem:
                         loss_acc = loss_acc + (-ce_lp)
                         terms += 1
 
-                # 3. Home-Planet Mini-Batch Grounding (prevents overfitting to 1 sample!)
+                # 3. Full H200-Scale Home-Planet Mini-Batch Grounding (uses configurable `self.batch_size`!)
                 tb = self.universe.sample_batch(
                     epoch=p_epoch,
-                    batch_size=4,
+                    batch_size=self.batch_size,
                     tokenizer=self.tokenizer,
                     max_seq_len=max_len,
                     rng=self.rng,
@@ -787,9 +894,12 @@ class ProofGuidedEcosystem:
         payload = {
             "version": "3.1",
             "mode": "live",
+            "stage": "ecosystem",
             "timestamp": round(time.time(), 3),
             "proof_backend": proof_backend_name(),
             "generation": self.generation,
+            "batch_size": self.batch_size,
+            "rollouts_per_trial": self.rollouts_per_trial,
             "num_planets": len(SOLAR_PLANETS),
             "num_slots": self.num_slots,
             "total_born": self.total_born,
@@ -1110,12 +1220,16 @@ class ProofGuidedEcosystem:
         dpo_steps: int = 2,
         max_new_tokens: int = 64,
         eval_slots_per_gen: int = 3,
+        save_every: int = 25,
     ) -> Dict[str, Any]:
+        start_gen = self.generation
+        target_end = start_gen + max(1, generations)
         print(
             f"\n[SOMA v3.1 Proof-Guided Ecosystem] 8 Planets x {self.num_slots} Monster Slots "
-            f"| generations={generations} | proof_backend={proof_backend_name()} | device={self.runtime.description}"
+            f"| gens={start_gen}->{target_end} | batch={self.batch_size} | rollouts/trial={self.rollouts_per_trial} "
+            f"| dpo_steps={dpo_steps} | proof={proof_backend_name()} | device={self.runtime.description}"
         )
-        for _ in range(max(1, generations)):
+        for step_k in range(1, max(1, generations) + 1):
             st = self.step_generation(
                 eval_trials=eval_trials,
                 dpo_steps=dpo_steps,
@@ -1123,12 +1237,15 @@ class ProofGuidedEcosystem:
                 eval_slots_per_gen=eval_slots_per_gen,
             )
             print(
-                f"  Gen {st['generation']:3d}/{generations} | mean_fit={st['mean_fitness']:.4f} "
+                f"  Gen {st['generation']:4d}/{target_end} | mean_fit={st['mean_fitness']:.4f} "
                 f"| fp={st['mean_fp']:.3f} | iso={st['mean_iso']:.3f} | dpo={st['dpo_loss']:.3f} "
                 f"| born={st['total_born']} died={st['total_died']} mig={st['total_migrations']}",
                 flush=True,
             )
+            if save_every > 0 and (step_k % save_every == 0 or step_k == generations):
+                self.save_ecosystem_checkpoint()
         self.harvest_colony_organism()
+        self.save_ecosystem_checkpoint()
         stats = self.organism.parameter_breakdown()
         print(
             f"\n[SOMA v3.1 Ecosystem Harvested] {stats['num_cells']} Champion Cells -> {stats['organism_total']:,} params "
@@ -1144,4 +1261,5 @@ class ProofGuidedEcosystem:
             "harvested_cells": self.organism.num_cells,
             "harvested_params": stats["organism_total"],
             "state_path": str(self.state_path),
+            "ckpt_path": str(self.ckpt_path),
         }

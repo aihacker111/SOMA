@@ -158,14 +158,18 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         use_muon=not bool(args.no_muon),
         seed=args.seed,
     )
-    trainer.train(
-        total_steps=args.steps,
-        batch_size=args.batch_size,
-        grad_accum=args.grad_accum,
-        loops=eff_loops,
-        eval_every=args.eval_every,
-        save_every=args.save_every,
-    )
+    obs = _maybe_start_dashboard(args, Path(args.run_dir))
+    try:
+        trainer.train(
+            total_steps=args.steps,
+            batch_size=args.batch_size,
+            grad_accum=args.grad_accum,
+            loops=eff_loops,
+            eval_every=args.eval_every,
+            save_every=args.save_every,
+        )
+    finally:
+        _maybe_stop_dashboard(obs, args)
 
 
 def cmd_download_data(args: argparse.Namespace) -> None:
@@ -303,15 +307,19 @@ def cmd_evolve(args: argparse.Namespace) -> None:
     )
 
     epochs = [e.strip() for e in args.epochs.split(",") if e.strip()]
-    engine.evolve_curriculum(
-        epochs=epochs,
-        steps_per_epoch=args.steps_per_epoch,
-        batch_size=args.batch_size,
-        loops=eff_loops,
-        target_cells=args.target_cells,
-        grpo_steps=args.grpo_steps,
-        grpo_group_size=args.grpo_group,
-    )
+    obs = _maybe_start_dashboard(args, Path(args.run_dir))
+    try:
+        engine.evolve_curriculum(
+            epochs=epochs,
+            steps_per_epoch=args.steps_per_epoch,
+            batch_size=args.batch_size,
+            loops=eff_loops,
+            target_cells=args.target_cells,
+            grpo_steps=args.grpo_steps,
+            grpo_group_size=args.grpo_group,
+        )
+    finally:
+        _maybe_stop_dashboard(obs, args)
 
 
 def cmd_reason(args: argparse.Namespace) -> None:
@@ -413,6 +421,34 @@ def cmd_chat(args: argparse.Namespace) -> None:
     mind.run_repl()
 
 
+def _maybe_start_dashboard(args: argparse.Namespace, run_dir: Path) -> Optional[SolarObservatoryServer]:
+    port = int(getattr(args, "dashboard_port", 0) or 0)
+    if port <= 0:
+        return None
+    host = str(getattr(args, "dashboard_host", "127.0.0.1"))
+    obs = SolarObservatoryServer(run_dir=run_dir, host=host, port=port, demo_mode=False)
+    url = obs.start(background=True)
+    print(f"[SOMA v3.1 3D Solar-System Observatory] Live dashboard streaming at: {url} (open in browser!)", flush=True)
+    return obs
+
+
+def _maybe_stop_dashboard(obs: Optional[SolarObservatoryServer], args: argparse.Namespace) -> None:
+    if obs is None:
+        return
+    if not bool(getattr(args, "keep_dashboard", False)):
+        obs.stop()
+        return
+    host = str(getattr(args, "dashboard_host", "127.0.0.1"))
+    print(f"[SOMA Observatory] Run finished; keeping 3D Solar System live at http://{host}:{obs.port} (Ctrl+C to exit).")
+    try:
+        import time as _t
+
+        while True:
+            _t.sleep(1.0)
+    except KeyboardInterrupt:
+        obs.stop()
+
+
 def cmd_arch_search(args: argparse.Namespace) -> None:
     """First-Principles Constrained Optimal Architecture Search (Iso-Param / Pareto Frontier -> optimal YAML)."""
     runtime = resolve_device(args.device, use_amp=args.amp)
@@ -466,19 +502,17 @@ def cmd_ecosystem(args: argparse.Namespace) -> None:
         run_dir=run_dir,
         num_slots=args.slots,
         loops=eff_loops,
+        batch_size=args.batch_size,
+        rollouts_per_trial=args.rollouts_per_trial,
         dpo_beta=args.dpo_beta,
         adapt_lr=args.lr,
         mutation_std=args.mutation_std,
         migrate_every=args.migrate_every,
+        resume_ecosystem_dir=Path(args.resume_ecosystem) if args.resume_ecosystem else None,
         seed=args.seed,
     )
 
-    obs: Optional[SolarObservatoryServer] = None
-    if args.dashboard_port > 0:
-        obs = SolarObservatoryServer(run_dir=run_dir, host=args.dashboard_host, port=args.dashboard_port, demo_mode=False)
-        url = obs.start(background=True)
-        print(f"[SOMA v3.1 3D Solar-System Observatory] Live dashboard streaming at: {url} (open in browser!)", flush=True)
-
+    obs = _maybe_start_dashboard(args, run_dir)
     try:
         eco.evolve(
             generations=args.generations,
@@ -486,19 +520,10 @@ def cmd_ecosystem(args: argparse.Namespace) -> None:
             dpo_steps=args.dpo_steps,
             max_new_tokens=args.max_new_tokens,
             eval_slots_per_gen=args.eval_slots_per_gen,
+            save_every=args.save_every,
         )
     finally:
-        if obs is not None and not args.keep_dashboard:
-            obs.stop()
-        elif obs is not None and args.keep_dashboard:
-            print(f"[SOMA Observatory] Evolution finished; keeping 3D Solar System live at http://{args.dashboard_host}:{obs.port} (Ctrl+C to exit).")
-            try:
-                import time as _t
-
-                while True:
-                    _t.sleep(1.0)
-            except KeyboardInterrupt:
-                obs.stop()
+        _maybe_stop_dashboard(obs, args)
 
 
 def cmd_observatory(args: argparse.Namespace) -> None:
@@ -532,23 +557,27 @@ def cmd_assimilate(args: argparse.Namespace) -> None:
         f"  Output Dir    : {run_dir.resolve()}\n"
         f"  Config        : epochs={epochs} | steps={args.steps} | batch={args.batch_size} | loops={eff_loops} | plasmid_rank={args.plasmid_rank} | ewc={args.ewc_lambda}"
     )
-    report = run_endosymbiotic_assimilation(
-        organism=organism,
-        tokenizer=tokenizer,
-        universe=universe,
-        runtime=runtime,
-        run_dir=run_dir,
-        epochs=epochs,
-        steps=args.steps,
-        batch_size=args.batch_size,
-        loops=eff_loops,
-        plasmid_rank=args.plasmid_rank,
-        lr=args.lr,
-        ewc_lambda=args.ewc_lambda,
-        max_lang_degrade=args.max_lang_degrade,
-        force_commit=bool(args.force_assimilate),
-        seed=args.seed,
-    )
+    obs = _maybe_start_dashboard(args, run_dir)
+    try:
+        report = run_endosymbiotic_assimilation(
+            organism=organism,
+            tokenizer=tokenizer,
+            universe=universe,
+            runtime=runtime,
+            run_dir=run_dir,
+            epochs=epochs,
+            steps=args.steps,
+            batch_size=args.batch_size,
+            loops=eff_loops,
+            plasmid_rank=args.plasmid_rank,
+            lr=args.lr,
+            ewc_lambda=args.ewc_lambda,
+            max_lang_degrade=args.max_lang_degrade,
+            force_commit=bool(args.force_assimilate),
+            seed=args.seed,
+        )
+    finally:
+        _maybe_stop_dashboard(obs, args)
     verdict = "COMMITTED" if report.committed else "ROLLED_BACK"
     print(f"\n================ Endosymbiotic Assimilation ({verdict}) ================")
     print(f"  Cells          : {report.cells_before} -> {report.cells_after} (+{report.plasmids_absorbed} Mitochondrial Plasmids)")
@@ -792,6 +821,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--eval-every", type=int, default=500)
     p_pre.add_argument("--save-every", type=int, default=2000)
     p_pre.add_argument("--seed", type=int, default=42)
+    p_pre.add_argument("--dashboard-port", type=int, default=0, help="Stream live 3D Solar-System Observatory during pretraining (e.g. 8080)")
+    p_pre.add_argument("--dashboard-host", default="127.0.0.1")
+    p_pre.add_argument("--keep-dashboard", action="store_true")
     p_pre.add_argument("--run-dir", default="runs/soma_v2_pretrain")
     p_pre.add_argument("--config", default="configs/default.yaml")
     p_pre.set_defaults(func=cmd_pretrain_lang)
@@ -832,6 +864,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--no-variable-loops", action="store_true", help="Disable Variable-Loop Recurrence + Monotonic Depth Loss")
     p_evolve.add_argument("--train-latent-steps", type=int, default=None, help="Override causal COCONUT <LATENT> slots (0..4, +0 params)")
     p_evolve.add_argument("--seed", type=int, default=42)
+    p_evolve.add_argument("--dashboard-port", type=int, default=0, help="Stream live 3D Solar-System Observatory during evolution (e.g. 8080)")
+    p_evolve.add_argument("--dashboard-host", default="127.0.0.1")
+    p_evolve.add_argument("--keep-dashboard", action="store_true")
     p_evolve.add_argument("--run-dir", default="runs/default")
     p_evolve.add_argument("--config", default="configs/default.yaml")
     p_evolve.set_defaults(func=cmd_evolve)
@@ -854,6 +889,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_assim.add_argument("--device", default="auto")
     p_assim.add_argument("--amp", action="store_true")
     p_assim.add_argument("--seed", type=int, default=42)
+    p_assim.add_argument("--dashboard-port", type=int, default=0, help="Stream live 3D Solar-System Observatory during assimilation (e.g. 8080)")
+    p_assim.add_argument("--dashboard-host", default="127.0.0.1")
+    p_assim.add_argument("--keep-dashboard", action="store_true")
     p_assim.set_defaults(func=cmd_assimilate)
 
     p_arch = sub.add_parser("arch-search", help="First-Principles Optimal Architecture Search (Iso-Param / Pareto Frontier -> optimal YAML)")
@@ -874,6 +912,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_eco = sub.add_parser("ecosystem", help="8-Planet x K-Slot Proof-Guided First-Principles Evolution (+ Proof DPO & Live 3D Solar Observatory)")
     p_eco.add_argument("--resume", default=None, help="Base Organism checkpoint directory (trained via pretrain-lang / evolve)")
+    p_eco.add_argument("--resume-ecosystem", default=None, help="Resume all 10 Monster Slots + lineage from an existing ecosystem_ckpt.pt dir")
     p_eco.add_argument("--run-dir", default="runs/soma_v31_ecosystem")
     p_eco.add_argument("--config", default="configs/default.yaml")
     p_eco.add_argument("--device", default="auto")
@@ -881,10 +920,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_eco.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
     p_eco.add_argument("--data-dir", default="data")
     p_eco.add_argument("--slots", type=int, default=10, help="Fixed monster carrying-capacity slots (continuous birth/death, default: 10)")
-    p_eco.add_argument("--generations", type=int, default=40, help="Number of evolutionary generations across all 8 planets")
-    p_eco.add_argument("--eval-trials", type=int, default=2, help="Proof-guided trials per evaluated monster")
-    p_eco.add_argument("--eval-slots-per-gen", type=int, default=3, help="How many monster slots evaluate per generation")
-    p_eco.add_argument("--dpo-steps", type=int, default=3, help="Proof-verified DPO + counterexample adaptation steps per offspring")
+    p_eco.add_argument("--generations", type=int, default=400, help="Number of evolutionary generations across all 8 planets (default: 400)")
+    p_eco.add_argument("--batch-size", type=int, default=32, help="H200 mini-batch size for Proof-DPO planet grounding (default: 32)")
+    p_eco.add_argument("--rollouts-per-trial", type=int, default=2, help="Batched parallel rollouts per trial for on-policy Proof DPO (default: 2)")
+    p_eco.add_argument("--eval-trials", type=int, default=4, help="Proof-guided trials per evaluated monster (default: 4)")
+    p_eco.add_argument("--eval-slots-per-gen", type=int, default=5, help="How many monster slots evaluate per generation (default: 5)")
+    p_eco.add_argument("--dpo-steps", type=int, default=16, help="Proof-verified DPO + counterexample adaptation steps per offspring (default: 16)")
+    p_eco.add_argument("--save-every", type=int, default=25, help="Save atomic ecosystem_ckpt.pt every N generations (default: 25)")
     p_eco.add_argument("--dpo-beta", type=float, default=0.15)
     p_eco.add_argument("--lr", type=float, default=8.0e-4)
     p_eco.add_argument("--mutation-std", type=float, default=0.008)

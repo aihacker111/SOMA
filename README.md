@@ -88,32 +88,40 @@ python main.py arch-search \
   --out-config configs/optimal_lang_math.yaml --device cuda:0 --amp
 ```
 
-### 3. Giai đoạn 1 — Pretraining Tế bào Mẹ Ngôn ngữ (Muon + H-Net + DeltaNet + MTP)
+### 3. Giai đoạn 1 — Đúc Base Tế bào Mẹ Ngôn ngữ (Backprop Pretrain + Live 3D Web tùy chọn)
 ```bash
 python main.py pretrain-lang \
   --config configs/optimal_lang_math.yaml \
-  --corpus-dir data/corpus_lang_math \
-  --chat-dir data --chat-mix 0.12 \
-  --run-dir runs/soma_v3_lang_mother \
+  --corpus-dir data/corpus_lang_math --chat-dir data --chat-mix 0.12 \
+  --run-dir runs/soma_v31_base \
   --device cuda:0 --amp --compile \
   --steps 12000 --batch-size 128 --grad-accum 2 --seq-len 512 \
-  --loops 16 --bptt-loops 8 --max-cells 5 \
-  --lr 2.0e-3 --warmup-steps 400
+  --loops 16 --bptt-loops 8 --max-cells 5 --lr 2.0e-3 --warmup-steps 400 \
+  --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
 
-### 4. Giai đoạn 2 — Hệ sinh thái 8 Hành tinh × 10 Slot Tiến hóa Có Proof Dẫn đường + Quan sát 3D Thời gian thực
+### 3b. Rèn SFT + Process GRPO cho Base (để thành thạo `<THINK>/<ANS>` & `<PY>` trước khi thả ra 8 Hành tinh)
 ```bash
-# Chạy Tiến hóa 8 Hành tinh x 10 Slot (SymPy Proof Guide + Isomorphic Test + Proof DPO + Live 3D Web tại cổng 8080)
-python main.py ecosystem \
-  --resume runs/soma_v3_lang_mother \
-  --run-dir runs/soma_v31_ecosystem \
+python main.py evolve \
+  --resume runs/soma_v31_base --run-dir runs/soma_v31_sft_base \
   --device cuda:0 --amp --data-mode real --data-dir data \
-  --slots 10 --generations 60 --dpo-steps 3 --migrate-every 3 \
-  --dashboard-host 0.0.0.0 --dashboard-port 8080 --keep-dashboard
+  --epochs language,math --steps-per-epoch 2500 --batch-size 48 \
+  --loops 16 --bptt-loops 8 --target-cells 2 --max-cells 5 \
+  --train-latent-steps 2 --grpo-steps 250 --grpo-group 4 \
+  --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
-*(Hoặc mở ngay Đài Quan sát Hệ Mặt Trời 3D chế độ mô phỏng trực quan trên máy local bất cứ lúc nào: `python main.py observatory --port 8080 --demo` rồi mở `http://127.0.0.1:8080`!)*
 
-*(Bạn vẫn có thể dùng `python main.py evolve --epochs language,math ...` cho giai đoạn SFT/GRPO truyền thống trước hoặc xen kẽ với `ecosystem`.)*
+### 4. Giai đoạn 2 — Hệ sinh thái 8 Hành tinh × 10 Slot Quy mô H200 (+ Batched Proof DPO + Resume + Live 3D Web)
+```bash
+# Mức chuẩn H200 (~1-2h): 400 thế hệ x 16 DPO steps x batch 32 x 2 batched rollouts/trial (checkpoint mỗi 25 gen!)
+python main.py ecosystem \
+  --resume runs/soma_v31_sft_base --run-dir runs/soma_v31_ecosystem \
+  --device cuda:0 --amp --data-mode real --data-dir data \
+  --slots 10 --generations 400 --batch-size 32 --rollouts-per-trial 2 \
+  --eval-slots-per-gen 5 --eval-trials 4 --dpo-steps 16 --migrate-every 3 \
+  --save-every 25 --dashboard-host 0.0.0.0 --dashboard-port 8080 --keep-dashboard
+```
+*(Chạy sâu/qua đêm: tăng `--generations 1000 --batch-size 48 --rollouts-per-trial 4 --eval-slots-per-gen 10 --eval-trials 6 --dpo-steps 24`; nếu ngắt giữa chừng chỉ cần thêm `--resume-ecosystem runs/soma_v31_ecosystem` để chạy tiếp đúng thế hệ đang dở! Xem demo 3D ngay trên máy local: `python main.py observatory --port 8080 --demo`.)*
 
 ### 5. Giai đoạn 3 — Thôn phệ Nội cộng sinh (`5 tế bào 4.74M -> 1 Tế bào Mẹ + Plasmid Ti thể ~1.78M`)
 ```bash

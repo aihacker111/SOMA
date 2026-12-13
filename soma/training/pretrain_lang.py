@@ -28,6 +28,7 @@ from soma.core.byte_codec import BYTE_VOCAB_SIZE
 from soma.core.checkpoint import save_organism_checkpoint
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
+from soma.interface.live_telemetry import SolarStageTelemetry
 from .evolution import _LiveProgressBar
 from .muon import build_hybrid_muon_optimizer, set_hybrid_muon_lr
 
@@ -126,6 +127,7 @@ class LanguagePretrainer:
             enabled=(runtime.use_amp and runtime.mode == "cuda" and runtime.amp_dtype == torch.float16),
         )
         self.metrics_path = self.run_dir / "pretrain_metrics.jsonl"
+        self.telemetry = SolarStageTelemetry(self.run_dir, stage="pretrain", min_interval_s=1.5)
         if self.metrics_path.exists():
             self.metrics_path.unlink()
 
@@ -383,6 +385,15 @@ class LanguagePretrainer:
                     f"lm={acc_lm:.4f} mtp={acc_mtp:.4f} | val_lm={val_loss:.4f} (bpb={val_bpb:.3f}) | "
                     f"hnet={val_comp:.2f}B/ch (ov={val_ov*100:.1f}%) emp={acc_emp:.2f} | loops={acc_loops:.1f} | {byt_s:,.0f} B/s",
                     flush=True,
+                )
+                self.telemetry.publish(
+                    organism=self.organism,
+                    step=step,
+                    lm_loss=acc_lm,
+                    epoch="language",
+                    val_loss=val_loss,
+                    extra_diag=f"OK [pretrain] val={val_loss:.4f} bpb={val_bpb:.3f} hnet={val_comp:.2f}x {byt_s:,.0f}B/s",
+                    force=True,
                 )
                 with self.metrics_path.open("a", encoding="utf-8") as f:
                     f.write(

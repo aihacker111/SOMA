@@ -377,60 +377,63 @@
     }
 
     function ensureSolarEntities(state) {
-      if (!useThree || planetMeshes.length > 0) return;
-      const labelsRoot = document.getElementById("labelsLayer");
-      labelsRoot.innerHTML = "";
-      labelEls = [];
+      if (!useThree) return;
+      if (planetMeshes.length === 0) {
+        const labelsRoot = document.getElementById("labelsLayer");
+        labelsRoot.innerHTML = "";
+        labelEls = [];
 
-      state.planets.forEach((p, idx) => {
-        // Elliptical Orbit Track
-        const pts = [];
-        for (let a = 0; a <= 96; a++) {
-          const t = (a / 96) * Math.PI * 2;
-          pts.push(new THREE.Vector3(Math.cos(t) * p.orbit_radius, 0, Math.sin(t) * p.orbit_radius));
-        }
-        const orbitGeo = new THREE.BufferGeometry().setFromPoints(pts);
-        const orbitMat = new THREE.LineBasicMaterial({
-          color: p.is_adversarial ? 0xc084fc : 0x38bdf8,
-          transparent: true,
-          opacity: p.is_adversarial ? 0.36 : 0.20,
+        state.planets.forEach((p, idx) => {
+          // Elliptical Orbit Track
+          const pts = [];
+          for (let a = 0; a <= 96; a++) {
+            const t = (a / 96) * Math.PI * 2;
+            pts.push(new THREE.Vector3(Math.cos(t) * p.orbit_radius, 0, Math.sin(t) * p.orbit_radius));
+          }
+          const orbitGeo = new THREE.BufferGeometry().setFromPoints(pts);
+          const orbitMat = new THREE.LineBasicMaterial({
+            color: p.is_adversarial ? 0xc084fc : 0x38bdf8,
+            transparent: true,
+            opacity: p.is_adversarial ? 0.36 : 0.20,
+          });
+          scene.add(new THREE.Line(orbitGeo, orbitMat));
+
+          const tex = makePlanetTexture(p.color_hex, p.accent_hex, idx);
+          const mesh = new THREE.Mesh(
+            new THREE.SphereGeometry(p.radius, 28, 28),
+            new THREE.MeshStandardMaterial({ map: tex, roughness: 0.62, metalness: 0.12 })
+          );
+          mesh.userData = { kind: "planet", planetIdx: idx };
+          if (p.has_rings) {
+            const ring = new THREE.Mesh(
+              new THREE.RingGeometry(p.radius * 1.35, p.radius * 2.25, 48),
+              new THREE.MeshBasicMaterial({ color: 0xfef08a, side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+            );
+            ring.rotation.x = Math.PI / 2.4;
+            mesh.add(ring);
+          }
+          if (p.is_adversarial) {
+            const shield = new THREE.Mesh(
+              new THREE.SphereGeometry(p.radius * 1.32, 18, 18),
+              new THREE.MeshBasicMaterial({ color: 0xc084fc, wireframe: true, transparent: true, opacity: 0.28 })
+            );
+            mesh.add(shield);
+          }
+          scene.add(mesh);
+          planetMeshes.push(mesh);
+
+          const lbl = document.createElement("div");
+          lbl.className = "p3d-label";
+          lbl.style.color = p.accent_hex;
+          lbl.textContent = `${p.planet_name} · ${p.title}`;
+          labelsRoot.appendChild(lbl);
+          labelEls.push(lbl);
         });
-        scene.add(new THREE.Line(orbitGeo, orbitMat));
+      }
 
-        const tex = makePlanetTexture(p.color_hex, p.accent_hex, idx);
-        const mesh = new THREE.Mesh(
-          new THREE.SphereGeometry(p.radius, 28, 28),
-          new THREE.MeshStandardMaterial({ map: tex, roughness: 0.62, metalness: 0.12 })
-        );
-        mesh.userData = { kind: "planet", planetIdx: idx };
-        if (p.has_rings) {
-          const ring = new THREE.Mesh(
-            new THREE.RingGeometry(p.radius * 1.35, p.radius * 2.25, 48),
-            new THREE.MeshBasicMaterial({ color: 0xfef08a, side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
-          );
-          ring.rotation.x = Math.PI / 2.4;
-          mesh.add(ring);
-        }
-        if (p.is_adversarial) {
-          const shield = new THREE.Mesh(
-            new THREE.SphereGeometry(p.radius * 1.32, 18, 18),
-            new THREE.MeshBasicMaterial({ color: 0xc084fc, wireframe: true, transparent: true, opacity: 0.28 })
-          );
-          mesh.add(shield);
-        }
-        scene.add(mesh);
-        planetMeshes.push(mesh);
-
-        const lbl = document.createElement("div");
-        lbl.className = "p3d-label";
-        lbl.style.color = p.accent_hex;
-        lbl.textContent = `${p.planet_name} · ${p.title}`;
-        labelsRoot.appendChild(lbl);
-        labelEls.push(lbl);
-      });
-
-      // Create K = 10 Living Monster Slot Meshes (bio-crystalline octahedra + glowing halo!)
-      state.slots.forEach((slot) => {
+      // Dynamically sync 3D Monster Slot Meshes (1 cell during pretrain -> 5 during evolve -> 10 during ecosystem -> 1 assimilated Mother!)
+      while (monsterMeshes.length < state.slots.length) {
+        const slot = state.slots[monsterMeshes.length];
         const col = colorForSlot(slot);
         const m = new THREE.Mesh(
           new THREE.OctahedronGeometry(0.62, 1),
@@ -445,7 +448,13 @@
         m.userData = { kind: "monster", slotId: slot.slot_id };
         scene.add(m);
         monsterMeshes.push(m);
-      });
+      }
+      for (let i = 0; i < monsterMeshes.length; i++) {
+        monsterMeshes[i].visible = i < state.slots.length;
+        if (i < state.slots.length) {
+          monsterMeshes[i].userData.slotId = state.slots[i].slot_id;
+        }
+      }
     }
 
     function spawn3DEventEffect(ev) {
@@ -697,7 +706,8 @@
     function renderPanels() {
       if (!latestState) return;
       const st = latestState;
-      document.getElementById("modeBadge").textContent = st.mode === "live" ? "LIVE TRAINING" : "3D SIMULATOR";
+      const stageLbl = (st.stage || "ecosystem").toUpperCase();
+      document.getElementById("modeBadge").textContent = st.mode === "live" ? `LIVE · ${stageLbl}` : "3D SIMULATOR";
       document.getElementById("langBadge").textContent = `${(st.language_stage || "proto").toUpperCase()} (${Math.round((st.god_contact_level || 0)*100)}% GOD)`;
       document.getElementById("kGen").textContent = st.generation;
       document.getElementById("kLife").textContent = `${st.total_born} / ${st.total_died}`;
