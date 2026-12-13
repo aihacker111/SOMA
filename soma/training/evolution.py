@@ -633,6 +633,16 @@ class CellularEvolutionEngine:
             completed += 1
         return completed
 
+    def _encode_prompt_with_latent(self, prompt: str, max_len: int) -> List[int]:
+        """Encode prompt with exact causal COCONUT `<LATENT>` slots matching `generate_batch_rollouts` & `sample_batch`."""
+        pad_id = self.tokenizer.PAD_ID
+        p_ids = [t for t in self.tokenizer.encode(prompt, max_len=max_len, add_bos=True, add_eos=False) if t != pad_id]
+        lat_n = int(getattr(self.organism, "train_latent_steps", 0))
+        lat_id = getattr(self.tokenizer, "latent_id", None)
+        if lat_n > 0 and lat_id is not None:
+            p_ids.extend([int(lat_id)] * lat_n)
+        return p_ids[:max_len]
+
     def run_sleep_self_play(self, epoch: str, num_dreams: int = 4, loops: Optional[int] = None) -> Dict[str, int]:
         """
         REM Sleep Self-Play Synthetic Curriculum + Self-Verifier Training (ZERO Teacher Model!):
@@ -646,6 +656,7 @@ class CellularEvolutionEngine:
 
         verified_added = 0
         ver_updates = 0
+        dream_max_new = 192 if int(getattr(self.organism, "vocab_size", 280)) == BYTE_VOCAB_SIZE else 128
         for _ in range(num_dreams):
             sample = self.universe.sample_one(epoch, self.rng)
             gens = self.organism.generate_batch_rollouts(
@@ -653,16 +664,12 @@ class CellularEvolutionEngine:
                 prompt=sample.prompt,
                 tokenizer=self.tokenizer,
                 num_rollouts=4,
-                max_new_tokens=128,
+                max_new_tokens=dream_max_new,
                 loops=loops,
             )
             labels: List[float] = []
             seqs: List[List[int]] = []
-            p_ids = [
-                t
-                for t in self.tokenizer.encode(sample.prompt, max_len=self.organism.max_seq_len - 32, add_bos=True, add_eos=False)
-                if t != self.tokenizer.PAD_ID
-            ]
+            p_ids = self._encode_prompt_with_latent(sample.prompt, max_len=self.organism.max_seq_len - 32)
             for gen in gens:
                 vr = verify_in_sandbox(
                     str(gen["answer"]),
@@ -717,7 +724,8 @@ class CellularEvolutionEngine:
         return {"dreamed": num_dreams, "verified": verified_added, "verifier_updates": ver_updates}
 
     def _spawn_mutated_daughter(self, mother_idx: int, specialty: str, loop_delta: int = 0) -> LoopedCell:
-        mother = self.organism.cells[mother_idx]
+        raw_mother = self.organism.cells[mother_idx]
+        mother = getattr(raw_mother, "_orig_mod", raw_mother)
         daughter = copy.deepcopy(mother)
         daughter.specialty = specialty
         daughter.generation = mother.generation + 1
@@ -788,13 +796,15 @@ class CellularEvolutionEngine:
             prev_typo_lvl = getattr(self.universe.real_hub, "typo_curriculum_level", 0.35)
             self.universe.real_hub.typo_curriculum_level = 0.85
 
-        # Sample SEPARATE train & held-out validation batches so tournament scores measure real generalization!
+        # Sample SEPARATE train & held-out validation batches (matching exact train_latent_steps!)
+        lat_steps = int(getattr(self.organism, "train_latent_steps", 0))
         train_batch = self.universe.sample_batch(
             epoch=target_epoch,
             batch_size=max(4, min(batch_size, 16)),
             tokenizer=self.tokenizer,
             max_seq_len=self.organism.max_seq_len,
             rng=self.rng,
+            latent_steps=lat_steps,
         )
         val_batch = self.universe.sample_batch(
             epoch=target_epoch,
@@ -802,6 +812,7 @@ class CellularEvolutionEngine:
             tokenizer=self.tokenizer,
             max_seq_len=self.organism.max_seq_len,
             rng=self.rng,
+            latent_steps=lat_steps,
         )
         if prev_typo_lvl is not None and self.universe.real_hub is not None:
             self.universe.real_hub.typo_curriculum_level = prev_typo_lvl
@@ -973,7 +984,12 @@ class CellularEvolutionEngine:
                 was_passed, note = _verify(str(gen["answer"]))
                 was_reflected = False
 
-            res = verify_in_sandbox(str(gen["answer"]), sample, use_native_lean=self.use_native_lean)
+            res = verify_in_sandbox(
+                str(gen["answer"]),
+                sample,
+                use_native_lean=self.use_native_lean,
+                thinking_text=str(gen["thinking"]),
+            )
             if was_passed:
                 passed += 1
                 ctx = sample.lean_task.name if sample.lean_task is not None else ""
@@ -1075,6 +1091,7 @@ class CellularEvolutionEngine:
         # Larger fixed held-out validation pool (~32 samples current epoch + 16 language anchor samples)
         # so surgical decisions are statistically meaningful rather than 1-batch noise!
         val_bs = max(8, min(batch_size, 16))
+        lat_steps = int(getattr(self.organism, "train_latent_steps", 0))
         val_batches = [
             self.universe.sample_batch(
                 epoch=epoch,
@@ -1082,6 +1099,7 @@ class CellularEvolutionEngine:
                 tokenizer=self.tokenizer,
                 max_seq_len=self.organism.max_seq_len,
                 rng=self.rng,
+                latent_steps=lat_steps,
             )
             for _ in range(2)
         ]
@@ -1093,6 +1111,7 @@ class CellularEvolutionEngine:
                     tokenizer=self.tokenizer,
                     max_seq_len=self.organism.max_seq_len,
                     rng=self.rng,
+                    latent_steps=lat_steps,
                 )
             )
 
@@ -1148,6 +1167,7 @@ class CellularEvolutionEngine:
             tokenizer=self.tokenizer,
             max_seq_len=self.organism.max_seq_len,
             rng=self.rng,
+            latent_steps=lat_steps,
         )
         a_img = adapt_batch["images"].to(self.runtime.device)
         a_nxt = adapt_batch["next_images"].to(self.runtime.device)
@@ -1253,7 +1273,7 @@ class CellularEvolutionEngine:
         steps: int,
         group_size: int = 4,
         loops: Optional[int] = None,
-        max_new_tokens: int = 128,
+        max_new_tokens: Optional[int] = None,
         kl_beta: float = 0.10,
     ) -> Dict[str, float]:
         """
@@ -1320,10 +1340,15 @@ class CellularEvolutionEngine:
         eos_id = self.tokenizer.EOS_ID
         eff_group = max(2, min(int(group_size), 12))
         eff_loops = loops if loops is not None else self.organism.default_loops
+        eff_max_new = (
+            int(max_new_tokens)
+            if max_new_tokens is not None
+            else (192 if int(getattr(self.organism, "vocab_size", 280)) == BYTE_VOCAB_SIZE else 128)
+        )
 
         print(
             f"  [Darwinian GRPO | {epoch.upper()}] Starting {steps} RLVR steps "
-            f"(group={eff_group}, loops={eff_loops}, kl_beta={kl_beta:.2f})...",
+            f"(group={eff_group}, loops={eff_loops}, max_new={eff_max_new}, kl_beta={kl_beta:.2f})...",
             flush=True,
         )
         grpo_bar = _LiveProgressBar(
@@ -1336,11 +1361,7 @@ class CellularEvolutionEngine:
 
         for grpo_step in range(1, steps + 1):
             sample = self.universe.sample_one(epoch, self.rng)
-            p_ids = [
-                t
-                for t in self.tokenizer.encode(sample.prompt, max_len=self.organism.max_seq_len - 16, add_bos=True, add_eos=False)
-                if t != pad_id
-            ]
+            p_ids = self._encode_prompt_with_latent(sample.prompt, max_len=self.organism.max_seq_len - 16)
             if not p_ids:
                 grpo_bar.update(
                     grpo_step,
@@ -1360,7 +1381,7 @@ class CellularEvolutionEngine:
                 prompt=sample.prompt,
                 tokenizer=self.tokenizer,
                 num_rollouts=eff_group,
-                max_new_tokens=max_new_tokens,
+                max_new_tokens=eff_max_new,
                 loops=loops,
             )
             for gen in gens:
@@ -1674,6 +1695,7 @@ class CellularEvolutionEngine:
                             tokenizer=self.tokenizer,
                             max_seq_len=self.organism.max_seq_len,
                             rng=self.rng,
+                            latent_steps=int(getattr(self.organism, "train_latent_steps", 0)),
                         )
                         vo = self.organism(
                             vb["images"].to(self.runtime.device),

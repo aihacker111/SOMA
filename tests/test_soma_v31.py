@@ -431,3 +431,176 @@ def test_ecosystem_batched_rollouts_resume_and_live_stage_telemetry(tmp_path: Pa
     finally:
         obs.stop()
 
+
+# ---------------------------------------------------------------------------
+# 6. B-E3: 100% Backprop-Free Baldwinian Three-Factor + Low-Rank ES + Sleep
+# ---------------------------------------------------------------------------
+
+
+def test_be3_backprop_free_three_factor_lowrank_es_baldwin_and_sleep(tmp_path: Path) -> None:
+    from soma.training.baldwin_e3 import (
+        PlasticityGenome,
+        apply_sleep_homeostasis,
+        baldwin_assimilate_crossover,
+        crossover_plasticity_genome,
+        mutate_plasticity_genome,
+        run_be3_lifetime_adaptation,
+        run_lowrank_antithetic_es_step,
+        run_three_factor_eligibility_step,
+    )
+    from soma.training.evolution import CellularEvolutionEngine
+
+    set_seed(77)
+    # 1. Exact algebraic check: low-rank perturbation Wx + (sigma/sqrt(r)) (x V) U^T == (W + (sigma/sqrt(r)) U V^T) x
+    lin = torch.nn.Linear(24, 16, bias=False)
+    x = torch.randn(3, 5, 24)
+    u = torch.randn(3, 16, 2)
+    v = torch.randn(3, 24, 2)
+    sigma = 0.03
+    inv_sr = 1.0 / (2.0 ** 0.5)
+    y_fast = lin(x) + torch.bmm(torch.bmm(x, v), u.transpose(1, 2)) * (sigma * inv_sr)
+    w_exp = lin.weight.unsqueeze(0) + torch.bmm(u, v.transpose(1, 2)) * (sigma * inv_sr)
+    y_explicit = torch.bmm(x, w_exp.transpose(1, 2))
+    assert float((y_fast - y_explicit).abs().max().item()) < 1e-5
+
+    # 2. Verify 100% Backprop-Free (ZERO .grad!) across ALL 4 loops (ZERO BPTT truncation!)
+    org = EvoOrganism(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        mlp_hidden=96,
+        n_blocks_per_cell=1,
+        prelude_layers=1,
+        coda_layers=1,
+        engram_buckets=128,
+        engram_dim=16,
+        jepa_hidden=48,
+        vocab_size=BYTE_VOCAB_SIZE,
+        max_seq_len=128,
+        image_size=16,
+        default_loops=4,
+        max_loops=12,
+        max_cells=5,
+        top_k_cells=2,
+        msg_len=4,
+        use_hnet=True,
+        use_deltanet=True,
+        bus_max_radicals=8,
+        train_latent_steps=2,
+    )
+    org.set_bptt_loops(2)  # Even if bptt_loops=2 is set, B-E3 MUST credit ALL 4 loops with ZERO BPTT!
+    codec = RawByteCodec()
+    universe = ScientificUniverse(image_size=16, data_mode="synthetic")
+    runtime = resolve_device("cpu", use_amp=False)
+
+    for p in org.parameters():
+        p.grad = None
+    innate_before = {k: v.detach().cpu().clone() for k, v in org.cells[0].state_dict().items()}
+    pg = PlasticityGenome(gamma_trace=0.96, noise_sigma=0.025, lr_attn=2e-3, lr_mlp=2.5e-3, lr_ctrl=1.5e-3, baldwin_beta=0.6)
+
+    # Check single Three-Factor Eligibility step & Low-Rank Antithetic ES step
+    rng = random.Random(77)
+    tb = universe.sample_batch("math", batch_size=2, tokenizer=codec, max_seq_len=96, rng=rng, latent_steps=2)
+    r3 = run_three_factor_eligibility_step(
+        organism=org,
+        cell_idx=0,
+        images=tb["images"],
+        input_ids=tb["input_ids"],
+        target_ids=tb["target_ids"],
+        prompt_lens=tb["prompt_lens"],
+        runtime=runtime,
+        pg=pg,
+        loops=4,
+        num_pairs=3,
+        rng_seed=77,
+    )
+    assert r3["loops_credited"] >= 4.0, f"All 4 loops must receive forward-only eligibility credit, got {r3['loops_credited']}"
+    assert r3["update_rms"] > 0.0
+    assert all(p.grad is None for p in org.parameters()), "B-E3 Three-Factor MUST be 100% backprop-free (zero .grad)!"
+
+    res_es = run_lowrank_antithetic_es_step(
+        organism=org,
+        cell_idx=0,
+        images=tb["images"],
+        input_ids=tb["input_ids"],
+        target_ids=tb["target_ids"],
+        prompt_lens=tb["prompt_lens"],
+        runtime=runtime,
+        pg=pg,
+        loops=4,
+        num_pairs=3,
+        rank=2,
+        rng_seed=78,
+    )
+    assert res_es["update_rms"] > 0.0
+    assert all(p.grad is None for p in org.parameters()), "B-E3 Low-Rank ES MUST be 100% backprop-free (zero .grad)!"
+
+    # 3. Full B-E3 lifetime adaptation (Pillars 1 + 2 + 4) + Baldwinian assimilation + Sleep Homeostasis clamping
+    learned_cpu, stats = run_be3_lifetime_adaptation(
+        organism=org,
+        cell_idx=0,
+        cell_state_cpu=innate_before,
+        innate_ref_state=innate_before,
+        pg=pg,
+        universe=universe,
+        tokenizer=codec,
+        runtime=runtime,
+        planet_epoch="math",
+        loops=4,
+        steps=3,
+        num_pairs=3,
+        mini_batch_size=2,
+        rng=rng,
+        seed=79,
+    )
+    assert all(p.grad is None for p in org.parameters()), "Full B-E3 lifetime adaptation MUST allocate zero .grad!"
+    assert stats["loops_credited"] >= 4.0
+    total_delta = sum(float((learned_cpu[k].float() - innate_before[k].float()).abs().mean().item()) for k in innate_before if torch.is_floating_point(innate_before[k]))
+    assert total_delta > 0.0, "B-E3 lifetime adaptation must meaningfully update cell weights!"
+
+    # Baldwinian assimilation + Meta-Plasticity DNA crossover/mutation
+    pg_mut = mutate_plasticity_genome(pg, rng, scale=0.15)
+    pg_child = crossover_plasticity_genome(pg, pg_mut, alpha=0.6, rng=rng)
+    assert 0.85 <= pg_child.gamma_trace <= 0.995
+    assert 0.15 <= pg_child.baldwin_beta <= 0.85
+    child_st = baldwin_assimilate_crossover(
+        base_state=innate_before,
+        innate_a=innate_before,
+        learned_a=learned_cpu,
+        beta_a=pg.baldwin_beta,
+        innate_b=innate_before,
+        learned_b=learned_cpu,
+        beta_b=pg_mut.baldwin_beta,
+        alpha=0.55,
+        mutation_std=0.0,
+        rng_seed=80,
+    )
+    assert set(child_st.keys()) == set(innate_before.keys())
+
+    # Pillar 4 Sleep Homeostasis: artificially drift weights 2.5x and verify forward-only renormalization clamps <= 1.26x!
+    with torch.no_grad():
+        for name, p in org.cells[0].named_parameters():
+            if p.ndim >= 2:
+                p.data.mul_(2.5)
+    sleep_res = apply_sleep_homeostasis(org.cells[0], innate_before, max_rms_ratio=1.25)
+    assert sleep_res["clamped_layers"] >= 1.0
+    for name, p in org.cells[0].named_parameters():
+        if p.ndim >= 2 and name in innate_before:
+            ref_r = float(innate_before[name].float().pow(2).mean().sqrt().item())
+            cur_r = float(p.data.float().pow(2).mean().sqrt().item())
+            if ref_r > 1e-6:
+                assert (cur_r / ref_r) <= 1.26
+
+    # 4. Verify Stage 5 audit fix: `_encode_prompt_with_latent` appends exact `train_latent_steps` `<LATENT>` IDs!
+    eng = CellularEvolutionEngine(
+        organism=org,
+        tokenizer=codec,
+        universe=universe,
+        runtime=runtime,
+        run_dir=tmp_path / "evo_lat_check",
+        enable_self_surgery=False,
+    )
+    p_with_lat = eng._encode_prompt_with_latent("<MATH>2+2|", max_len=64)
+    assert p_with_lat[-2:] == [codec.latent_id, codec.latent_id], "GRPO/Self-Play prompt encoding MUST include exact COCONUT <LATENT> slots!"
+
+

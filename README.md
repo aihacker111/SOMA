@@ -123,18 +123,19 @@ python main.py evolve \
   --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
 
-### Bước 6 — Giai đoạn 3: Hệ sinh thái 8 Hành tinh × 10 Slot Quái thú (SymPy Proof + Batched DPO + Live 3D) *(Peak ~6–9 GB VRAM, ~50–70 phút)*
+### Bước 6 — Giai đoạn 3: Hệ sinh thái 8 Hành tinh × 10 Slot Quái thú — **100% Backprop-Free B-E3** (Baldwin + Học Tam nhân tố + Low-Rank ES + SymPy Proof + Live 3D) *(Peak ~3–6 GB VRAM, ~45–65 phút)*
 ```bash
 python main.py ecosystem \
   --resume runs/soma_v31_sft_base --run-dir runs/soma_v31_ecosystem \
   --device cuda:0 --amp --data-mode real --data-dir data \
+  --evo-mode be3 --es-pairs 8 --be3-steps 10 \
   --slots 10 --generations 500 --batch-size 48 --rollouts-per-trial 4 \
-  --eval-slots-per-gen 5 --eval-trials 4 --dpo-steps 16 --dpo-beta 0.15 \
+  --eval-slots-per-gen 5 --eval-trials 4 \
   --lr 6.0e-4 --mutation-std 0.006 --migrate-every 3 --max-new-tokens 192 \
-  --bptt-loops 8 --max-cells 5 --save-every 25 \
-  --dashboard-host 0.0.0.0 --dashboard-port 8080 --keep-dashboard
+  --max-cells 5 --save-every 25 \
+  --dashboard-host 127.0.0.1 --dashboard-port 28899 --keep-dashboard
 ```
-*(500 thế hệ = **8,000 bước Proof-Verified DPO + ~10,000 lượt chấm SymPy/Isomorphic**; nếu muốn tiến hóa sâu thêm lên 800–1,000 thế hệ sau đó, chỉ cần chạy tiếp với `--resume-ecosystem runs/soma_v31_ecosystem --generations 300`! Trên máy Mac, mở 1 tab terminal chạy `ssh -L 8080:127.0.0.1:8080 <user>@<ip-h200>` rồi vào `http://127.0.0.1:8080` để quan sát 3D real-time.)*
+*(Chế độ `--evo-mode be3` chạy **100% Backprop-Free / ZERO BPTT** xuyên đủ cả `24–48` vòng lặp, không vanishing gradient, không short-horizon bias! Hỗ trợ thêm `--evo-mode hybrid` (B-E3 + DPO nhẹ) và `--evo-mode dpo` để so sánh A/B. Nếu muốn tiến hóa tiếp sau mốc 500, chỉ cần truyền `--resume-ecosystem runs/soma_v31_ecosystem --generations 300` — tự động nạp luôn `organism.pt` tương ứng!)*
 
 ### Bước 7 — Giai đoạn 4: Thôn phệ Nội cộng sinh (5 Tế bào ~4.74M → 1 Tế bào Mẹ + 4 Plasmid Ti thể ~1.78M) *(Peak ~5–7 GB VRAM, ~8–12 phút)*
 ```bash

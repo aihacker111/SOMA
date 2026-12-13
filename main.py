@@ -481,20 +481,27 @@ def cmd_ecosystem(args: argparse.Namespace) -> None:
     set_seed(args.seed)
     run_dir = Path(args.run_dir)
 
+    # Auto-load organism.pt from --resume-ecosystem when --resume is omitted (prevents shape mismatch on resume!)
+    org_resume_path: Optional[Path] = None
     if args.resume:
+        org_resume_path = Path(args.resume)
+    elif args.resume_ecosystem and (Path(args.resume_ecosystem) / "organism.pt").exists():
+        org_resume_path = Path(args.resume_ecosystem)
+
+    if org_resume_path is not None:
         organism, _, tokenizer = load_organism_checkpoint(
-            Path(args.resume),
+            org_resume_path,
             runtime.device,
             override_max_cells=args.max_cells,
             allow_migrate=bool(args.allow_migrate),
         )
-        print(f"[SOMA v3.1 Ecosystem] Loaded Base Organism from {Path(args.resume).resolve()} ({organism.num_cells} cells)")
+        print(f"[SOMA v3.2 Ecosystem] Loaded Base Organism from {org_resume_path.resolve()} ({organism.num_cells} cells)")
     else:
         organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
         tokenizer = RawByteCodec() if organism.vocab_size == BYTE_VOCAB_SIZE else SymbolTokenizer(organism.vocab_size)
 
     eff_loops = args.loops if args.loops is not None else organism.default_loops
-    if args.bptt_loops > 0:
+    if args.bptt_loops > 0 and str(args.evo_mode).lower() != "be3":
         organism.set_bptt_loops(args.bptt_loops)
 
     universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
@@ -512,6 +519,9 @@ def cmd_ecosystem(args: argparse.Namespace) -> None:
         adapt_lr=args.lr,
         mutation_std=args.mutation_std,
         migrate_every=args.migrate_every,
+        evo_mode=str(args.evo_mode),
+        es_pairs=int(args.es_pairs),
+        be3_steps=args.be3_steps,
         resume_ecosystem_dir=Path(args.resume_ecosystem) if args.resume_ecosystem else None,
         seed=args.seed,
     )
@@ -929,6 +939,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_eco.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
     p_eco.add_argument("--data-dir", default="data")
     p_eco.add_argument("--slots", type=int, default=10, help="Fixed monster carrying-capacity slots (continuous birth/death, default: 10)")
+    p_eco.add_argument(
+        "--evo-mode",
+        default="be3",
+        choices=["be3", "hybrid", "dpo"],
+        help="Evolution adaptation engine: `be3` (100%% Backprop-Free Baldwinian 3-Factor + Low-Rank ES across ALL loops!), `hybrid`, or `dpo`",
+    )
+    p_eco.add_argument("--es-pairs", type=int, default=8, help="Antithetic perturbation pairs (2x candidates in ONE GPU forward) for B-E3 (default: 8)")
+    p_eco.add_argument("--be3-steps", type=int, default=None, help="B-E3 backprop-free lifetime adaptation steps per newborn offspring (default: auto from dpo-steps)")
     p_eco.add_argument("--generations", type=int, default=400, help="Number of evolutionary generations across all 8 planets (default: 400)")
     p_eco.add_argument("--batch-size", type=int, default=32, help="H200 mini-batch size for Proof-DPO planet grounding (default: 32)")
     p_eco.add_argument("--rollouts-per-trial", type=int, default=2, help="Batched parallel rollouts per trial for on-policy Proof DPO (default: 2)")
