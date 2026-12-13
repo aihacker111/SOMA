@@ -72,17 +72,38 @@ def _stream_hf_source(source_name: str, max_bytes: int) -> Iterator[str]:
     elif source_name == "dclm":
         ds = None
         field = "text"
-        for hf_id, cfg_name in (
-            ("mlfoundations/dclm-baseline-1.0", None),
+        has_zstd = False
+        try:
+            import zstandard  # noqa: F401  # type: ignore
+
+            has_zstd = True
+        except ImportError:
+            has_zstd = False
+        candidates = (
+            (("mlfoundations/dclm-baseline-1.0", None),) if has_zstd else ()
+        ) + (
             ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup"),
             ("HuggingFaceFW/fineweb-edu", "sample-10BT"),
-        ):
+        )
+        if not has_zstd:
+            print(
+                "  [Corpus] `zstandard` not installed (optional: `pip install zstandard` for raw DCLM .zst); "
+                "using Parquet `fineweb-edu-dedup` cleanly!",
+                flush=True,
+            )
+        for hf_id, cfg_name in candidates:
             try:
-                ds = (
+                cand_ds = (
                     load_dataset(hf_id, cfg_name, split="train", streaming=True)
                     if cfg_name
                     else load_dataset(hf_id, split="train", streaming=True)
                 )
+                # Eagerly probe 1 item so lazy compression/network errors trigger clean fallback immediately!
+                it_probe = iter(cand_ds)
+                first_row = next(it_probe)
+                import itertools
+
+                ds = itertools.chain([first_row], it_probe)
                 break
             except Exception:
                 continue
