@@ -233,23 +233,27 @@ python main.py chat \
   --loops 24 --eq-breadth 4 --early-exit 0.04 --temp auto --deep
 ```
 
-### Phương án B — Train Thuần Khiết Language-Only EqR v3.3 Từ Step 0 *(Không lẫn LaTeX Toán!)*
+### Phương án B — Train Thuần Khiết Language-Only EqR + NCA Tissue Từ Step 0 *(Tốc độ tối đa trên H200, 0% LaTeX!)*
 ```bash
-# B1. Đóng gói corpus Thuần Tiếng Anh (`cosmopedia, fineweb_edu, tinystories, local_chat, local_sciq`)
+# B0. Tải trọn bộ 12 bộ Language SFT & Multi-Turn & <MEM> Grounding (gồm UltraChat-200k, OpenHermes-2.5, SlimOrca-Verbal, SQuAD-MEM!)
+python main.py download-data --data-dir data --datasets language
+
+# B1. Đóng gói corpus Thuần Tiếng Anh siêu sạch (8 nguồn: cosmopedia, fineweb_edu, dclm, simple_wiki, tinystories, ultrachat_prose, local_chat, local_sciq)
 python main.py prepare-corpus \
-  --sources language_only --max-mb 400 \
+  --sources language_only --max-mb 350 \
   --corpus-dir data/corpus_lang_only --data-dir data
 
-# B2. Pretrain Base Tế bào Mẹ Thuần Equilibrium Reasoner (0 loop_step_emb, uniform loop core!)
+# B2. Pretrain Base Tế bào Mẹ Thuần Equilibrium Reasoner (~2.5-3.5x nhanh hơn: Full-Graph Compile + Fused RMSNorm + Native GQA + Chunk-64 DeltaNet + H-Net 160 chunks + B256x2!)
 PYTORCH_ALLOC_CONF=expandable_segments:True \
 python main.py pretrain-lang \
   --config configs/language_nca_v33.yaml \
-  --corpus-dir data/corpus_lang_only --chat-dir data --chat-mix 0.20 \
+  --corpus-dir data/corpus_lang_only --chat-dir data --chat-mix 0.18 \
   --run-dir runs/soma_v33_lang_base \
   --device cuda:1 --amp --compile --preload-gpu \
-  --steps 25000 --batch-size 128 --grad-accum 4 --seq-len 512 \
+  --steps 25000 --batch-size 256 --grad-accum 2 --seq-len 512 \
   --bptt-loops 8 --lr 2.5e-3 --warmup-steps 800 \
-  --eval-every 1000 --save-every 5000 --equilibrium
+  --eval-every 1000 --save-every 5000 --equilibrium \
+  --dashboard-host 127.0.0.1 --dashboard-port 28899
 
-# B3. Chạy tiếp A1 (với `--resume runs/soma_v33_lang_base`) -> A2 -> A3!
+# B3. Chạy tiếp A1 (thay `--resume runs/soma_v33_lang_base`) -> A2 -> A3!
 ```

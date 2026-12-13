@@ -193,7 +193,7 @@ class EvoOrganism(nn.Module):
         # Engram Conditional Memory (O(1) hashed 2-byte + 3-byte local RAM)
         self.engram_ram = EngramConditionalMemory(d_model=d_model, num_buckets=self.engram_buckets, engram_dim=self.engram_dim)
 
-        # Sensory Prelude & Motor Coda (with Gated DeltaNet for infinite byte-level stream memory!)
+        # Sensory Prelude & Motor Coda (with Exact Chunk-64 Gated DeltaNet: 2x fewer sequential loops on 512B!)
         self.prelude = nn.ModuleList(
             [
                 LoopedTransformerBlock(
@@ -202,6 +202,7 @@ class EvoOrganism(nn.Module):
                     mlp_hidden=mlp_hidden,
                     n_kv_heads=self.n_kv_heads,
                     use_deltanet=self.use_deltanet,
+                    delta_chunk_size=64,
                 )
                 for _ in range(self.prelude_layers)
             ]
@@ -214,6 +215,7 @@ class EvoOrganism(nn.Module):
                     mlp_hidden=mlp_hidden,
                     n_kv_heads=self.n_kv_heads,
                     use_deltanet=self.use_deltanet,
+                    delta_chunk_size=64,
                 )
                 for _ in range(self.coda_layers)
             ]
@@ -1198,6 +1200,7 @@ class EvoOrganism(nn.Module):
                     delta_states=cell_in,
                     return_delta_states=return_states,
                     last_valid_idx=last_real_chunk,
+                    fast_pretrain=(not return_states),
                 )
             dec_in = self.hnet_router.dechunk(h_byte, out.hidden, pack)
             mid_byte = self.hnet_router.dechunk(h_byte, out.mid_hidden, pack)
@@ -1226,6 +1229,7 @@ class EvoOrganism(nn.Module):
                     delta_states=cell_in,
                     return_delta_states=return_states,
                     last_valid_idx=last_real_byte,
+                    fast_pretrain=(not return_states),
                 )
             dec_in = out.hidden
             mid_byte = out.mid_hidden

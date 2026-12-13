@@ -37,7 +37,10 @@ LANG_MATH_CORPUS_SOURCES: Tuple[str, ...] = (
 LANGUAGE_ONLY_CORPUS_SOURCES: Tuple[str, ...] = (
     "cosmopedia",
     "fineweb_edu",
+    "dclm",
+    "simple_wiki",
     "tinystories",
+    "ultrachat_prose",
     "local_chat",
     "local_sciq",
 )
@@ -66,6 +69,28 @@ def _stream_hf_source(source_name: str, max_bytes: int) -> Iterator[str]:
         except Exception:
             ds = load_dataset("HuggingFaceTB/cosmopedia", "stories", split="train", streaming=True)
         field = "text"
+    elif source_name == "dclm":
+        ds = None
+        field = "text"
+        for hf_id, cfg_name in (
+            ("mlfoundations/dclm-baseline-1.0", None),
+            ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup"),
+            ("HuggingFaceFW/fineweb-edu", "sample-10BT"),
+        ):
+            try:
+                ds = (
+                    load_dataset(hf_id, cfg_name, split="train", streaming=True)
+                    if cfg_name
+                    else load_dataset(hf_id, split="train", streaming=True)
+                )
+                break
+            except Exception:
+                continue
+        if ds is None:
+            raise RuntimeError("Could not stream DCLM / FineWeb-Edu corpus from HuggingFace.")
+    elif source_name == "ultrachat_prose":
+        ds = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", streaming=True)
+        field = "__messages__"
     elif source_name == "finemath":
         try:
             ds = load_dataset("HuggingFaceTB/finemath", "finemath-4plus", split="train", streaming=True)
@@ -99,10 +124,46 @@ def _stream_hf_source(source_name: str, max_bytes: int) -> Iterator[str]:
         raise ValueError(f"Unknown HuggingFace corpus source: {source_name}")
 
     wiki_junk = ("rowspan", "colspan", "wikitable", "{|", "|}", "||")
+    latex_junk = ("\\begin{", "\\end{", "\\frac{", "$$", "\\delta", "\\rho", "\\sum_", "\\int_")
+    filter_latex = source_name in {"cosmopedia", "fineweb_edu", "dclm", "simple_wiki", "tinystories", "ultrachat_prose"}
     written = 0
     for row in ds:
+        if field == "__messages__":
+            msgs = row.get("messages") or []
+            if not isinstance(msgs, list) or len(msgs) < 2:
+                continue
+            parts: List[str] = []
+            prev_u, prev_a = "", ""
+            for i in range(0, min(len(msgs) - 1, 6), 2):
+                m_u, m_a = msgs[i], msgs[i + 1]
+                if not isinstance(m_u, dict) or not isinstance(m_a, dict):
+                    continue
+                if m_u.get("role") != "user" or m_a.get("role") != "assistant":
+                    continue
+                u = " ".join(str(m_u.get("content", "")).split()).strip()
+                a = " ".join(str(m_a.get("content", "")).split()).strip()
+                if not (4 <= len(u) <= 180 and 12 <= len(a) <= 320):
+                    continue
+                if any(bad in u or bad in a for bad in latex_junk) or "```" in u or "```" in a:
+                    continue
+                if prev_u and prev_a:
+                    parts.append(f"<MEM>Prev: U:{prev_u[:56]} | A:{prev_a[:72]}</MEM><LANG>{u}|<ANS>{a}</ANS>")
+                else:
+                    parts.append(f"<LANG>{u}|<ANS>{a}</ANS>")
+                prev_u, prev_a = u, a
+            if not parts:
+                continue
+            txt = "\n\n".join(parts)
+            yield txt
+            written += len(txt.encode("utf-8", errors="ignore"))
+            if max_bytes > 0 and written >= max_bytes:
+                break
+            continue
+
         raw_txt = str(row.get(field, "")).strip()
         if len(raw_txt) < 40:
+            continue
+        if filter_latex and sum(raw_txt.count(m) for m in latex_junk) >= 2:
             continue
         if any(bad in raw_txt for bad in wiki_junk):
             clean_lines = [ln for ln in raw_txt.splitlines() if not any(bad in ln for bad in wiki_junk)]
@@ -141,6 +202,10 @@ def _stream_local_chat(data_dir: Path) -> Iterator[str]:
         "dolly15k_sft.jsonl",
         "oasst2_sft.jsonl",
         "empathetic_sft.jsonl",
+        "ultrachat_sft.jsonl",
+        "openhermes_lang.jsonl",
+        "slimorca_verbal.jsonl",
+        "squad_mem_sft.jsonl",
     ):
         p = data_dir / fname
         if not p.exists():
@@ -154,7 +219,16 @@ def _stream_local_chat(data_dir: Path) -> Iterator[str]:
                 continue
             u = " ".join(str(r.get("user", "")).split()).strip()
             a = " ".join(str(r.get("assistant", "")).split()).strip()
-            if u and a:
+            if not u or not a:
+                continue
+            mem_c = " ".join(str(r.get("mem_context", "")).split()).strip()
+            prev_u = " ".join(str(r.get("prev_user", "")).split()).strip()
+            prev_a = " ".join(str(r.get("prev_assistant", "")).split()).strip()
+            if mem_c:
+                yield f"<MEM>ROM:{mem_c[:140]}</MEM><LANG>{u[:150]}|<ANS>{a[:240]}</ANS>"
+            elif prev_u and prev_a:
+                yield f"<MEM>Prev: U:{prev_u[:56]} | A:{prev_a[:72]}</MEM><LANG>{u[:155]}|<ANS>{a[:280]}</ANS>"
+            else:
                 yield f"<LANG>{u[:160]}|<ANS>{a[:280]}</ANS>"
 
 

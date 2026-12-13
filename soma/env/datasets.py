@@ -29,7 +29,7 @@ from .prover import LeanTheoremTask, render_goal_graph_32
 
 
 DATASET_URLS: Dict[str, str] = {
-    # --- Language Mother Datasets (8) ---
+    # --- Language Mother Datasets (12: Everyday + Multi-Turn + Empathy + Verbal Reasoning + <MEM> Grounding) ---
     "sciq": "https://s3-us-west-2.amazonaws.com/ai2-website/data/SciQ.zip",
     "daily_dialog": "hf://OpenRL/daily_dialog",
     "everyday_chat": "hf://HuggingFaceTB/everyday-conversations-llama3.1-2k",
@@ -38,6 +38,10 @@ DATASET_URLS: Dict[str, str] = {
     "dolly": "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl",
     "oasst2": "hf://OpenAssistant/oasst2",
     "empathetic": "hf://Estwld/empathetic_dialogues_llm",
+    "ultrachat": "hf://HuggingFaceH4/ultrachat_200k",
+    "openhermes_lang": "hf://teknium/OpenHermes-2.5",
+    "slimorca_verbal": "hf://Open-Orca/SlimOrca-Dedup",
+    "squad_mem": "hf://rajpurkar/squad",
     # --- Super-Math Daughter Datasets (6, ZERO test-split contamination!) ---
     "gsm8k": "hf://openai/gsm8k",
     "metamath": "hf://meta-math/MetaMathQA",
@@ -64,6 +68,10 @@ LANGUAGE_DATASETS: Tuple[str, ...] = (
     "dolly",
     "oasst2",
     "empathetic",
+    "ultrachat",
+    "openhermes_lang",
+    "slimorca_verbal",
+    "squad_mem",
 )
 
 MATH_DATASETS: Tuple[str, ...] = (
@@ -114,6 +122,224 @@ def _clean_chat_text(text: str) -> str:
     if any(bad in low for bad in _CHAT_BLOCKLIST):
         return ""
     return s
+
+
+def _is_heavy_latex_or_code(text: str) -> bool:
+    """Filter out heavy LaTeX/code dumps so Language-Only SFT stays crisp, fluent natural English."""
+    low = text.lower()
+    bad_markers = (
+        "\\frac", "\\begin{", "\\end{", "\\sum", "\\int", "$$", "\\delta", "\\rho", "\\alpha",
+        "def ", "import ", "class ", "#include", "console.log", "select ", "from ", "<html>", "</div>",
+    )
+    if any(m in low for m in bad_markers):
+        return True
+    # Reject lines with excessive code/math punctuation (`{`, `}`, `\`, `|`)
+    sym_cnt = sum(text.count(ch) for ch in ("{", "}", "\\", "|", ";"))
+    return sym_cnt >= 5
+
+
+def _download_ultrachat_sft(data_dir: Path, max_pairs: int = 25000) -> str:
+    """Stream natural multi-turn English conversations from HuggingFaceH4/ultrachat_200k (train_sft)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "ultrachat_sft.jsonl"
+    ds = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", streaming=True)
+    saved = 0
+    multi_cnt = 0
+    scanned = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            scanned += 1
+            if saved >= max_pairs or scanned > 200_000:
+                break
+            msgs = row.get("messages") or []
+            if not isinstance(msgs, list) or len(msgs) < 2:
+                continue
+            prev_u, prev_a = "", ""
+            for idx in range(0, min(len(msgs) - 1, 6), 2):
+                m_u, m_a = msgs[idx], msgs[idx + 1]
+                if not isinstance(m_u, dict) or not isinstance(m_a, dict):
+                    continue
+                if m_u.get("role") != "user" or m_a.get("role") != "assistant":
+                    continue
+                u = _clean_chat_text(m_u.get("content", ""))
+                a = _clean_chat_text(m_a.get("content", ""))
+                if not (4 <= len(u) <= 150 and 12 <= len(a) <= 280):
+                    prev_u, prev_a = "", ""
+                    continue
+                if _is_heavy_latex_or_code(u) or _is_heavy_latex_or_code(a):
+                    prev_u, prev_a = "", ""
+                    continue
+                key = u.lower()
+                if key in seen_users:
+                    prev_u, prev_a = u, a
+                    continue
+                seen_users.add(key)
+                rec: Dict[str, str] = {"user": u, "assistant": a, "category": "ultrachat"}
+                if prev_u and prev_a:
+                    rec["prev_user"] = prev_u[:80]
+                    rec["prev_assistant"] = prev_a[:110]
+                    multi_cnt += 1
+                fout.write(json.dumps(rec, ensure_ascii=True) + "\n")
+                saved += 1
+                prev_u, prev_a = u, a
+                if saved >= max_pairs:
+                    break
+    return f"OK ({saved:,} clean UltraChat-200k turns, multi_turn={multi_cnt:,} -> {out.name})"
+
+
+def _download_openhermes_lang_sft(data_dir: Path, max_pairs: int = 25000) -> str:
+    """Stream articulate English instruction & explanation turns from teknium/OpenHermes-2.5 (no code/LaTeX)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "openhermes_lang.jsonl"
+    ds = load_dataset("teknium/OpenHermes-2.5", split="train", streaming=True)
+    saved = 0
+    scanned = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            scanned += 1
+            if saved >= max_pairs or scanned > 250_000:
+                break
+            cat = str(row.get("category") or "general").strip().lower()
+            if any(skip in cat for skip in ("code", "coding", "math", "sql", "json")):
+                continue
+            convs = row.get("conversations") or []
+            if not isinstance(convs, list) or len(convs) < 2:
+                continue
+            prev_u, prev_a = "", ""
+            # Collect human/gpt pairs cleanly skipping optional system message
+            turns = [m for m in convs if isinstance(m, dict) and m.get("from") in {"human", "gpt"}]
+            for idx in range(0, min(len(turns) - 1, 4), 2):
+                if turns[idx].get("from") != "human" or turns[idx + 1].get("from") != "gpt":
+                    continue
+                u = _clean_chat_text(turns[idx].get("value", ""))
+                a = _clean_chat_text(turns[idx + 1].get("value", ""))
+                if not (6 <= len(u) <= 150 and 16 <= len(a) <= 280):
+                    prev_u, prev_a = "", ""
+                    continue
+                if _is_heavy_latex_or_code(u) or _is_heavy_latex_or_code(a):
+                    prev_u, prev_a = "", ""
+                    continue
+                key = u.lower()
+                if key in seen_users:
+                    prev_u, prev_a = u, a
+                    continue
+                seen_users.add(key)
+                rec: Dict[str, str] = {"user": u, "assistant": a, "category": f"hermes:{cat[:18]}"}
+                if prev_u and prev_a:
+                    rec["prev_user"] = prev_u[:80]
+                    rec["prev_assistant"] = prev_a[:110]
+                fout.write(json.dumps(rec, ensure_ascii=True) + "\n")
+                saved += 1
+                prev_u, prev_a = u, a
+                if saved >= max_pairs:
+                    break
+    return f"OK ({saved:,} articulate OpenHermes-2.5 English turns -> {out.name})"
+
+
+def _download_slimorca_verbal_sft(data_dir: Path, max_pairs: int = 20000) -> str:
+    """Stream step-by-step verbal reasoning & explanation turns from Open-Orca/SlimOrca-Dedup (zero LaTeX/code)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "slimorca_verbal.jsonl"
+    ds = None
+    for hf_repo in ("Open-Orca/SlimOrca-Dedup", "Open-Orca/SlimOrca"):
+        try:
+            ds = load_dataset(hf_repo, split="train", streaming=True)
+            break
+        except Exception:
+            continue
+    if ds is None:
+        return "FAILED (could not load SlimOrca from HuggingFace)"
+
+    saved = 0
+    scanned = 0
+    seen_users: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            scanned += 1
+            if saved >= max_pairs or scanned > 220_000:
+                break
+            convs = row.get("conversations") or []
+            if not isinstance(convs, list):
+                continue
+            turns = [m for m in convs if isinstance(m, dict) and m.get("from") in {"human", "gpt"}]
+            if len(turns) < 2 or turns[0].get("from") != "human" or turns[1].get("from") != "gpt":
+                continue
+            u = _clean_chat_text(turns[0].get("value", ""))
+            a = _clean_chat_text(turns[1].get("value", ""))
+            if not (10 <= len(u) <= 155 and 24 <= len(a) <= 280):
+                continue
+            if _is_heavy_latex_or_code(u) or _is_heavy_latex_or_code(a):
+                continue
+            key = u.lower()
+            if key in seen_users:
+                continue
+            seen_users.add(key)
+            fout.write(json.dumps({"user": u, "assistant": a, "category": "verbal_reasoning"}, ensure_ascii=True) + "\n")
+            saved += 1
+    return f"OK ({saved:,} clean SlimOrca verbal reasoning turns -> {out.name})"
+
+
+def _download_squad_mem_sft(data_dir: Path, max_pairs: int = 20000) -> str:
+    """Stream TRAIN-ONLY reading-comprehension triples from rajpurkar/squad for <MEM> grounding (ZERO val/test leak!)."""
+    try:
+        from datasets import load_dataset  # type: ignore
+    except ImportError:
+        return "SKIPPED (install `datasets`: pip install datasets)"
+
+    out = data_dir / "squad_mem_sft.jsonl"
+    ds = load_dataset("rajpurkar/squad", split="train", streaming=True)
+    saved = 0
+    seen_q: set[str] = set()
+    with out.open("w", encoding="utf-8") as fout:
+        for row in ds:
+            if saved >= max_pairs:
+                break
+            ctx = _clean_chat_text(row.get("context", ""))
+            q = _clean_chat_text(row.get("question", ""))
+            ans_dict = row.get("answers") or {}
+            ans_texts = ans_dict.get("text") if isinstance(ans_dict, dict) else []
+            if not ctx or not q or not ans_texts:
+                continue
+            a = _clean_chat_text(ans_texts[0])
+            if not (6 <= len(q) <= 140 and 2 <= len(a) <= 120):
+                continue
+            if _is_heavy_latex_or_code(ctx) or _is_heavy_latex_or_code(q):
+                continue
+            # Extract the exact sentence containing the answer so <MEM> fits cleanly inside 140 chars!
+            pos = ctx.lower().find(a.lower())
+            if pos >= 0:
+                lo = max(0, pos - 65)
+                hi = min(len(ctx), pos + len(a) + 75)
+                snippet = ctx[lo:hi].strip()
+            else:
+                snippet = ctx[:140].strip()
+            key = q.lower()
+            if key in seen_q:
+                continue
+            seen_q.add(key)
+            fout.write(
+                json.dumps(
+                    {"user": q, "assistant": a, "mem_context": snippet[:150], "category": "squad_mem"},
+                    ensure_ascii=True,
+                )
+                + "\n"
+            )
+            saved += 1
+    return f"OK ({saved:,} TRAIN-ONLY SQuAD <MEM> grounding triples -> {out.name})"
 
 
 def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 35000) -> str:
@@ -1197,6 +1423,22 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
                 status[name] = _download_empathetic_sft(data_dir)
                 dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
+            if name == "ultrachat":
+                status[name] = _download_ultrachat_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
+                continue
+            if name == "openhermes_lang":
+                status[name] = _download_openhermes_lang_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
+                continue
+            if name == "slimorca_verbal":
+                status[name] = _download_slimorca_verbal_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
+                continue
+            if name == "squad_mem":
+                status[name] = _download_squad_mem_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
+                continue
             if name == "gsm8k":
                 status[name] = _download_gsm8k_sft(data_dir)
                 dl_bar.update(ds_idx, info=f"done={name}", force=True)
@@ -1420,6 +1662,9 @@ class ChatRecord:
     thinking: str
     assistant: str
     source: str
+    prev_user: str = ""
+    prev_assistant: str = ""
+    mem_context: str = ""
 
 
 @dataclass
@@ -1459,6 +1704,10 @@ class RealDatasetHub:
         self.dolly_chat: List[ChatRecord] = []
         self.oasst2_chat: List[ChatRecord] = []
         self.empathetic_chat: List[ChatRecord] = []
+        self.ultrachat_chat: List[ChatRecord] = []
+        self.openhermes_chat: List[ChatRecord] = []
+        self.slimorca_chat: List[ChatRecord] = []
+        self.squad_mem_chat: List[ChatRecord] = []
         self.gsm8k: List[Gsm8kRecord] = []
         self.math_pools: Dict[str, List[Gsm8kRecord]] = {
             "gsm8k": [],
@@ -1491,6 +1740,10 @@ class RealDatasetHub:
             "dolly15k_chat": len(self.dolly_chat),
             "oasst2_human": len(self.oasst2_chat),
             "empathetic_chat": len(self.empathetic_chat),
+            "ultrachat_multi": len(self.ultrachat_chat),
+            "openhermes_lang": len(self.openhermes_chat),
+            "slimorca_verbal": len(self.slimorca_chat),
+            "squad_mem_grounding": len(self.squad_mem_chat),
             "sciq_language": len(self.sciq),
             "gsm8k_train": len(self.math_pools["gsm8k"]),
             "metamath_sft": len(self.math_pools["metamath"]),
@@ -1534,6 +1787,10 @@ class RealDatasetHub:
             ("dolly15k_sft.jsonl", self.dolly_chat, "Dolly-15k"),
             ("oasst2_sft.jsonl", self.oasst2_chat, "OASST2-Human"),
             ("empathetic_sft.jsonl", self.empathetic_chat, "Empathetic-Human"),
+            ("ultrachat_sft.jsonl", self.ultrachat_chat, "UltraChat-200k"),
+            ("openhermes_lang.jsonl", self.openhermes_chat, "OpenHermes-2.5"),
+            ("slimorca_verbal.jsonl", self.slimorca_chat, "SlimOrca-Verbal"),
+            ("squad_mem_sft.jsonl", self.squad_mem_chat, "SQuAD-MEM"),
         ):
             path = self.data_dir / fname
             if not path.exists():
@@ -1550,8 +1807,21 @@ class RealDatasetHub:
                 cat = str(r.get("category") or "chat").strip()[:28]
                 if not u or not a:
                     continue
+                prev_u = _clean_chat_text(r.get("prev_user", "")) if r.get("prev_user") else ""
+                prev_a = _clean_chat_text(r.get("prev_assistant", "")) if r.get("prev_assistant") else ""
+                mem_c = _clean_chat_text(r.get("mem_context", "")) if r.get("mem_context") else ""
                 think = f"respond clearly ({cat})"
-                target_list.append(ChatRecord(user=u[:120], thinking=think, assistant=a[:220], source=src_label))
+                target_list.append(
+                    ChatRecord(
+                        user=u[:155],
+                        thinking=think,
+                        assistant=a[:280],
+                        source=src_label,
+                        prev_user=prev_u[:80],
+                        prev_assistant=prev_a[:110],
+                        mem_context=mem_c[:150],
+                    )
+                )
 
     def _load_gsm8k(self) -> None:
         """Load all 6 Super-Math SFT pools (GSM8K + MetaMath + Orca + Hendrycks-MATH Train + Numina-TIR + SVAMP/ASDiv)."""
@@ -1972,7 +2242,7 @@ class RealDatasetHub:
         from soma.memory.mini_rag import MiniRAGTruthStore
 
         # Partition real open language datasets into genuine functional niches (ZERO hardcoded dialogue scripts!):
-        # Expanded length window (user <= 140, assistant <= 280) preserves rich multi-sentence explanations!
+        # Expanded length window (user <= 150, assistant <= 280) preserves rich multi-sentence explanations!
         if not hasattr(self, "_primary_chat_pool"):
             raw_primary = (
                 self.daily_dialog_chat
@@ -1981,24 +2251,34 @@ class RealDatasetHub:
                 + self.smoltalk_chat
                 + self.oasst2_chat
                 + self.dolly_chat
+                + self.ultrachat_chat
+                + self.openhermes_chat
+                + self.slimorca_chat
             )
-            self._primary_chat_pool = [c for c in raw_primary if len(c.user) <= 140 and len(c.assistant) <= 280] or raw_primary
+            self._primary_chat_pool = [c for c in raw_primary if len(c.user) <= 155 and len(c.assistant) <= 280] or raw_primary
             self._casual_chat_pool = [
-                c for c in (self.daily_dialog_chat + self.everyday_chat) if len(c.user) <= 120 and len(c.assistant) <= 220
+                c
+                for c in (self.daily_dialog_chat + self.everyday_chat + self.ultrachat_chat)
+                if len(c.user) <= 130 and len(c.assistant) <= 240
             ] or self._primary_chat_pool
             self._empathy_chat_pool = [
-                c for c in self.empathetic_chat if len(c.user) <= 140 and len(c.assistant) <= 260
+                c for c in self.empathetic_chat if len(c.user) <= 145 and len(c.assistant) <= 260
             ] or self.empathetic_chat
             self._instruct_chat_pool = [
-                c for c in (self.no_robots_chat + self.smoltalk_chat) if len(c.user) <= 140 and len(c.assistant) <= 280
+                c
+                for c in (self.no_robots_chat + self.smoltalk_chat + self.ultrachat_chat + self.openhermes_chat)
+                if len(c.user) <= 155 and len(c.assistant) <= 280
             ] or self._primary_chat_pool
             self._explain_chat_pool = [
                 c
-                for c in (self.dolly_chat + self.oasst2_chat + self.smoltalk_chat + self.no_robots_chat)
+                for c in (self.dolly_chat + self.oasst2_chat + self.openhermes_chat + self.slimorca_chat + self.smoltalk_chat)
                 if 70 <= len(c.assistant) <= 280
             ] or self._primary_chat_pool
+            self._verbal_reason_pool = [
+                c for c in (self.slimorca_chat + self.openhermes_chat) if 48 <= len(c.assistant) <= 280
+            ] or self._explain_chat_pool
         has_chat = bool(self._primary_chat_pool or self._empathy_chat_pool)
-        if not has_chat and not self.sciq:
+        if not has_chat and not self.sciq and not self.squad_mem_chat:
             return None
 
         if not hasattr(self, "_rom_drill_facts"):
@@ -2033,12 +2313,15 @@ class RealDatasetHub:
         def _make_chat_sample(rec_c, force_distractor: bool = False, force_typo: bool = False, tag_extra: str = "conversation"):
             base_think = self._build_organic_language_think(rec_c.user, rec_c.assistant)
             u_in, think_out = _maybe_mutate(rec_c.user, base_think, allow_typo=True, force_typo=force_typo)
-            if self._rom_drill_facts and (force_distractor or rng.random() < 0.12):
+            if self._rom_drill_facts and (force_distractor or rng.random() < 0.10):
                 _, distractor_fact = rng.choice(self._rom_drill_facts)
                 p_str = f"<MEM>ROM:{distractor_fact[:100]}</MEM><LANG>{u_in}|"
                 think_out = f"ignore unrelated memory | {think_out}" if think_out else "ignore unrelated memory"
-            elif has_chat and len(self._casual_chat_pool) >= 2 and rng.random() < 0.14:
-                # Organic Multi-Turn Working Memory context matching `chat_session.py`'s `<MEM>Prev: ...`!
+            elif rec_c.prev_user and rec_c.prev_assistant and rng.random() < 0.75:
+                # GENUINE Coherent Multi-Turn Working Memory from UltraChat/OpenHermes matching `chat_session.py`!
+                prev_ctx = f"Prev: U:{rec_c.prev_user[:56]} | A:{rec_c.prev_assistant[:72]}"
+                p_str = f"<MEM>{prev_ctx}</MEM><LANG>{u_in}|"
+            elif has_chat and len(self._casual_chat_pool) >= 2 and rng.random() < 0.08:
                 prev_c = rng.choice(self._casual_chat_pool)
                 prev_ctx = f"Prev: U:{prev_c.user[:48]} | A:{prev_c.assistant[:64]}"
                 p_str = f"<MEM>{prev_ctx}</MEM><LANG>{u_in}|"
@@ -2079,7 +2362,9 @@ class RealDatasetHub:
                 tag_extra="raft_immunity",
             )
         if n_key == "verbal_reasoning":
-            if self.gsm8k and rng.random() < 0.45:
+            if self._verbal_reason_pool and (not self.gsm8k or rng.random() < 0.72):
+                return _make_chat_sample(rng.choice(self._verbal_reason_pool), tag_extra="verbal_reasoning")
+            if self.gsm8k:
                 rec_g = rng.choice(self.gsm8k)
                 q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps[:120], allow_typo=False)
                 ans_text = f"{rec_g.steps[:120]} So the answer is {rec_g.answer}."
@@ -2102,22 +2387,44 @@ class RealDatasetHub:
                 return _make_chat_sample(rng.choice(self._explain_chat_pool), tag_extra="verbal_reasoning")
 
         r = rng.random()
-        # 58% Pure Real Human Conversation & Explanation SFT (with organic premise <THINK>, 0 boilerplate!)
-        if (n_key == "" and has_chat and (not self.sciq or r < 0.58)):
+        # 64% Pure Real Human Conversation, Multi-Turn & Verbal Reasoning SFT (0 boilerplate!)
+        if (n_key == "" and has_chat and ((not self.sciq and not self.squad_mem_chat) or r < 0.64)):
             sub = rng.random()
-            if sub < 0.35:
+            if sub < 0.30:
                 rec_c = rng.choice(self._casual_chat_pool)
-            elif sub < 0.50 and self._empathy_chat_pool:
+            elif sub < 0.42 and self._empathy_chat_pool:
                 rec_c = rng.choice(self._empathy_chat_pool)
-            elif sub < 0.78:
+            elif sub < 0.70:
                 rec_c = rng.choice(self._instruct_chat_pool)
-            else:
+            elif sub < 0.86:
                 rec_c = rng.choice(self._explain_chat_pool)
+            else:
+                rec_c = rng.choice(self._verbal_reason_pool)
             return _make_chat_sample(rec_c)
 
-        # 22% Stigmergic 0-Param Organ Reading Drills (<MEM>ROM: SciQ + Sandbox <CALC> results)
-        if (n_key == "mem_grounding" or (n_key == "" and r < 0.80)) and (self.sciq or self._rom_drill_facts):
+        # 20% Stigmergic 0-Param Organ Reading Drills (SQuAD Reading Comprehension + SciQ + Sandbox <CALC>)
+        if (n_key == "mem_grounding" or (n_key == "" and r < 0.84)) and (self.squad_mem_chat or self.sciq or self._rom_drill_facts):
             sub_r = rng.random()
+            if self.squad_mem_chat and sub_r < 0.45:
+                rec_sq = rng.choice(self.squad_mem_chat)
+                q_in, think_out = _maybe_mutate(rec_sq.user, "read answer from memory", allow_typo=True)
+                p_str = f"<MEM>ROM:{rec_sq.mem_context[:140]}</MEM><LANG>{q_in}|"
+                img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
+                nxt = render_text_structure_32(rec_sq.assistant, accent_channel=2, size=self.image_size)
+                return ScientificSample(
+                    epoch="language",
+                    prompt=p_str,
+                    thinking_trace=think_out,
+                    target_expr=rec_sq.assistant,
+                    image=torch.from_numpy(img),
+                    next_image=torch.from_numpy(nxt),
+                    ood_x=[],
+                    ood_y=[],
+                    concept_tags=("language", "mem_grounding"),
+                    exact_label_target=rec_sq.assistant,
+                    source_dataset="SQuAD-MEM",
+                )
+            sub_r = (sub_r - 0.45) / 0.55 if self.squad_mem_chat else sub_r
             if sub_r < 0.25:
                 # Procedural Sandbox <CALC> grounding drill (0 neural params memorized -> pure faithful reading!)
                 op = rng.choice(["+", "-", "*"])

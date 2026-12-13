@@ -467,3 +467,141 @@ def test_sft_resume_protects_pretrained_english_shell_and_damps_untrained_vision
     lr_end = max(pg["lr"] for pg in engine.optimizer.param_groups)
     assert lr_s1 < lr_peak * 0.20, f"LR warmup missing at step 1: lr_s1={lr_s1}, lr_peak={lr_peak}"
     assert lr_end < lr_peak * 0.25, f"Cosine decay missing at end: lr_end={lr_end}, lr_peak={lr_peak}"
+
+
+def test_pretrain_speed_optimizations_exactness_and_new_language_datasets(tmp_path: Path) -> None:
+    """Verify:
+      1. `fast_pretrain=True` in LoopedCell + hoisted mHC + fused RMSNorm + native GQA matches `fast_pretrain=False` to <1e-5!
+      2. Exact Chunk-64 Gated DeltaNet matches `gated_deltanet_step_exact` to <1e-4!
+      3. All 4 new Language datasets (UltraChat multi-turn, OpenHermes, SlimOrca-Verbal, SQuAD <MEM>) load, pack,
+         sample genuine multi-turn & <MEM> prompts, and train cleanly through `_PretrainForwardLoss`!
+    """
+    import json
+    import numpy as np
+    from soma.core.deltanet import gated_deltanet_chunkwise, gated_deltanet_step_exact
+    from soma.env.datasets import LANGUAGE_DATASETS, RealDatasetHub
+    from soma.env.pretrain_corpus import LANGUAGE_ONLY_CORPUS_SOURCES
+    from soma.training.pretrain_lang import LanguagePretrainer
+
+    assert len(LANGUAGE_DATASETS) == 12
+    assert set(("ultrachat", "openhermes_lang", "slimorca_verbal", "squad_mem")).issubset(set(LANGUAGE_DATASETS))
+    assert len(LANGUAGE_ONLY_CORPUS_SOURCES) == 8
+    assert set(("dclm", "simple_wiki", "ultrachat_prose")).issubset(set(LANGUAGE_ONLY_CORPUS_SOURCES))
+
+    # 1. Exactness of fast_pretrain=True vs False (hoisted mHC + skipped unused Stage-2 heads)
+    set_seed(123)
+    org = _tiny_org(equilibrium_mode=True, use_nca_tissue=False, deltanet_loop_mode="none")
+    org.eval()
+    x_c = torch.randn(2, 24, 64)
+    with torch.no_grad():
+        o_full = org.cells[0](x_c, num_visual_tokens=1, loops=8, fast_pretrain=False)
+        o_fast = org.cells[0](x_c, num_visual_tokens=1, loops=8, fast_pretrain=True)
+    assert float((o_full.hidden - o_fast.hidden).abs().max().item()) < 1e-5
+    assert float((o_full.mid_hidden - o_fast.mid_hidden).abs().max().item()) < 1e-5
+    assert float((o_full.eq_residual_loss - o_fast.eq_residual_loss).abs().item()) < 1e-5  # type: ignore[operator]
+
+    # 2. Exactness of Chunk-64 Gated DeltaNet vs step-by-step reference
+    q = F.normalize(torch.randn(2, 4, 130, 16), dim=-1)
+    k = F.normalize(torch.randn(2, 2, 130, 16), dim=-1)
+    v = torch.randn(2, 2, 130, 16)
+    log_a = F.logsigmoid(torch.randn(2, 2, 130) + 1.5)
+    beta = torch.sigmoid(torch.randn(2, 2, 130) - 0.5)
+    o_ref, s_ref = gated_deltanet_step_exact(q, k, v, log_a.exp(), beta)
+    o_c64, s_c64 = gated_deltanet_chunkwise(q, k, v, log_a, beta, chunk_size=64)
+    assert float((o_ref - o_c64).abs().max().item()) < 1e-4
+    assert float((s_ref - s_c64).abs().max().item()) < 1e-4
+
+    # 3. End-to-end 4 new Language JSONLs + smart fixed_chunks + full-graph _PretrainForwardLoss training!
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "ultrachat_sft.jsonl").write_text(
+        json.dumps({
+            "user": "What is my dog's name?",
+            "assistant": "You mentioned your dog is named Max!",
+            "prev_user": "I just adopted a puppy named Max.",
+            "prev_assistant": "That is wonderful! Max is a great name.",
+            "category": "ultrachat",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (data_dir / "openhermes_lang.jsonl").write_text(
+        json.dumps({
+            "user": "Why does ice float on liquid water?",
+            "assistant": "Ice floats because water expands into an open crystal lattice when it freezes, making it less dense than liquid water.",
+            "category": "hermes:science",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (data_dir / "slimorca_verbal.jsonl").write_text(
+        json.dumps({
+            "user": "If all mammals breathe air and whales are mammals, what follows?",
+            "assistant": "Since whales belong to the class of mammals and every mammal breathes air, whales must breathe air at the surface.",
+            "category": "verbal_reasoning",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (data_dir / "squad_mem_sft.jsonl").write_text(
+        json.dumps({
+            "user": "Where was Nikola Tesla born?",
+            "assistant": "Smiljan",
+            "mem_context": "Nikola Tesla was born in the village of Smiljan in 1856 and pioneered alternating current.",
+            "category": "squad_mem",
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    hub = RealDatasetHub(data_dir, image_size=32)
+    summ = hub.summary()
+    assert summ["ultrachat_multi"] == 1
+    assert summ["openhermes_lang"] == 1
+    assert summ["slimorca_verbal"] == 1
+    assert summ["squad_mem_grounding"] == 1
+
+    rng = random.Random(123)
+    # Check SQuAD <MEM> grounding niche & real multi-turn UltraChat <MEM>Prev:
+    sq_hits = [hub.sample_real_language(rng, niche="mem_grounding") for _ in range(12)]
+    assert any(s is not None and s.source_dataset == "SQuAD-MEM" and "Smiljan" in s.target_expr for s in sq_hits)
+    mt_hits = [hub.sample_real_language(rng, niche="casual_dialogue") for _ in range(12)]
+    assert any(s is not None and "Prev: U:I just adopted a puppy named Max." in s.prompt for s in mt_hits)
+
+    # Check LanguagePretrainer smart fixed_chunks (512 -> 160!) & full-graph _PretrainForwardLoss training step
+    codec = RawByteCodec()
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir()
+    codec.save(corpus_dir / "byte_codec.json")
+    sample_bytes = codec.encode_batch_flat_np(["Once upon a time there was a curious scientist studying gravity and light. "] * 60)
+    sample_bytes.tofile(corpus_dir / "train.bin")
+    sample_bytes[:1024].tofile(corpus_dir / "val.bin")
+
+    org_512 = _tiny_org(equilibrium_mode=True, use_nca_tissue=False, deltanet_loop_mode="none")
+    org_512.max_seq_len = 512
+    tr_check = LanguagePretrainer(
+        organism=org_512,
+        tokenizer=codec,
+        corpus_dir=corpus_dir,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "pre_chk",
+        seq_len=512,
+        chat_dir=data_dir,
+        chat_mix=0.25,
+        seed=123,
+    )
+    assert tr_check.fixed_chunks == 160, f"Expected smart fixed_chunks=160 for seq_len=512, got {tr_check.fixed_chunks}"
+    assert tr_check.chat_dialog_count == 4
+
+    # Run 2 full training steps through `_PretrainForwardLoss` on seq_len=64 & verify clean loss + checkpoint
+    tr_run = LanguagePretrainer(
+        organism=org,
+        tokenizer=codec,
+        corpus_dir=corpus_dir,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "pre_run",
+        seq_len=64,
+        lr=1e-3,
+        warmup_steps=1,
+        chat_dir=data_dir,
+        chat_mix=0.25,
+        seed=123,
+    )
+    tr_run.train(total_steps=2, batch_size=2, grad_accum=1, loops=4, eval_every=2, save_every=2)
+    assert (tmp_path / "pre_run" / "organism.pt").exists()

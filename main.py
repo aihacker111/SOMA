@@ -158,13 +158,7 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         print("[SOMA v3.3] Enabled Pure Autonomous Equilibrium Reasoner (arXiv:2605.21488: step_emb=0, uniform core!)")
     if args.bptt_loops > 0:
         organism.set_bptt_loops(args.bptt_loops)
-        print(f"[SOMA v2.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
-    if args.compile and runtime.mode == "cuda":
-        try:
-            organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
-            print("[SOMA v2.0] Enabled torch.compile (Triton/Inductor kernels on CUDA)")
-        except Exception as exc:
-            print(f"[SOMA v2.0] torch.compile skipped: {exc}")
+        print(f"[SOMA v3.3] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
 
     trainer = LanguagePretrainer(
         organism=organism,
@@ -179,6 +173,9 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         chat_mix=float(args.chat_mix),
         use_muon=not bool(args.no_muon),
         preload_gpu=bool(args.preload_gpu),
+        hnet_chunks=int(getattr(args, "hnet_chunks", 0)),
+        compile_graph=bool(args.compile),
+        compile_mode=str(getattr(args, "compile_mode", "default")),
         seed=args.seed,
     )
     obs = _maybe_start_dashboard(args, Path(args.run_dir))
@@ -897,7 +894,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--chat-mix", type=float, default=0.12, help="Fraction of every Phase 1 batch drawn from everyday dialogues (default: 0.12)")
     p_pre.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_pre.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
-    p_pre.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
+    p_pre.add_argument("--compile", action="store_true", help="Enable Full-Graph torch.compile Triton/Inductor fusion (CUDA)")
+    p_pre.add_argument(
+        "--compile-mode",
+        default="default",
+        choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"],
+        help="torch.compile backend mode: 'default' (safe fast Triton fusion) or 'reduce-overhead' (CUDA Graphs)",
+    )
+    p_pre.add_argument("--hnet-chunks", type=int, default=0, help="Static H-Net chunk cap for pretraining (0=auto ~seq_len/3.2 -> 160 for 512B)")
     p_pre.add_argument("--no-muon", action="store_true", help="Disable Hybrid Muon optimizer and fall back to pure AdamW")
     p_pre.add_argument("--equilibrium", action="store_true", help="Enable Pure Autonomous Equilibrium Reasoner (arXiv:2605.21488) from Step 0")
     p_pre.add_argument(

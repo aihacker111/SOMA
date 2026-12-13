@@ -20,6 +20,21 @@ import torch.nn.functional as F
 
 from .deltanet import gated_deltanet_chunkwise
 
+_HAS_FUSED_RMS_NORM = hasattr(F, "rms_norm")
+
+
+def _probe_sdpa_gqa() -> bool:
+    try:
+        q = torch.zeros(1, 2, 2, 4)
+        k = torch.zeros(1, 1, 2, 4)
+        F.scaled_dot_product_attention(q, k, k, is_causal=True, enable_gqa=True)
+        return True
+    except Exception:
+        return False
+
+
+_HAS_SDPA_GQA = _probe_sdpa_gqa()
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
@@ -28,6 +43,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _HAS_FUSED_RMS_NORM:
+            return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
         rms = x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
         return x * rms * self.weight
 
@@ -147,15 +164,18 @@ class LoopedTransformerBlock(nn.Module):
         k = self.k_norm(k_raw.view(bsz, seqlen, self.n_kv_heads, self.head_dim).transpose(1, 2))
         v = v_raw.view(bsz, seqlen, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        # 1. Local Sharp Attention Branch (RoPE-positioned FlashAttention-2!)
+        # 1. Local Sharp Attention Branch (RoPE-positioned FlashAttention-2 with Native GQA when supported!)
         q_rope = _apply_rope(q, cos, sin)
         k_rope = _apply_rope(k, cos, sin)
-        if self.n_rep > 1:
-            k_rep = k_rope.repeat_interleave(self.n_rep, dim=1)
-            v_rep = v.repeat_interleave(self.n_rep, dim=1)
+        if self.n_rep > 1 and _HAS_SDPA_GQA and attn_mask is None:
+            attn_local = F.scaled_dot_product_attention(q_rope, k_rope, v, is_causal=True, enable_gqa=True)
         else:
-            k_rep, v_rep = k_rope, v
-        attn_local = F.scaled_dot_product_attention(q_rope, k_rep, v_rep, attn_mask=attn_mask, is_causal=(attn_mask is None))
+            if self.n_rep > 1:
+                k_rep = k_rope.repeat_interleave(self.n_rep, dim=1)
+                v_rep = v.repeat_interleave(self.n_rep, dim=1)
+            else:
+                k_rep, v_rep = k_rope, v
+            attn_local = F.scaled_dot_product_attention(q_rope, k_rep, v_rep, attn_mask=attn_mask, is_causal=(attn_mask is None))
 
         # 2. Infinite-Stream Gated DeltaNet Memory Branch (RoPE-free content-addressable O(1) RAM!)
         next_state: Optional[torch.Tensor] = delta_state
@@ -478,12 +498,18 @@ class LoopedCell(nn.Module):
         init_delta_states: Optional[List[Optional[torch.Tensor]]],
         capture_states: bool,
         run_deltanet: bool = True,
+        p_mix: Optional[torch.Tensor] = None,
+        r_w: Optional[torch.Tensor] = None,
+        w_w: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[List[Optional[torch.Tensor]]]]:
         """Execute ONE mHC 2-stream recurrent thinking step with Sinkhorn-Knopp doubly stochastic mixing."""
         dtype = streams.dtype
-        p_mix = _sinkhorn_knopp_2x2(self.mhc_logits.float()).to(dtype)      # (2, 2) doubly stochastic
-        r_w = F.softmax(self.mhc_read.float(), dim=0).to(dtype)              # (2,)
-        w_w = torch.sigmoid(self.mhc_write.float()).to(dtype)                # (2,)
+        if p_mix is None:
+            p_mix = _sinkhorn_knopp_2x2(self.mhc_logits.float()).to(dtype)      # (2, 2) doubly stochastic
+        if r_w is None:
+            r_w = F.softmax(self.mhc_read.float(), dim=0).to(dtype)              # (2,)
+        if w_w is None:
+            w_w = torch.sigmoid(self.mhc_write.float()).to(dtype)                # (2,)
 
         # Mix streams on Birkhoff polytope (spectral norm <= 1 guarantees stability over 64 loops!)
         s0 = p_mix[0, 0] * streams[:, 0] + p_mix[0, 1] * streams[:, 1]
@@ -564,6 +590,7 @@ class LoopedCell(nn.Module):
         return_delta_states: bool = False,
         last_valid_idx: Optional[torch.Tensor] = None,
         init_noise_std: Optional[float] = None,
+        fast_pretrain: bool = False,
     ) -> CellOutput:
         bsz, seqlen, _ = x_in.shape
         req_loops = int(loops) if loops is not None else int(self.default_loops)
@@ -654,10 +681,19 @@ class LoopedCell(nn.Module):
             m_s = mask.unsqueeze(1)
             return old_streams + m_s * (new_streams - old_streams), old_h + mask * (new_h - old_h)
 
+        # Hoist mHC Sinkhorn/read/write weights ONCE outside the 24-loop loop (saves 23x Sinkhorn iterations!)
+        p_mix_g = _sinkhorn_knopp_2x2(self.mhc_logits.float()).to(x_in.dtype)
+        r_w_g = F.softmax(self.mhc_read.float(), dim=0).to(x_in.dtype)
+        w_w_g = torch.sigmoid(self.mhc_write.float()).to(x_in.dtype)
+        skip_halt = bool(fast_pretrain and is_autonomous)
+
         if grad_start > s_loop:
             anchor_ng = anchor.detach()
             a_gate_ng = a_gate.detach()
             bus_ng = bus_tokens.detach() if bus_tokens is not None else None
+            p_mix_ng = p_mix_g.detach()
+            r_w_ng = r_w_g.detach()
+            w_w_ng = w_w_g.detach()
             with torch.no_grad():
                 for step in range(s_loop, grad_start):
                     h_prev = h
@@ -675,19 +711,23 @@ class LoopedCell(nn.Module):
                         init_delta_states=delta_states,
                         capture_states=False,
                         run_deltanet=_use_delta_at(step),
+                        p_mix=p_mix_ng,
+                        r_w=r_w_ng,
+                        w_w=w_w_ng,
                     )
                     streams, h = _apply_async_fire(s_prev, h_prev, new_streams, new_h)
-                    p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
-                    weight = remaining * p_halt
-                    step_weights.append(weight)
-                    expected_steps = expected_steps + remaining.squeeze(-1)
-                    remaining = remaining * (1.0 - p_halt)
+                    if not skip_halt:
+                        p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
+                        weight = remaining * p_halt
+                        step_weights.append(weight)
+                        expected_steps = expected_steps + remaining.squeeze(-1)
+                        remaining = remaining * (1.0 - p_halt)
                     if record_trace:
                         delta = float((h - h_prev).norm(dim=-1).mean().item())
                         trace.append(
                             LoopStepTrace(
                                 loop_idx=step + 1,
-                                halt_prob=round(float(p_halt[0, -1, 0].item()), 3),
+                                halt_prob=0.0 if skip_halt else round(float(p_halt[0, -1, 0].item()), 3),
                                 state_delta=round(delta, 3),
                             )
                         )
@@ -714,6 +754,9 @@ class LoopedCell(nn.Module):
                 init_delta_states=delta_states,
                 capture_states=(return_delta_states and is_last),
                 run_deltanet=_use_delta_at(step),
+                p_mix=p_mix_g,
+                r_w=r_w_g,
+                w_w=w_w_g,
             )
             # Keep final step deterministic (unmasked) so fixed-point residual is exact!
             streams, h = (new_streams, new_h) if is_last else _apply_async_fire(s_prev, h_prev, new_streams, new_h)
@@ -725,11 +768,12 @@ class LoopedCell(nn.Module):
             if is_last:
                 last_res = (new_h - h_prev).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
 
-            p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
-            weight = remaining if is_last else (remaining * p_halt)
-            step_weights.append(weight)
-            expected_steps = expected_steps + remaining.squeeze(-1)
-            remaining = remaining * (1.0 - p_halt)
+            if not skip_halt:
+                p_halt = min_p + p_span * torch.sigmoid(self.halting_head(h))
+                weight = remaining if is_last else (remaining * p_halt)
+                step_weights.append(weight)
+                expected_steps = expected_steps + remaining.squeeze(-1)
+                remaining = remaining * (1.0 - p_halt)
 
             if record_trace:
                 with torch.no_grad():
@@ -737,7 +781,7 @@ class LoopedCell(nn.Module):
                     trace.append(
                         LoopStepTrace(
                             loop_idx=step + 1,
-                            halt_prob=round(float(p_halt[0, -1, 0].item()), 3),
+                            halt_prob=0.0 if skip_halt else round(float(p_halt[0, -1, 0].item()), 3),
                             state_delta=round(delta, 3),
                         )
                     )
@@ -754,12 +798,17 @@ class LoopedCell(nn.Module):
                             streams=streams, step=step, anchor=anchor, a_gate=a_gate,
                             cos=cos, sin=sin, attn_mask=attn_mask, bus_tokens=bus_tokens,
                             res_scale=res_scale, init_delta_states=delta_states, capture_states=True,
-                            run_deltanet=True,
+                            run_deltanet=True, p_mix=p_mix_g, r_w=r_w_g, w_w=w_w_g,
                         )
                     break
 
-        halt_dist = torch.cat(step_weights, dim=-1)
-        halt_kl = self._pondernet_kl(halt_dist)
+        if skip_halt:
+            halt_kl = torch.zeros((), device=x_in.device, dtype=x_in.dtype)
+            eff_loops_t = torch.tensor(float(run_steps), device=x_in.device, dtype=torch.float32)
+        else:
+            halt_dist = torch.cat(step_weights, dim=-1)
+            halt_kl = self._pondernet_kl(halt_dist)
+            eff_loops_t = expected_steps.mean().detach()
 
         eq_res_loss = torch.zeros((), device=x_in.device, dtype=x_in.dtype)
         if last_res is not None and bool(getattr(self, "equilibrium_mode", False)) and run_steps >= 2:
@@ -771,6 +820,27 @@ class LoopedCell(nn.Module):
         gate = self.out_gate.view(1, 1, -1)
         out_hidden = x_in + gate * (h - x_in)
         mid_out_hidden = x_in + gate * (mid_h - x_in)
+
+        if fast_pretrain:
+            # Stage-1 fast path: skip all 5 unused Stage-2 heads (JEPA, bus_summary, confidence, verifier)!
+            zero_d = torch.zeros((bsz, x_in.shape[-1]), device=x_in.device, dtype=x_in.dtype)
+            return CellOutput(
+                hidden=out_hidden,
+                mid_hidden=mid_out_hidden,
+                jepa_pred=zero_d,
+                jepa_logvar=None,
+                halt_kl_loss=halt_kl,
+                effective_loops=eff_loops_t,
+                cell_summary=zero_d,
+                loop_trace=trace,
+                confidence_logits=None,
+                verifier_logit=None,
+                streams_out=streams,
+                delta_states=final_delta_states,
+                vis_summary=None,
+                fixed_point_residual=last_res.detach() if last_res is not None else None,
+                eq_residual_loss=eq_res_loss,
+            )
 
         vis_n = max(1, min(num_visual_tokens, seqlen))
         vis_summary = out_hidden[:, :vis_n, :].mean(dim=1)
@@ -801,7 +871,7 @@ class LoopedCell(nn.Module):
             jepa_pred=jepa_pred,
             jepa_logvar=jepa_logvar,
             halt_kl_loss=halt_kl,
-            effective_loops=expected_steps.mean().detach(),
+            effective_loops=eff_loops_t,
             cell_summary=cell_summary,
             loop_trace=trace,
             confidence_logits=conf_logits,

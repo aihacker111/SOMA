@@ -362,14 +362,20 @@ class NCALanguageTissue(nn.Module):
         bus_tokens_bk: Optional[torch.Tensor],
         res_scale: float,
         run_deltanet: bool,
+        p_mix: Optional[torch.Tensor] = None,
+        r_w: Optional[torch.Tensor] = None,
+        w_w: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Execute ONE vectorized NCA Tissue recurrent step across ALL K cells in parallel!"""
         bsz, k, _, seqlen, dim = streams.shape
         dtype = streams.dtype
 
-        p_mix = _sinkhorn_knopp_2x2(mother_cell.mhc_logits.float()).to(dtype)
-        r_w = F.softmax(mother_cell.mhc_read.float(), dim=0).to(dtype)
-        w_w = torch.sigmoid(mother_cell.mhc_write.float()).to(dtype)
+        if p_mix is None:
+            p_mix = _sinkhorn_knopp_2x2(mother_cell.mhc_logits.float()).to(dtype)
+        if r_w is None:
+            r_w = F.softmax(mother_cell.mhc_read.float(), dim=0).to(dtype)
+        if w_w is None:
+            w_w = torch.sigmoid(mother_cell.mhc_write.float()).to(dtype)
 
         s0 = p_mix[0, 0] * streams[:, :, 0] + p_mix[0, 1] * streams[:, :, 1]  # (B, K, L, D)
         s1 = p_mix[1, 0] * streams[:, :, 0] + p_mix[1, 1] * streams[:, :, 1]
@@ -552,16 +558,23 @@ class NCALanguageTissue(nn.Module):
         steps_executed = 0
         ee_tol = float(getattr(mother_cell, "early_exit_tol", 0.0))
 
+        # Hoist mHC Sinkhorn/read/write weights ONCE outside the loop (saves 23x Sinkhorn iterations!)
+        p_mix_g = _sinkhorn_knopp_2x2(mother_cell.mhc_logits.float()).to(dtype)
+        r_w_g = F.softmax(mother_cell.mhc_read.float(), dim=0).to(dtype)
+        w_w_g = torch.sigmoid(mother_cell.mhc_write.float()).to(dtype)
+
         # Early no-grad warmup loops (Truncated Loop BPTT)
         if grad_start > 0:
             anc_ng = anchors.detach()
             ag_ng = a_gate.detach()
             bus_ng = bus_tokens_bk.detach() if bus_tokens_bk is not None else None
+            p_mix_ng, r_w_ng, w_w_ng = p_mix_g.detach(), r_w_g.detach(), w_w_g.detach()
             with torch.no_grad():
                 for step in range(0, grad_start):
                     s_prev, h_prev = streams, h
                     new_s, new_h = self._tissue_step(
-                        mother_cell, streams, anc_ng, ag_ng, step, cos, sin, attn_mask, bus_ng, res_scale, _use_delta_at(step)
+                        mother_cell, streams, anc_ng, ag_ng, step, cos, sin, attn_mask, bus_ng, res_scale, _use_delta_at(step),
+                        p_mix=p_mix_ng, r_w=r_w_ng, w_w=w_w_ng,
                     )
                     streams, h = _apply_async(s_prev, h_prev, new_s, new_h)
                     steps_executed += 1
@@ -584,7 +597,8 @@ class NCALanguageTissue(nn.Module):
             s_prev, h_prev = streams, h
             is_last = step == (total_loops - 1)
             new_s, new_h = self._tissue_step(
-                mother_cell, streams, anchors, a_gate, step, cos, sin, attn_mask, bus_tokens_bk, res_scale, _use_delta_at(step)
+                mother_cell, streams, anchors, a_gate, step, cos, sin, attn_mask, bus_tokens_bk, res_scale, _use_delta_at(step),
+                p_mix=p_mix_g, r_w=r_w_g, w_w=w_w_g,
             )
             step_res = (new_h - h_prev).float().pow(2).mean(dim=-1).add(1e-8).sqrt()  # (B, K, L)
 
