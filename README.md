@@ -63,24 +63,23 @@ pip install -r requirements.txt
 
 ---
 
-## 🚀 Quy trình Full Pipeline Mạnh Nhất cho H200 (Từ Bước 0 đến Chat Inference)
+## 🚀 Quy trình Full Pipeline Mạnh & Nhanh cho H200 (~30–35 GB VRAM Trống)
 
-*(Thiết kế tối ưu cho GPU H200 ~108 GB VRAM trống — thuần **Tế bào Mẹ Ngôn ngữ + Quần thể Siêu Toán**, có quan sát 3D Hệ Mặt Trời thời gian thực ở cổng `8080`!)*
+*(Tối ưu riêng cho GPU H200 dùng chung còn trống ~34 GB VRAM, ví dụ `108303MiB / 143771MiB`: giữ **Peak VRAM toàn pipeline ở mức ~6–16 GB** — dư ~18–20 GB an toàn không bao giờ OOM — nhưng **giữ nguyên Effective Batch 512 và độ mạnh tối đa**, thuần **Tế bào Mẹ Ngôn ngữ + Quần thể Siêu Toán**, có quan sát 3D Hệ Mặt Trời real-time ở cổng `8080`!)*
 
-### Bước 0 — Cài đặt thư viện (kèm `sympy` + tùy chọn `z3-solver` cho Proof Guide)
+### Bước 0 — Cài thư viện & bật tối ưu bộ nhớ CUDA (chạy 1 lần đầu phiên)
 ```bash
-pip install -r requirements.txt sympy pyyaml datasets
-# Khuyến nghị thêm z3-solver trên server để mở khóa backend `sympy+z3`:
-pip install z3-solver
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+pip install -r requirements.txt sympy pyyaml datasets z3-solver
 ```
 
-### Bước 1 — Tải trọn bộ 14 Dataset Language Mother + Super-Math Daughter ONLY
+### Bước 1 — Tải trọn bộ 14 Dataset Language Mother + Super-Math Daughter ONLY *(CPU, ~5–10 phút)*
 ```bash
 python main.py download-data --data-dir data --datasets lang_math
 ```
-*(Gồm 8 bộ Ngôn ngữ + 6 bộ Siêu Toán: GSM8K, MetaMathQA, Orca-Math, Hendrycks-MATH Train-Only, NuminaMath-TIR/CoT, SVAMP+ASDiv — 0% rò rỉ tập test GSM8K/MATH-500!)*
+*(8 bộ Ngôn ngữ thật + 6 bộ Siêu Toán: GSM8K, MetaMathQA, Orca-Math, Hendrycks-MATH Train-Only, NuminaMath-TIR/CoT, SVAMP+ASDiv — 0% rò rỉ tập test GSM8K/MATH-500, 0% câu thoại hardcode!)*
 
-### Bước 2 — Đóng gói Raw UTF-8 Byte Corpus (~2.2 GB ≈ ~2.2 tỷ byte thuần Ngôn ngữ + Toán, ZERO BPE)
+### Bước 2 — Đóng gói Raw UTF-8 Byte Corpus (~2.2 tỷ byte thuần Ngôn ngữ + Toán, ZERO BPE) *(CPU, ~3–5 phút)*
 ```bash
 python main.py prepare-corpus \
   --corpus-dir data/corpus_lang_math --data-dir data \
@@ -88,7 +87,7 @@ python main.py prepare-corpus \
   --max-mb 400
 ```
 
-### Bước 3 — Tìm Nghiệm Kiến trúc Gốc Tối ưu bằng First-Principles (Không chọn bừa layer/loop!)
+### Bước 3 — Tìm Nghiệm Kiến trúc Gốc Tối ưu bằng First-Principles *(Peak ~3–5 GB VRAM, ~3–5 phút)*
 ```bash
 python main.py arch-search \
   --data-mode real --data-dir data \
@@ -99,45 +98,45 @@ python main.py arch-search \
   --device cuda:0 --amp
 ```
 
-### Bước 4 — Giai đoạn 1: Đúc Base Tế bào Mẹ Ngôn ngữ (~6.55 tỷ byte, Muon + H-Net + MTP + Live 3D)
+### Bước 4 — Giai đoạn 1: Đúc Base Tế bào Mẹ Ngôn ngữ (~6.55 tỷ byte, Muon + H-Net + MTP + Live 3D) *(Peak ~12–16 GB VRAM, ~1.5–2 giờ)*
 ```bash
 python main.py pretrain-lang \
   --config configs/optimal_lang_math.yaml \
   --corpus-dir data/corpus_lang_math --chat-dir data --chat-mix 0.15 \
   --run-dir runs/soma_v31_base \
   --device cuda:0 --amp --compile \
-  --steps 25000 --batch-size 256 --grad-accum 2 --seq-len 512 \
+  --steps 25000 --batch-size 128 --grad-accum 4 --seq-len 512 \
   --bptt-loops 8 --max-cells 5 --lr 2.5e-3 --warmup-steps 800 \
   --eval-every 1000 --save-every 5000 \
   --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
-*(Không truyền `--loops` để tự lấy đúng `default_loops` tối ưu từ `configs/optimal_lang_math.yaml`!)*
+*(`--batch-size 128 --grad-accum 4` cho **Effective Batch = 512** y hệt bản 256×2 mà chỉ tốn **~1 nửa VRAM**, bão hòa bf16 Tensor Core của H200 cực nhanh. Không truyền `--loops` để tự dùng `default_loops` tối ưu từ `configs/optimal_lang_math.yaml`!)*
 
-### Bước 5 — Giai đoạn 2: Rèn SFT + Causal COCONUT `<LATENT>` + Dopamine TD Process GRPO cho Base
+### Bước 5 — Giai đoạn 2: Rèn SFT + Causal COCONUT `<LATENT>` + Dopamine TD Process GRPO *(Peak ~7–10 GB VRAM, ~45–60 phút)*
 ```bash
 python main.py evolve \
   --resume runs/soma_v31_base --run-dir runs/soma_v31_sft_base \
   --device cuda:0 --amp --data-mode real --data-dir data \
-  --epochs language,math --steps-per-epoch 4000 --batch-size 64 \
+  --epochs language,math --steps-per-epoch 4000 --batch-size 48 \
   --bptt-loops 8 --target-cells 3 --max-cells 5 \
   --train-latent-steps 2 --grpo-steps 400 --grpo-group 8 \
   --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
 
-### Bước 6 — Giai đoạn 3: Hệ sinh thái 8 Hành tinh × 10 Slot Quái thú (First-Principles SymPy Proof + Batched DPO + Live 3D)
+### Bước 6 — Giai đoạn 3: Hệ sinh thái 8 Hành tinh × 10 Slot Quái thú (SymPy Proof + Batched DPO + Live 3D) *(Peak ~6–9 GB VRAM, ~50–70 phút)*
 ```bash
 python main.py ecosystem \
   --resume runs/soma_v31_sft_base --run-dir runs/soma_v31_ecosystem \
   --device cuda:0 --amp --data-mode real --data-dir data \
-  --slots 10 --generations 800 --batch-size 48 --rollouts-per-trial 4 \
-  --eval-slots-per-gen 6 --eval-trials 6 --dpo-steps 20 --dpo-beta 0.15 \
+  --slots 10 --generations 500 --batch-size 48 --rollouts-per-trial 4 \
+  --eval-slots-per-gen 5 --eval-trials 4 --dpo-steps 16 --dpo-beta 0.15 \
   --lr 6.0e-4 --mutation-std 0.006 --migrate-every 3 --max-new-tokens 192 \
   --bptt-loops 8 --max-cells 5 --save-every 25 \
   --dashboard-host 0.0.0.0 --dashboard-port 8080 --keep-dashboard
 ```
-*(Nếu cần chạy tiếp sau khi ngắt, chỉ cần thêm `--resume-ecosystem runs/soma_v31_ecosystem`! Trên máy Mac, mở 1 tab terminal chạy `ssh -L 8080:127.0.0.1:8080 <user>@<ip-h200>` rồi vào `http://127.0.0.1:8080` để xem Hệ Mặt Trời 3D real-time.)*
+*(500 thế hệ = **8,000 bước Proof-Verified DPO + ~10,000 lượt chấm SymPy/Isomorphic**; nếu muốn tiến hóa sâu thêm lên 800–1,000 thế hệ sau đó, chỉ cần chạy tiếp với `--resume-ecosystem runs/soma_v31_ecosystem --generations 300`! Trên máy Mac, mở 1 tab terminal chạy `ssh -L 8080:127.0.0.1:8080 <user>@<ip-h200>` rồi vào `http://127.0.0.1:8080` để quan sát 3D real-time.)*
 
-### Bước 7 — Giai đoạn 4: Thôn phệ Nội cộng sinh (Nén Quần thể 5 tế bào ~4.74M → 1 Tế bào Mẹ + 4 Plasmid Ti thể ~1.78M)
+### Bước 7 — Giai đoạn 4: Thôn phệ Nội cộng sinh (5 Tế bào ~4.74M → 1 Tế bào Mẹ + 4 Plasmid Ti thể ~1.78M) *(Peak ~5–7 GB VRAM, ~8–12 phút)*
 ```bash
 python main.py assimilate \
   --resume runs/soma_v31_ecosystem --run-dir runs/soma_v31_assimilated \

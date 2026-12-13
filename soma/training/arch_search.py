@@ -420,6 +420,9 @@ def run_optimal_architecture_search(
             f"dGain={res.depth_gain:+.4f} | {res.ms_per_step:6.1f}ms/st | score={res.composite_score:.4f}",
             flush=True,
         )
+        del org, opt, scaler
+        if runtime.mode == "cuda":
+            torch.cuda.empty_cache()
 
     _mark_pareto_frontier(results)
     results.sort(key=lambda r: r.composite_score)
