@@ -206,10 +206,17 @@ def prepare_pretraining_corpus(
         source_docs["reused_raw_corpus"] = -1
         print(f"  [Corpus] Reusing existing {raw_txt} ({total_bytes / (1024*1024):.1f} MB) — skipping download!")
     else:
+        from soma.core.progress import LiveProgressBar
+
         with raw_txt.open("w", encoding="utf-8") as fout:
-            for src in sources:
+            for s_idx, src in enumerate(sources, start=1):
                 src_l = src.strip().lower()
-                print(f"  [Corpus] Collecting source='{src_l}' (cap={'FULL' if max_bytes == 0 else f'{max_mb_per_source:g} MB'})...")
+                is_local = src_l in {"local_sciq", "local_chat", "local_math"}
+                print(
+                    f"  [Corpus {s_idx}/{len(sources)}] Collecting source='{src_l}' "
+                    f"(cap={'FULL' if (max_bytes == 0 or is_local) else f'{max_mb_per_source:g} MB'})...",
+                    flush=True,
+                )
                 if src_l == "local_sciq":
                     doc_iter = _stream_local_sciq(data_dir)
                 elif src_l == "local_chat":
@@ -219,15 +226,31 @@ def prepare_pretraining_corpus(
                 else:
                     doc_iter = _stream_hf_source(src_l, max_bytes)
                 n_docs = 0
+                src_bytes = 0
+                cap_mb = max(1, int(round(max_mb_per_source))) if (max_bytes > 0 and not is_local) else 0
+                src_bar = (
+                    LiveProgressBar(f"CORPUS {src_l}", total=cap_mb, width=20, min_interval=0.25, log_every_non_tty=max(1, cap_mb // 8), unit="MB")
+                    if cap_mb > 0
+                    else None
+                )
                 for doc in doc_iter:
                     line = doc.replace("\r", " ").strip()
                     fout.write(line + "\n\n")
-                    total_bytes += len(line.encode("utf-8", errors="ignore")) + 2
+                    b_len = len(line.encode("utf-8", errors="ignore")) + 2
+                    total_bytes += b_len
+                    src_bytes += b_len
                     n_docs += 1
-                    if n_docs % 25_000 == 0:
-                        print(f"    ... {src_l}: {n_docs:,} docs ({total_bytes / (1024*1024):.1f} MB)")
+                    if src_bar is not None:
+                        done_mb = min(cap_mb, int(src_bytes // (1024 * 1024)))
+                        if done_mb > 0:
+                            src_bar.update(done_mb, info=f"docs={n_docs:,} | total={total_bytes / (1024*1024):.0f}MB")
+                    elif n_docs % 25_000 == 0:
+                        print(f"    ... {src_l}: {n_docs:,} docs ({src_bytes / (1024*1024):.1f} MB)", flush=True)
+                if src_bar is not None:
+                    src_bar.update(min(cap_mb, max(1, int(round(src_bytes / (1024 * 1024))))), info=f"docs={n_docs:,}", force=True)
+                    src_bar.close(keep_final=True)
                 source_docs[src_l] = n_docs
-                print(f"  [Corpus] Finished '{src_l}': {n_docs:,} documents")
+                print(f"  [Corpus] Finished '{src_l}': {n_docs:,} documents ({src_bytes / (1024*1024):.1f} MB)", flush=True)
 
     if total_bytes == 0:
         raise RuntimeError("No text collected for corpus! Check sources or run `python main.py download-data` first.")
@@ -267,6 +290,10 @@ def prepare_pretraining_corpus(
                 n_val += int(arr_va.size)
             va_docs.clear()
 
+    from soma.core.progress import LiveProgressBar
+
+    total_mb = max(1, int(round(total_bytes / (1024 * 1024))))
+    pack_bar = LiveProgressBar("PACKER", total=total_mb, width=20, min_interval=0.25, log_every_non_tty=max(1, total_mb // 8), unit="MB")
     with raw_txt.open("r", encoding="utf-8", errors="ignore") as fin, \
          train_bin.open("wb") as f_tr, \
          val_bin.open("wb") as f_va:
@@ -284,14 +311,15 @@ def prepare_pretraining_corpus(
                     tr_docs.append(doc)
                 if (len(tr_docs) + len(va_docs)) >= flush_sz:
                     _flush(f_tr, f_va)
-                    if docs_done % 40_960 < flush_sz:
-                        dt = max(time.time() - t_enc, 1e-4)
-                        tot = n_train + n_val
-                        print(f"    ... packed {docs_done:,} docs | {tot:,} bytes ({tot / dt:,.0f} B/s)")
+                    tot = n_train + n_val
+                    done_mb = min(total_mb, max(1, int(tot // (1024 * 1024))))
+                    pack_bar.update(done_mb, info=f"docs={docs_done:,} | bytes={tot:,}")
         if buf:
             docs_done += 1
             tr_docs.append(" ".join(buf))
         _flush(f_tr, f_va)
+    pack_bar.update(total_mb, info=f"docs={docs_done:,} | bytes={n_train + n_val:,}", force=True)
+    pack_bar.close(keep_final=True)
 
     n_total = n_train + n_val
     dt_total = max(time.time() - t_enc, 1e-4)

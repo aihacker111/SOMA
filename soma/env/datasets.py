@@ -1155,59 +1155,79 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
             elif t:
                 expanded.append(t)
         selected = list(dict.fromkeys(expanded))
-    status: Dict[str, str] = {}
+    from soma.core.progress import LiveProgressBar
 
-    for name in selected:
+    status: Dict[str, str] = {}
+    dl_bar = LiveProgressBar("DOWNLOAD", total=max(1, len(selected)), width=18, min_interval=0.1, log_every_non_tty=1, unit="ds")
+
+    for ds_idx, name in enumerate(selected, start=1):
         if name not in DATASET_URLS:
             status[name] = f"unknown dataset '{name}'"
+            dl_bar.update(ds_idx, info=f"{name}=unknown", force=True)
             continue
         url = DATASET_URLS[name]
-        print(f"  [Downloading] {name} <- {url}")
+        dl_bar.clear()
+        print(f"  [Downloading {ds_idx}/{len(selected)}] {name} <- {url}", flush=True)
         try:
             if name == "daily_dialog":
                 status[name] = _download_daily_dialog_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "everyday_chat":
                 status[name] = _download_everyday_chat_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "no_robots":
                 status[name] = _download_no_robots_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "smoltalk":
                 status[name] = _download_smoltalk_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "dolly":
                 status[name] = _download_dolly15k_sft(data_dir, url)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "oasst2":
                 status[name] = _download_oasst2_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "empathetic":
                 status[name] = _download_empathetic_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "gsm8k":
                 status[name] = _download_gsm8k_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "metamath":
                 status[name] = _download_metamath_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "orca_math":
                 status[name] = _download_orca_math_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "hendrycks_math":
                 status[name] = _download_hendrycks_math_train(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "numina_math":
                 status[name] = _download_numina_math_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "svamp_asdiv":
                 status[name] = _download_svamp_asdiv_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "code_alpaca":
                 status[name] = _download_code_alpaca_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             if name == "magicoder":
                 status[name] = _download_magicoder_python_sft(data_dir)
+                dl_bar.update(ds_idx, info=f"done={name}", force=True)
                 continue
             try:
                 raw = _http_download(url)
@@ -1269,6 +1289,8 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
                 status[name] = f"OK ({len(raw) / 1024:.1f} KB -> {out.name})"
         except Exception as exc:
             status[name] = f"FAILED ({exc})"
+        dl_bar.update(ds_idx, info=f"done={name}", force=True)
+    dl_bar.close(keep_final=True)
     return status
 
 

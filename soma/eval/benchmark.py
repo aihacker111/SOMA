@@ -164,15 +164,20 @@ def _eval_mc_items(
     runtime: RuntimeDevice,
     loops: int,
 ) -> BenchmarkResult:
+    from soma.core.progress import LiveProgressBar
+
     t0 = time.time()
     correct = 0
     total = len(items)
     organism.eval()
-    for ctx, choices, gold_idx in items:
+    bar = LiveProgressBar(f"BENCH {task_name} L{loops}", total=max(1, total), width=18, min_interval=0.25, unit="ex")
+    for idx_i, (ctx, choices, gold_idx) in enumerate(items, start=1):
         scores = [score_choice_logprob(organism, tokenizer, runtime, ctx, ch, loops=loops) for ch in choices]
         pred = max(range(len(scores)), key=lambda i: scores[i])
         if pred == gold_idx:
             correct += 1
+        bar.update(idx_i, info=f"acc={100.0 * correct / idx_i:5.1f}%")
+    bar.close(keep_final=False)
     dt = max(time.time() - t0, 1e-4)
     pct = (100.0 * correct / total) if total > 0 else 0.0
     return BenchmarkResult(
@@ -408,11 +413,14 @@ def _eval_gsm8k(
         rng.shuffle(ds)
         ds = ds[:limit]
 
+    from soma.core.progress import LiveProgressBar
+
     correct = 0
     organism.eval()
     # Raw UTF-8 byte codec needs ~224 bytes for full <THINK> + <ANS> without truncating step-by-step math!
     math_max_new = 224 if int(getattr(organism, "vocab_size", 280)) == 280 else 96
-    for row in ds:
+    bar = LiveProgressBar(f"BENCH gsm8k L{loops}", total=max(1, len(ds)), width=18, min_interval=0.25, unit="ex")
+    for idx_i, row in enumerate(ds, start=1):
         q = " ".join(str(row["question"]).split()).strip()[:240]
         raw_a = str(row["answer"])
         gold = _normalize_math_ans(raw_a.rsplit("####", 1)[-1])
@@ -441,6 +449,8 @@ def _eval_gsm8k(
         pred_num = _pick_math_prediction(gens, numeric_only=True)
         if pred_num and pred_num == gold:
             correct += 1
+        bar.update(idx_i, info=f"pass={100.0 * correct / idx_i:5.1f}%")
+    bar.close(keep_final=False)
     dt = max(time.time() - t0, 1e-4)
     total = len(ds)
     return BenchmarkResult(
@@ -472,10 +482,13 @@ def _eval_math500(
         rng.shuffle(ds)
         ds = ds[:limit]
 
+    from soma.core.progress import LiveProgressBar
+
     correct = 0
     organism.eval()
     math_max_new = 224 if int(getattr(organism, "vocab_size", 280)) == 280 else 96
-    for row in ds:
+    bar = LiveProgressBar(f"BENCH math500 L{loops}", total=max(1, len(ds)), width=18, min_interval=0.25, unit="ex")
+    for idx_i, row in enumerate(ds, start=1):
         q = " ".join(str(row["problem"]).split()).strip()[:240]
         gold = _normalize_math_ans(str(row["answer"]))
         img = torch.from_numpy(render_text_structure_32(q, accent_channel=0, size=organism.image_size))
@@ -503,6 +516,8 @@ def _eval_math500(
         pred = _pick_math_prediction(gens, numeric_only=False)
         if pred and pred == gold:
             correct += 1
+        bar.update(idx_i, info=f"pass={100.0 * correct / idx_i:5.1f}%")
+    bar.close(keep_final=False)
     dt = max(time.time() - t0, 1e-4)
     total = len(ds)
     return BenchmarkResult(

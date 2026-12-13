@@ -1302,28 +1302,36 @@ class ProofGuidedEcosystem:
         eval_slots_per_gen: int = 3,
         save_every: int = 25,
     ) -> Dict[str, Any]:
+        from soma.core.progress import LiveProgressBar
+
         start_gen = self.generation
-        target_end = start_gen + max(1, generations)
+        n_gens = max(1, generations)
+        target_end = start_gen + n_gens
         print(
             f"\n[SOMA v3.1 Proof-Guided Ecosystem] 8 Planets x {self.num_slots} Monster Slots "
             f"| gens={start_gen}->{target_end} | batch={self.batch_size} | rollouts/trial={self.rollouts_per_trial} "
             f"| dpo_steps={dpo_steps} | proof={proof_backend_name()} | device={self.runtime.description}"
         )
-        for step_k in range(1, max(1, generations) + 1):
+        eco_bar = LiveProgressBar("ECOSYSTEM", total=n_gens, width=20, min_interval=0.25, log_every_non_tty=1, unit="gen")
+        for step_k in range(1, n_gens + 1):
             st = self.step_generation(
                 eval_trials=eval_trials,
                 dpo_steps=dpo_steps,
                 max_new_tokens=max_new_tokens,
                 eval_slots_per_gen=eval_slots_per_gen,
             )
-            print(
-                f"  Gen {st['generation']:4d}/{target_end} | mean_fit={st['mean_fitness']:.4f} "
-                f"| fp={st['mean_fp']:.3f} | iso={st['mean_iso']:.3f} | dpo={st['dpo_loss']:.3f} "
-                f"| born={st['total_born']} died={st['total_died']} mig={st['total_migrations']}",
-                flush=True,
+            eco_bar.update(
+                step_k,
+                info=(
+                    f"gen={st['generation']}/{target_end} | fit={st['mean_fitness']:.4f} "
+                    f"| fp={st['mean_fp']:.3f} | iso={st['mean_iso']:.3f} | dpo={st['dpo_loss']:.3f} "
+                    f"| born={st['total_born']} died={st['total_died']} mig={st['total_migrations']}"
+                ),
+                force=(step_k == 1 or step_k == n_gens or (save_every > 0 and step_k % save_every == 0)),
             )
-            if save_every > 0 and (step_k % save_every == 0 or step_k == generations):
+            if save_every > 0 and (step_k % save_every == 0 or step_k == n_gens):
                 self.save_ecosystem_checkpoint()
+        eco_bar.close(keep_final=True)
         self.harvest_colony_organism()
         self.save_ecosystem_checkpoint()
         stats = self.organism.parameter_breakdown()

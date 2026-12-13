@@ -349,9 +349,18 @@ def run_optimal_architecture_search(
         opt = build_hybrid_muon_optimizer(org.named_parameters(), base_lr=lr, weight_decay=0.04)
         scaler = torch.amp.GradScaler("cuda", enabled=runtime.use_amp and runtime.amp_dtype == torch.float16)
 
+        from soma.core.progress import LiveProgressBar
+
         org.train()
         t0 = time.perf_counter()
-        for tb in train_batches:
+        cand_bar = LiveProgressBar(
+            f"ARCH {idx + 1}/{len(admissible)} {cand.name[:16]}",
+            total=len(train_batches),
+            width=18,
+            min_interval=0.25,
+            unit="st",
+        )
+        for b_i, tb in enumerate(train_batches, start=1):
             imgs = tb["images"].to(runtime.device)
             inps = tb["input_ids"].to(runtime.device)
             tgts = tb["target_ids"].to(runtime.device)
@@ -368,6 +377,8 @@ def run_optimal_architecture_search(
             nn.utils.clip_grad_norm_(org.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
+            cand_bar.update(b_i, info=f"loss={float(lm.item()):.3f}")
+        cand_bar.close(keep_final=False)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ms_per_step = elapsed_ms / max(len(train_batches), 1)
 
