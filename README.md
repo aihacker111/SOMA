@@ -63,99 +63,137 @@ pip install -r requirements.txt
 
 ---
 
-## 🚀 Quy trình Huấn luyện, Tiến hóa & Thôn phệ Nội cộng sinh (SOMA v3.0)
+## 🚀 Quy trình Full Pipeline Mạnh Nhất cho H200 (Từ Bước 0 đến Chat Inference)
 
-### 1. Kiểm tra ngân sách tham số & kiến trúc
+*(Thiết kế tối ưu cho GPU H200 ~108 GB VRAM trống — thuần **Tế bào Mẹ Ngôn ngữ + Quần thể Siêu Toán**, có quan sát 3D Hệ Mặt Trời thời gian thực ở cổng `8080`!)*
+
+### Bước 0 — Cài đặt thư viện (kèm `sympy` + tùy chọn `z3-solver` cho Proof Guide)
 ```bash
-python main.py inspect --device cpu --data-mode synthetic
+pip install -r requirements.txt sympy pyyaml datasets
+# Khuyến nghị thêm z3-solver trên server để mở khóa backend `sympy+z3`:
+pip install z3-solver
 ```
 
-### 2. Tải dữ liệu Language + Super-Math ONLY & đóng gói Byte Corpus (ZERO BPE)
+### Bước 1 — Tải trọn bộ 14 Dataset Language Mother + Super-Math Daughter ONLY
 ```bash
-# Mặc định `--datasets lang_math` chỉ tải 14 bộ Language Mẹ (8) + Super-Math Con (6) — ZERO code/physics/bio/lean!
 python main.py download-data --data-dir data --datasets lang_math
-
-# Mặc định đóng gói raw UTF-8 thuần Ngôn ngữ + Toán (`cosmopedia,fineweb_edu,tinystories,finemath,local_chat`)
-python main.py prepare-corpus --corpus-dir data/corpus_lang_math --data-dir data --max-mb 0
 ```
-*(Tùy chọn nâng cao: thêm `openwebmath,local_math` vào `--sources` để tăng đậm toán ngay từ Phase 1, hoặc dùng `--datasets all` nếu muốn mở rộng sang code/vật lý/sinh học về sau.)*
+*(Gồm 8 bộ Ngôn ngữ + 6 bộ Siêu Toán: GSM8K, MetaMathQA, Orca-Math, Hendrycks-MATH Train-Only, NuminaMath-TIR/CoT, SVAMP+ASDiv — 0% rò rỉ tập test GSM8K/MATH-500!)*
 
-### 2b. (MỚI SOMA v3.1) Tìm Nghiệm Kiến trúc Gốc Tối ưu bằng First-Principles (Không chọn bừa layer/loop!)
+### Bước 2 — Đóng gói Raw UTF-8 Byte Corpus (~2.2 GB ≈ ~2.2 tỷ byte thuần Ngôn ngữ + Toán, ZERO BPE)
+```bash
+python main.py prepare-corpus \
+  --corpus-dir data/corpus_lang_math --data-dir data \
+  --sources cosmopedia,fineweb_edu,tinystories,finemath,openwebmath,local_chat,local_math \
+  --max-mb 400
+```
+
+### Bước 3 — Tìm Nghiệm Kiến trúc Gốc Tối ưu bằng First-Principles (Không chọn bừa layer/loop!)
 ```bash
 python main.py arch-search \
   --data-mode real --data-dir data \
-  --steps-per-candidate 120 --batch-size 24 --max-params 5000000 \
-  --out-config configs/optimal_lang_math.yaml --device cuda:0 --amp
+  --steps-per-candidate 250 --batch-size 48 --seq-len 384 \
+  --max-params 5000000 --max-cells 5 \
+  --run-dir runs/soma_v31_arch_search \
+  --out-config configs/optimal_lang_math.yaml \
+  --device cuda:0 --amp
 ```
 
-### 3. Giai đoạn 1 — Đúc Base Tế bào Mẹ Ngôn ngữ (Backprop Pretrain + Live 3D Web tùy chọn)
+### Bước 4 — Giai đoạn 1: Đúc Base Tế bào Mẹ Ngôn ngữ (~6.55 tỷ byte, Muon + H-Net + MTP + Live 3D)
 ```bash
 python main.py pretrain-lang \
   --config configs/optimal_lang_math.yaml \
-  --corpus-dir data/corpus_lang_math --chat-dir data --chat-mix 0.12 \
+  --corpus-dir data/corpus_lang_math --chat-dir data --chat-mix 0.15 \
   --run-dir runs/soma_v31_base \
   --device cuda:0 --amp --compile \
-  --steps 12000 --batch-size 128 --grad-accum 2 --seq-len 512 \
-  --loops 16 --bptt-loops 8 --max-cells 5 --lr 2.0e-3 --warmup-steps 400 \
+  --steps 25000 --batch-size 256 --grad-accum 2 --seq-len 512 \
+  --bptt-loops 8 --max-cells 5 --lr 2.5e-3 --warmup-steps 800 \
+  --eval-every 1000 --save-every 5000 \
   --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
+*(Không truyền `--loops` để tự lấy đúng `default_loops` tối ưu từ `configs/optimal_lang_math.yaml`!)*
 
-### 3b. Rèn SFT + Process GRPO cho Base (để thành thạo `<THINK>/<ANS>` & `<PY>` trước khi thả ra 8 Hành tinh)
+### Bước 5 — Giai đoạn 2: Rèn SFT + Causal COCONUT `<LATENT>` + Dopamine TD Process GRPO cho Base
 ```bash
 python main.py evolve \
   --resume runs/soma_v31_base --run-dir runs/soma_v31_sft_base \
   --device cuda:0 --amp --data-mode real --data-dir data \
-  --epochs language,math --steps-per-epoch 2500 --batch-size 48 \
-  --loops 16 --bptt-loops 8 --target-cells 2 --max-cells 5 \
-  --train-latent-steps 2 --grpo-steps 250 --grpo-group 4 \
+  --epochs language,math --steps-per-epoch 4000 --batch-size 64 \
+  --bptt-loops 8 --target-cells 3 --max-cells 5 \
+  --train-latent-steps 2 --grpo-steps 400 --grpo-group 8 \
   --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
 
-### 4. Giai đoạn 2 — Hệ sinh thái 8 Hành tinh × 10 Slot Quy mô H200 (+ Batched Proof DPO + Resume + Live 3D Web)
+### Bước 6 — Giai đoạn 3: Hệ sinh thái 8 Hành tinh × 10 Slot Quái thú (First-Principles SymPy Proof + Batched DPO + Live 3D)
 ```bash
-# Mức chuẩn H200 (~1-2h): 400 thế hệ x 16 DPO steps x batch 32 x 2 batched rollouts/trial (checkpoint mỗi 25 gen!)
 python main.py ecosystem \
   --resume runs/soma_v31_sft_base --run-dir runs/soma_v31_ecosystem \
   --device cuda:0 --amp --data-mode real --data-dir data \
-  --slots 10 --generations 400 --batch-size 32 --rollouts-per-trial 2 \
-  --eval-slots-per-gen 5 --eval-trials 4 --dpo-steps 16 --migrate-every 3 \
-  --save-every 25 --dashboard-host 0.0.0.0 --dashboard-port 8080 --keep-dashboard
+  --slots 10 --generations 800 --batch-size 48 --rollouts-per-trial 4 \
+  --eval-slots-per-gen 6 --eval-trials 6 --dpo-steps 20 --dpo-beta 0.15 \
+  --lr 6.0e-4 --mutation-std 0.006 --migrate-every 3 --max-new-tokens 192 \
+  --bptt-loops 8 --max-cells 5 --save-every 25 \
+  --dashboard-host 0.0.0.0 --dashboard-port 8080 --keep-dashboard
 ```
-*(Chạy sâu/qua đêm: tăng `--generations 1000 --batch-size 48 --rollouts-per-trial 4 --eval-slots-per-gen 10 --eval-trials 6 --dpo-steps 24`; nếu ngắt giữa chừng chỉ cần thêm `--resume-ecosystem runs/soma_v31_ecosystem` để chạy tiếp đúng thế hệ đang dở! Xem demo 3D ngay trên máy local: `python main.py observatory --port 8080 --demo`.)*
+*(Nếu cần chạy tiếp sau khi ngắt, chỉ cần thêm `--resume-ecosystem runs/soma_v31_ecosystem`! Trên máy Mac, mở 1 tab terminal chạy `ssh -L 8080:127.0.0.1:8080 <user>@<ip-h200>` rồi vào `http://127.0.0.1:8080` để xem Hệ Mặt Trời 3D real-time.)*
 
-### 5. Giai đoạn 3 — Thôn phệ Nội cộng sinh (`5 tế bào 4.74M -> 1 Tế bào Mẹ + Plasmid Ti thể ~1.78M`)
+### Bước 7 — Giai đoạn 4: Thôn phệ Nội cộng sinh (Nén Quần thể 5 tế bào ~4.74M → 1 Tế bào Mẹ + 4 Plasmid Ti thể ~1.78M)
 ```bash
 python main.py assimilate \
-  --resume runs/soma_v3_lang_math_colony \
-  --run-dir runs/soma_v3_mother_assimilated \
-  --device cuda:0 --amp \
-  --data-mode real --data-dir data \
-  --epochs language,math \
-  --steps 600 --batch-size 24 --loops 16 \
-  --plasmid-rank 12 --ewc-lambda 0.08 --max-lang-degrade 0.12
+  --resume runs/soma_v31_ecosystem --run-dir runs/soma_v31_assimilated \
+  --device cuda:0 --amp --data-mode real --data-dir data \
+  --epochs language,math --steps 1200 --batch-size 32 \
+  --plasmid-rank 12 --lr 6.0e-4 --ewc-lambda 0.10 --max-lang-degrade 0.10 \
+  --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
 
-### 6. Trò chuyện Chế độ GOD & Suy luận Sâu Preplay (`+0` tham số)
+### Bước 8 — Phân tích Quần thể & Chấm điểm Chuẩn Công nghiệp (So sánh Bản 5-Tế-Bào vs Bản Thôn Phệ 1-Tế-Bào)
 ```bash
-python main.py chat --run-dir runs/soma_v3_colony --device cpu
+# Phân tích linh hồn DNA, ATP, Plasmid Ti thể & Nhật ký Tiến hóa Ngôn ngữ GOD
+python main.py analyze --run-dir runs/soma_v31_ecosystem
+python main.py analyze --run-dir runs/soma_v31_assimilated
+
+# Benchmark chuẩn pass@1 + Test-Time Loop Scaling (8 -> 16 -> 24 -> 32 loops)
+python main.py benchmark \
+  --run-dir runs/soma_v31_ecosystem \
+  --tasks lang_math --loop-sweep 8,16,24,32 --best-of 1 --limit 0 \
+  --device cuda:0 --amp
+
+# Benchmark Test-Time Compute maj@8 trên bản Thôn phệ gọn nhẹ (~1.78M)
+python main.py benchmark \
+  --run-dir runs/soma_v31_assimilated \
+  --tasks lang_math --loops 24 --best-of 8 --limit 0 \
+  --device cuda:0 --amp
 ```
-Lệnh GOD Mode & Sinh học trong terminal:
+
+### Bước 9 — Chạy Inference & Trò chuyện GOD Mode (Suy luận Sâu Preplay `+0` tham số)
+```bash
+# 9a. Kiểm tra suy luận từng bước + 2-Pass Self-Reflection trên đề Toán thật
+python main.py reason \
+  --run-dir runs/soma_v31_ecosystem --epoch math --data-mode real --data-dir data \
+  --samples 5 --loops 24 --reflect --device cuda:0
+
+# 9b. Chat tương tác GOD Mode (mạnh nhất: 24 loops + Deep Preplay + ACC Backtracking!)
+python main.py chat \
+  --run-dir runs/soma_v31_ecosystem --device cuda:0 --loops 24 --temp auto --deep
+
+# 9c. Chat trên bản Siêu Gọn sau Thôn phệ (~1.78M, chạy cực nhanh cả trên CPU!)
+python main.py chat \
+  --run-dir runs/soma_v31_assimilated --device cpu --loops 24 --temp auto --deep
+
+# 9d. Đọc sách / tài liệu toán siêu dài VRAM O(1) qua Gated DeltaNet + Episodic Spores
+python main.py stream \
+  --run-dir runs/soma_v31_assimilated --file path/to/math_textbook.txt --window-bytes 512 --save-spores
+```
+
+Lệnh GOD Mode & Sinh học trong lúc chat:
 * `/talk <cell_id|all>` — Nói chuyện trực tiếp với 1 tế bào cụ thể (xem linh hồn DNA & ATP) hoặc quay lại toàn quần thể.
 * `/listen colony` — Nghe lén cuộc tranh luận giữa 2 tế bào & xem câu *Living Utterance* theo tiến trình lịch đại (`PROTO → PIDGIN → CREOLE → ENGLISH`).
 * `/deep on|off` — Bật/tắt **Hippocampal Preplay (4 nhánh) + Thought Apoptosis + ACC Backtracking** (`+0` tham số).
 * `/reward [amt]` / `/penalize [amt]` — Thưởng/phạt ATP trực tiếp từ GOD (đồng thời đẩy nhanh tiến hóa ngôn ngữ về tiếng Anh).
 * `/status`, `/lang`, `/loops <N>`, `/fast <tol|off>`, `/read <file>`, `/see <img>`, `/voice on|off`, `/teach <think> | <ans>`, `/addfact <fact>`, `/surgery`, `/sleep`.
 
-### 7. Phân tích Quần thể, Nhật ký Ngôn ngữ & Chấm điểm Chuẩn (Language + Math)
+### Chạy bộ kiểm thử tự động (`31/31 pytest`)
 ```bash
-python main.py analyze --run-dir runs/soma_v3_mother_assimilated
-python main.py benchmark \
-  --run-dir runs/soma_v3_mother_assimilated \
-  --tasks lang_math \
-  --loop-sweep 8,16,24 --limit 200 --device cuda:0 --amp
-```
-
-### 8. Chạy toàn bộ bộ kiểm thử tự động (`25/25 pytest`)
-```bash
-pytest -v tests/test_soma_v2.py tests/test_soma_v3.py
+pytest -v tests/test_soma_v2.py tests/test_soma_v3.py tests/test_soma_v31.py
 ```

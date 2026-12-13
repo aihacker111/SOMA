@@ -418,6 +418,9 @@ def cmd_chat(args: argparse.Namespace) -> None:
         voice_enabled=args.voice,
         temperature=chat_temp,
     )
+    if getattr(args, "deep", False):
+        mind.deep_thinking = True
+        print("[SOMA v3.1] 0-Param Deep Preplay + Thought Apoptosis + ACC Backtracking: ON")
     mind.run_repl()
 
 
@@ -934,7 +937,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eco.add_argument("--loops", type=int, default=None)
     p_eco.add_argument("--bptt-loops", type=int, default=8)
     p_eco.add_argument("--max-cells", type=int, default=5)
-    p_eco.add_argument("--max-new-tokens", type=int, default=96)
+    p_eco.add_argument("--max-new-tokens", type=int, default=192)
     p_eco.add_argument("--dashboard-port", type=int, default=8080, help="Start live 3D Solar-System Web Observatory on this port (0=off)")
     p_eco.add_argument("--dashboard-host", default="127.0.0.1")
     p_eco.add_argument("--keep-dashboard", action="store_true", help="Keep 3D Solar-System server alive after evolution finishes")
@@ -971,6 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--temp", default="auto", help="Sampling temperature: 'auto' (self-regulated Entropy+Min-P) or float e.g. 0.0")
     p_chat.add_argument("--max-cells", type=int, default=5)
     p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")
+    p_chat.add_argument("--deep", action="store_true", help="Start chat with 0-param Hippocampal Preplay + ACC Backtracking enabled")
     p_chat.add_argument("--allow-migrate", action="store_true", help="Allow partial weight migration if checkpoint architecture differs")
     p_chat.add_argument("--seed", type=int, default=42)
     p_chat.add_argument("--config", default="configs/default.yaml")
