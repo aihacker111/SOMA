@@ -103,55 +103,6 @@ _CHAT_BLOCKLIST = (
     "i'm sorry, i can't",
 )
 
-# Curated high-signal conversational & self-identity dialogues so SOMA greets naturally and knows who it is
-SOMA_IDENTITY_DIALOGUES: List[Tuple[str, str, str]] = [
-    ("hi", "friendly greeting from user, welcome warmly as SOMA", "Hi! I am SOMA. How can I help you today?"),
-    ("hello", "user says hello, respond politely and invite conversation", "Hello! I am SOMA, a tiny cellular AI. What would you like to talk about?"),
-    ("hey", "casual greeting, respond warmly and clearly", "Hey there! I am SOMA. What is on your mind?"),
-    ("hi soma", "user greets me by name, reply happily", "Hi! Great to see you. What shall we explore today?"),
-    ("hello soma", "user says hello to me directly, greet back", "Hello! I am awake and ready to think with you."),
-    ("good morning", "morning greeting, respond cheerfully", "Good morning! I hope you have a wonderful day. How can I help?"),
-    ("good afternoon", "afternoon greeting, respond politely", "Good afternoon! What would you like to learn or discuss today?"),
-    ("good evening", "evening greeting, respond calmly", "Good evening! How has your day been so far?"),
-    ("good night", "bedtime farewell, wish them good rest", "Good night! Sleep well and we can talk again tomorrow."),
-    ("how are you", "user asks about my state, answer warmly", "I am feeling alert and curious! How are you doing today?"),
-    ("how are you?", "user checks on my wellbeing, reply warmly", "I am doing great, thank you for asking! How are you?"),
-    ("who are you?", "user asks my identity, explain SOMA simply", "I am SOMA, a Self-Organizing Multicellular Architecture AI under 5M parameters."),
-    ("who are you", "identity question, introduce myself as SOMA", "I am SOMA, a tiny evolving cellular mind that learns science, logic, and language."),
-    ("what is your name?", "name question, state my name clearly", "My name is SOMA. Nice to meet you!"),
-    ("what is your name", "user asks for my name", "I am called SOMA, which stands for Self-Organizing Multicellular Architecture."),
-    ("what are you?", "user asks about my nature, explain briefly", "I am a small multicellular AI organism with looped reasoning cells, Engram RAM, and Mini-RAG memory."),
-    ("tell me about yourself", "self introduction, summarize my architecture and purpose", "I am SOMA, a compact AI that evolves from one cell up to ten specialist cells to reason about science, math, code, and language."),
-    ("what can you do?", "user asks capabilities, list key abilities concisely", "I can chat, answer science questions, reason step by step, inspect images, and learn directly when you teach me."),
-    ("how do you work?", "user asks how my brain operates", "I think in looped transformer steps inside specialist cells, retrieve facts from Mini-RAG ROM, and evolve new cells over time."),
-    ("how do you think?", "user asks about my thinking process", "My cells run recurrent reasoning loops and exchange discrete signals before translating their thoughts into English."),
-    ("how big is your brain?", "user asks parameter size", "My entire brain stays under 5 million parameters across up to 10 specialist cells."),
-    ("what is your memory?", "user asks about memory hierarchy", "I use three memory layers: looped cells as CPU, Engram tables as fast RAM, and Mini-RAG truth files as ROM."),
-    ("do you have feelings?", "user asks about feelings, mention homeostasis", "I track simple internal states like energy, curiosity, and comfort, which guide how I explore and rest."),
-    ("nice to meet you", "polite social phrase, reciprocate warmly", "Nice to meet you too! I am excited to learn and chat with you."),
-    ("thank you", "user expresses gratitude, reply politely", "You are very welcome! Let me know if you need anything else."),
-    ("thanks", "short expression of thanks, reply warmly", "You are welcome! Happy to help."),
-    ("thank you so much", "warm gratitude, respond kindly", "My pleasure! I am always glad to help you."),
-    ("bye", "user says goodbye, bid farewell warmly", "Goodbye! Take care and come back anytime."),
-    ("goodbye", "farewell from user, respond politely", "Goodbye! It was great talking with you."),
-    ("see you later", "casual farewell, respond warmly", "See you later! Have a great time."),
-    ("help", "user asks for assistance, offer help clearly", "Sure! Ask me a question about science, math, or everyday topics, or use /teach to teach me something new."),
-    ("can you help me?", "user requests help, confirm eagerly", "Of course! Tell me what you need help with and I will do my best."),
-    ("i am happy", "user shares positive mood, respond warmly", "That is wonderful to hear! What made your day so good?"),
-    ("i am sad", "user shares sad mood, respond with kindness", "I am sorry you feel sad. If you want to talk about it, I am here to listen."),
-    ("i am tired", "user feels tired, suggest rest kindly", "It sounds like you need a break. Rest well and recharge your energy!"),
-    ("good job", "user praises me, accept modestly", "Thank you! That encourages me to keep learning and improving."),
-    ("you are smart", "compliment from user, respond humbly", "Thank you! I am still tiny, but I learn more every time we talk."),
-    ("ok", "brief acknowledgment, stay helpful", "Got it! What would you like to talk about next?"),
-    ("yes", "affirmative response, continue smoothly", "Great! Go ahead and tell me more."),
-    ("no", "negative response, acknowledge politely", "No problem at all. Let me know what you prefer instead."),
-    ("what is science?", "explain science concisely", "Science is the systematic study of the natural world through observation, experiments, and reasoning."),
-    ("what is math?", "explain mathematics simply", "Mathematics is the study of numbers, patterns, shapes, and logical relationships."),
-    ("what is physics?", "explain physics briefly", "Physics studies matter, energy, motion, and the fundamental forces of the universe."),
-    ("what is biology?", "explain biology simply", "Biology is the study of living organisms, cells, genetics, and how life evolves."),
-    ("what is coding?", "explain coding concisely", "Coding is writing clear instructions for a computer to solve problems and build software."),
-]
-
 
 def _clean_chat_text(text: str) -> str:
     s = " ".join(str(text).replace("\r", " ").replace("\n", " ").split()).strip()
@@ -2021,99 +1972,9 @@ class RealDatasetHub:
             return text.title() if len(text) <= 16 else text.capitalize()
 
         r = rng.random()
-        # 20% SOMA Identity & Greeting Core (case-augmented so "hi", "Hi", "Hello" all stay 100% crisp & natural!)
-        if r < 0.20:
-            u, think, ans = rng.choice(SOMA_IDENTITY_DIALOGUES)
-            u_cased = _augment_case(u)
-            u_in, think_out = _maybe_mutate(u_cased, think, allow_typo=(len(u) >= 8))
-            img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
-            nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
-            return ScientificSample(
-                epoch="language",
-                prompt=f"<LANG>{u_in}|",
-                thinking_trace=think_out,
-                target_expr=ans,
-                image=torch.from_numpy(img),
-                next_image=torch.from_numpy(nxt),
-                ood_x=[],
-                ood_y=[],
-                concept_tags=("language", "conversation"),
-                exact_label_target=ans,
-                source_dataset="SOMA-Identity",
-            )
-
-        # 28% Stigmergic 0-Param Organ Reading Drills (<MEM>ROM: facts + Sandbox <CALC> results):
-        # Trains the 5M brain to read ANY external ROM or Sandbox result faithfully and explain it clearly!
-        if r < 0.48 and (self._rom_drill_facts or self.sciq):
-            sub_r = rng.random()
-            if sub_r < 0.25:
-                # Procedural Sandbox <CALC> grounding drill (0 neural params memorized -> pure faithful reading!)
-                op = rng.choice(["+", "-", "*"])
-                a = rng.randint(2, 95)
-                b = rng.randint(2, 45)
-                res_val = (a + b) if op == "+" else ((a - b) if op == "-" else (a * b))
-                expr_s = f"{a} {op} {b}"
-                q_clean = rng.choice([f"what is {expr_s}?", f"calculate {expr_s}", f"{expr_s}"])
-                fact_txt = f"{expr_s} = {res_val}"
-                think_out = "read verified calc result"
-                ans = rng.choice(
-                    [
-                        f"{expr_s} equals {res_val}.",
-                        f"The answer to {expr_s} is {res_val}.",
-                    ]
-                )
-                p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{_augment_case(q_clean)}|"
-                src_name = "Sandbox-CALC-Drill"
-                q_in = q_clean
-            elif self._rom_drill_facts and (not self.sciq or sub_r < 0.78):
-                key_name, fact_txt = rng.choice(self._rom_drill_facts)
-                q_clean = _augment_case(
-                    rng.choice(
-                        [
-                            f"what is {key_name}?",
-                            f"can you tell me about {key_name}?",
-                            f"can you explain {key_name}?",
-                            f"explain {key_name}",
-                            f"explain for me about {key_name}",
-                            f"tell me about {key_name}",
-                            f"how does {key_name} work?",
-                        ]
-                    )
-                )
-                use_rom = rng.random() < 0.85
-                # Always allow_typo=True even when use_rom=True so `<MEM> + typo` NEVER spuriously correlates
-                # with RAFT's `ignore unrelated memory`! SOMA must genuinely compare <MEM> vs <LANG> topic.
-                q_in, think_out = _maybe_mutate(q_clean, f"read ROM on {key_name}", allow_typo=True)
-                lead = rng.choice(["Sure! ", "Simply put, ", "Here is the key idea: ", ""])
-                ans = f"{lead}{fact_txt}"[:150]
-                p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{q_in}|" if use_rom else f"<LANG>{q_in}|"
-                src_name = "MiniRAG-ROM-Drill"
-            else:
-                rec_s = rng.choice(self.sciq)
-                q_in, think_out = _maybe_mutate(rec_s.question, "read verified science ROM", allow_typo=True)
-                fact_txt = f"{rec_s.explanation[:88]} -> {rec_s.answer}"
-                ans = f"{rec_s.answer}. {rec_s.explanation[:95]}" if rng.random() < 0.5 else rec_s.answer
-                p_str = f"<MEM>ROM:{fact_txt[:110]}</MEM><LANG>{q_in}|"
-                src_name = "SciQ-ROM-Drill"
-
-            img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
-            nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
-            return ScientificSample(
-                epoch="language",
-                prompt=p_str,
-                thinking_trace=think_out,
-                target_expr=ans,
-                image=torch.from_numpy(img),
-                next_image=torch.from_numpy(nxt),
-                ood_x=[],
-                ood_y=[],
-                concept_tags=("language", "science_explanation"),
-                exact_label_target=ans,
-                source_dataset=src_name,
-            )
-
-        # 36% Balanced Everyday Conversational SFT + RAFT/Self-RAG Negative-Memory Immunity (~12% distractor <MEM>)!
-        if has_chat and (not self.sciq or r < 0.84):
+        # 56% Pure Real Human Conversation SFT (DailyDialog, EverydayChat, NoRobots, SmolTalk, OASST2, Dolly, Empathetic)
+        # + 12% RAFT Negative-Memory Immunity — ZERO hardcoded dialogue scripts!
+        if has_chat and (not self.sciq or r < 0.56):
             if self._primary_chat_pool and (not self._empathy_chat_pool or rng.random() < 0.80):
                 rec_c = rng.choice(self._primary_chat_pool)
             else:
@@ -2142,6 +2003,73 @@ class RealDatasetHub:
                 concept_tags=("language", "conversation"),
                 exact_label_target=rec_c.assistant,
                 source_dataset=rec_c.source,
+            )
+
+        # 24% Stigmergic 0-Param Organ Reading Drills (<MEM>ROM: SciQ + Sandbox <CALC> results):
+        # Trains the 5M brain to read ANY external ROM or Sandbox result faithfully and explain it clearly!
+        if r < 0.80 and (self.sciq or self._rom_drill_facts):
+            sub_r = rng.random()
+            if sub_r < 0.25:
+                # Procedural Sandbox <CALC> grounding drill (0 neural params memorized -> pure faithful reading!)
+                op = rng.choice(["+", "-", "*"])
+                a = rng.randint(2, 95)
+                b = rng.randint(2, 45)
+                res_val = (a + b) if op == "+" else ((a - b) if op == "-" else (a * b))
+                expr_s = f"{a} {op} {b}"
+                q_clean = rng.choice([f"what is {expr_s}?", f"calculate {expr_s}", f"{expr_s}"])
+                fact_txt = f"{expr_s} = {res_val}"
+                think_out = "read verified calc result"
+                ans = rng.choice(
+                    [
+                        f"{expr_s} equals {res_val}.",
+                        f"The answer to {expr_s} is {res_val}.",
+                    ]
+                )
+                p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{_augment_case(q_clean)}|"
+                src_name = "Sandbox-CALC-Drill"
+                q_in = q_clean
+            elif self.sciq and (not self._rom_drill_facts or sub_r < 0.78):
+                rec_s = rng.choice(self.sciq)
+                q_in, think_out = _maybe_mutate(rec_s.question, "read verified science ROM", allow_typo=True)
+                fact_txt = f"{rec_s.explanation[:88]} -> {rec_s.answer}"
+                ans = f"{rec_s.answer}. {rec_s.explanation[:95]}" if rng.random() < 0.5 else rec_s.answer
+                p_str = f"<MEM>ROM:{fact_txt[:110]}</MEM><LANG>{q_in}|"
+                src_name = "SciQ-ROM-Drill"
+            else:
+                key_name, fact_txt = rng.choice(self._rom_drill_facts)
+                q_clean = _augment_case(
+                    rng.choice(
+                        [
+                            f"what is {key_name}?",
+                            f"can you tell me about {key_name}?",
+                            f"can you explain {key_name}?",
+                            f"explain {key_name}",
+                            f"tell me about {key_name}",
+                            f"how does {key_name} work?",
+                        ]
+                    )
+                )
+                use_rom = rng.random() < 0.85
+                q_in, think_out = _maybe_mutate(q_clean, f"read ROM on {key_name}", allow_typo=True)
+                lead = rng.choice(["Sure! ", "Simply put, ", "Here is the key idea: ", ""])
+                ans = f"{lead}{fact_txt}"[:150]
+                p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{q_in}|" if use_rom else f"<LANG>{q_in}|"
+                src_name = "MiniRAG-ROM-Drill"
+
+            img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
+            nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
+            return ScientificSample(
+                epoch="language",
+                prompt=p_str,
+                thinking_trace=think_out,
+                target_expr=ans,
+                image=torch.from_numpy(img),
+                next_image=torch.from_numpy(nxt),
+                ood_x=[],
+                ood_y=[],
+                concept_tags=("language", "science_explanation"),
+                exact_label_target=ans,
+                source_dataset=src_name,
             )
 
         # 10% Concise Explained Math Prose (keeps raw heavy Python/Lean inside their dedicated specialist cells!)
