@@ -110,7 +110,7 @@ python main.py pretrain-lang \
   --eval-every 1000 --save-every 5000 \
   --dashboard-host 0.0.0.0 --dashboard-port 8080
 ```
-*(`--batch-size 128 --grad-accum 4` cho **Effective Batch = 512** y hệt bản 256×2 mà chỉ tốn **~1 nửa VRAM**, bão hòa bf16 Tensor Core của H200 cực nhanh. Không truyền `--loops` để tự dùng `default_loops` tối ưu từ `configs/optimal_lang_math.yaml`!)*
+*(`--batch-size 128 --grad-accum 4` cho **Effective Batch = 512** y hệt bản 256×2 mà chỉ tốn **~1 nửa VRAM**, bão hòa bf16 Tensor Core của H200 cực nhanh. Mặc định tự bật **Async CUDA-Stream Prefetcher (+0 GB VRAM)** + **Fused CUDA AdamW & Batched `bmm` Muon**; nếu còn dư >5 GB VRAM, thêm `--preload-gpu` để nạp thẳng `train.bin` lên GPU HBM, 0% đợi CPU/đĩa mạng!)*
 
 ### Bước 5 — Giai đoạn 2: Rèn SFT + Causal COCONUT `<LATENT>` + Dopamine TD Process GRPO *(Peak ~7–10 GB VRAM, ~45–60 phút)*
 ```bash

@@ -43,11 +43,35 @@ def _newton_schulz_orthogonalize(g: torch.Tensor, steps: int = 5) -> torch.Tenso
     return x.to(g.dtype)
 
 
+@torch.no_grad()
+def _newton_schulz_orthogonalize_batched(g: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """
+    Batched exact 5-step quintic Newton-Schulz iteration over `(N, r, c)` stacked matrices via Tensor Core `torch.bmm`.
+    Mathematically identical to running `_newton_schulz_orthogonalize` on each matrix individually, with N-times fewer launches!
+    """
+    assert g.ndim == 3
+    a, b, c = 3.4445, -4.7750, 2.0315
+    work_dtype = torch.bfloat16 if (g.is_cuda and torch.cuda.is_bf16_supported()) else torch.float32
+    x = g.to(work_dtype)
+    transposed = x.shape[1] > x.shape[2]
+    if transposed:
+        x = x.transpose(1, 2).contiguous()
+    norms = x.flatten(1).norm(dim=1).clamp_min(1e-7).view(-1, 1, 1)
+    x = x / norms
+    for _ in range(steps):
+        aa = torch.bmm(x, x.transpose(1, 2))
+        bb = b * aa + c * torch.bmm(aa, aa)
+        x = a * x + torch.bmm(bb, x)
+    if transposed:
+        x = x.transpose(1, 2)
+    return x.to(g.dtype)
+
+
 class HybridMuonAdamW(torch.optim.Optimizer):
     """
     Single unified PyTorch Optimizer combining:
-      - `is_muon=True` groups: Muon (Nesterov Momentum + Newton-Schulz orthogonalization + decoupled weight decay)
-      - `is_muon=False` groups: AdamW (exact bias-corrected 1st/2nd moments + decoupled weight decay)
+      - `is_muon=True` groups: Batched-bmm Muon (Nesterov Momentum + quintic Newton-Schulz + decoupled weight decay)
+      - `is_muon=False` groups: Fused CUDA / Multi-Tensor Foreach AdamW (exact bias-corrected 1st/2nd moments + decoupled WD)
     100% compatible with `torch.amp.GradScaler`, `clip_grad_norm_`, and standard `.param_groups` LR schedulers!
     """
 
@@ -76,6 +100,87 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         )
         super().__init__(param_groups, defaults)
 
+    @staticmethod
+    def _step_adamw_bucket(
+        params: List[torch.Tensor],
+        grads: List[torch.Tensor],
+        exp_avgs: List[torch.Tensor],
+        exp_avg_sqs: List[torch.Tensor],
+        step_tensors: List[torch.Tensor],
+        states: List[Dict[str, object]],
+        lr: float,
+        beta1: float,
+        beta2: float,
+        eps: float,
+        wd: float,
+    ) -> None:
+        if not params:
+            return
+        dev = params[0].device
+        # Fast Path A: Single-kernel Fused CUDA AdamW (cuts ~350 Python launches -> 1 GPU kernel!)
+        if dev.type == "cuda" and hasattr(torch.optim, "_functional") and hasattr(torch.optim._functional, "adamw"):
+            try:
+                torch.optim._functional.adamw(
+                    params,
+                    grads,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    [],
+                    step_tensors,
+                    amsgrad=False,
+                    beta1=beta1,
+                    beta2=beta2,
+                    lr=lr,
+                    weight_decay=wd,
+                    eps=eps,
+                    maximize=False,
+                    fused=True,
+                )
+                for st in states:
+                    st["step"] = int(st["step"]) + 1  # type: ignore[arg-type]
+                return
+            except Exception:
+                pass
+
+        # Fast Path B: Multi-tensor Foreach AdamW grouped by identical step count (exact bias correction after mitosis!)
+        step_buckets: Dict[int, List[int]] = {}
+        for idx, st in enumerate(states):
+            nxt_t = int(st["step"]) + 1  # type: ignore[arg-type]
+            st["step"] = nxt_t
+            if "step_t" in st and isinstance(st["step_t"], torch.Tensor):
+                st["step_t"].fill_(float(nxt_t))
+            step_buckets.setdefault(nxt_t, []).append(idx)
+
+        use_foreach = hasattr(torch, "_foreach_addcdiv_") and dev.type in {"cuda", "cpu"}
+        for t_step, idxs in step_buckets.items():
+            bc1 = 1.0 - beta1 ** t_step
+            bc2 = 1.0 - beta2 ** t_step
+            step_size = lr / bc1
+            inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
+            if use_foreach and len(idxs) >= 2:
+                ps = [params[i] for i in idxs]
+                gs = [grads[i] for i in idxs]
+                ms = [exp_avgs[i] for i in idxs]
+                vs = [exp_avg_sqs[i] for i in idxs]
+                if wd > 0.0:
+                    torch._foreach_mul_(ps, 1.0 - lr * wd)
+                torch._foreach_lerp_(ms, gs, 1.0 - beta1)
+                torch._foreach_mul_(vs, beta2)
+                torch._foreach_addcmul_(vs, gs, gs, value=1.0 - beta2)
+                denoms = torch._foreach_sqrt(vs)
+                torch._foreach_mul_(denoms, inv_sqrt_bc2)
+                torch._foreach_add_(denoms, eps)
+                torch._foreach_addcdiv_(ps, ms, denoms, value=-step_size)
+            else:
+                for i in idxs:
+                    p, g, m, v = params[i], grads[i], exp_avgs[i], exp_avg_sqs[i]
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    m.mul_(beta1).add_(g, alpha=1.0 - beta1)
+                    v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                    denom = (v.sqrt() * inv_sqrt_bc2).add_(eps)
+                    p.addcdiv_(m, denom, value=-step_size)
+
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = None
@@ -92,12 +197,13 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 mom = float(group["muon_momentum"])
                 nesterov = bool(group["muon_nesterov"])
                 ns_steps = int(group["muon_ns_steps"])
+                # Bucket same-shape 2D matrices for single Tensor-Core batched Newton-Schulz (`torch.bmm`)!
+                shape_buckets: Dict[Tuple[torch.device, torch.dtype, Tuple[int, int]], List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
                 for p in group["params"]:
                     if p.grad is None:
                         continue
                     g = p.grad
                     if g.ndim != 2 or min(g.shape) < 4:
-                        # Fallback to simple decoupled SGD-momentum if tiny/non-2D slipped in
                         state = self.state[p]
                         if "buf" not in state:
                             state["buf"] = torch.zeros_like(p)
@@ -112,20 +218,45 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     if "momentum_buffer" not in state:
                         state["momentum_buffer"] = torch.zeros_like(p)
                     buf = state["momentum_buffer"]
-                    buf.mul_(mom).add_(g)
-                    upd = g.add(buf, alpha=mom) if nesterov else buf
-                    orth = _newton_schulz_orthogonalize(upd, steps=ns_steps)
-                    # Exact Moonlight / Muon RMS scaling:
-                    # For semi-orthogonal UV^T of shape (r, c), ||UV^T||_F^2 = min(r, c) so
-                    # RMS(UV^T) = sqrt(min(r, c) / (r * c)) = 1 / sqrt(max(r, c)).
-                    # Multiplying by 0.2 * sqrt(max(r, c)) yields exact elementwise update RMS = 0.20 (matching AdamW)!
-                    step_scale = 0.2 * math.sqrt(max(float(p.shape[0]), float(p.shape[1])))
-                    if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(orth, alpha=-lr * step_scale)
+                    shape_buckets.setdefault((p.device, p.dtype, (int(p.shape[0]), int(p.shape[1]))), []).append((p, g, buf))
+
+                for (dev, _dtype, (rows, cols)), items in shape_buckets.items():
+                    step_scale = 0.2 * math.sqrt(max(float(rows), float(cols)))
+                    if len(items) == 1:
+                        p, g, buf = items[0]
+                        buf.mul_(mom).add_(g)
+                        upd = g.add(buf, alpha=mom) if nesterov else buf
+                        orth = _newton_schulz_orthogonalize(upd, steps=ns_steps)
+                        if wd > 0.0:
+                            p.mul_(1.0 - lr * wd)
+                        p.add_(orth, alpha=-lr * step_scale)
+                    else:
+                        ps = [it[0] for it in items]
+                        gs = [it[1] for it in items]
+                        bufs = [it[2] for it in items]
+                        if hasattr(torch, "_foreach_mul_") and dev.type in {"cuda", "cpu"}:
+                            torch._foreach_mul_(bufs, mom)
+                            torch._foreach_add_(bufs, gs)
+                            upds = torch._foreach_add(gs, bufs, alpha=mom) if nesterov else bufs
+                        else:
+                            for g_i, b_i in zip(gs, bufs):
+                                b_i.mul_(mom).add_(g_i)
+                            upds = [g_i.add(b_i, alpha=mom) for g_i, b_i in zip(gs, bufs)] if nesterov else bufs
+                        orth_3d = _newton_schulz_orthogonalize_batched(torch.stack(upds, dim=0), steps=ns_steps)
+                        orth_list = list(orth_3d.unbind(0))
+                        if hasattr(torch, "_foreach_mul_") and dev.type in {"cuda", "cpu"}:
+                            if wd > 0.0:
+                                torch._foreach_mul_(ps, 1.0 - lr * wd)
+                            torch._foreach_add_(ps, orth_list, alpha=-lr * step_scale)
+                        else:
+                            for p_i, o_i in zip(ps, orth_list):
+                                if wd > 0.0:
+                                    p_i.mul_(1.0 - lr * wd)
+                                p_i.add_(o_i, alpha=-lr * step_scale)
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
+                adam_buckets: Dict[Tuple[torch.device, torch.dtype, bool], Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[Dict[str, object]]]] = {}
                 for p in group["params"]:
                     if p.grad is None:
                         continue
@@ -135,20 +266,35 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                         state["step"] = 0
                         state["exp_avg"] = torch.zeros_like(p)
                         state["exp_avg_sq"] = torch.zeros_like(p)
-                    exp_avg = state["exp_avg"]
-                    exp_avg_sq = state["exp_avg_sq"]
-                    state["step"] += 1
-                    t = state["step"]
+                    if p.device.type == "cuda" and "step_t" not in state:
+                        state["step_t"] = torch.tensor(float(state["step"]), dtype=torch.float32, device=p.device)
+                    step_t = state.get("step_t", torch.tensor(float(state["step"]), dtype=torch.float32))
+                    apply_wd = wd > 0.0 and p.ndim >= 2
+                    key = (p.device, p.dtype, apply_wd)
+                    if key not in adam_buckets:
+                        adam_buckets[key] = ([], [], [], [], [], [])
+                    b_ps, b_gs, b_ms, b_vs, b_st_t, b_sts = adam_buckets[key]
+                    b_ps.append(p)
+                    b_gs.append(g)
+                    b_ms.append(state["exp_avg"])
+                    b_vs.append(state["exp_avg_sq"])
+                    b_st_t.append(step_t)
+                    b_sts.append(state)
 
-                    if wd > 0.0 and p.ndim >= 2:
-                        p.mul_(1.0 - lr * wd)
-
-                    exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
-                    bc1 = 1.0 - beta1 ** t
-                    bc2 = 1.0 - beta2 ** t
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
-                    p.addcdiv_(exp_avg, denom, value=-lr / bc1)
+                for (_dev, _dtype, apply_wd), (b_ps, b_gs, b_ms, b_vs, b_st_t, b_sts) in adam_buckets.items():
+                    self._step_adamw_bucket(
+                        b_ps,
+                        b_gs,
+                        b_ms,
+                        b_vs,
+                        b_st_t,
+                        b_sts,
+                        lr=lr,
+                        beta1=beta1,
+                        beta2=beta2,
+                        eps=eps,
+                        wd=wd if apply_wd else 0.0,
+                    )
         return loss
 
 

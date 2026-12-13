@@ -156,6 +156,7 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
         chat_dir=Path(args.chat_dir) if args.chat_dir else None,
         chat_mix=float(args.chat_mix),
         use_muon=not bool(args.no_muon),
+        preload_gpu=bool(args.preload_gpu),
         seed=args.seed,
     )
     obs = _maybe_start_dashboard(args, Path(args.run_dir))
@@ -812,6 +813,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--amp", action="store_true", help="Enable AMP mixed precision (CUDA)")
     p_pre.add_argument("--compile", action="store_true", help="Enable torch.compile Triton/Inductor kernels (CUDA)")
     p_pre.add_argument("--no-muon", action="store_true", help="Disable Hybrid Muon optimizer and fall back to pure AdamW")
+    p_pre.add_argument(
+        "--preload-gpu",
+        action="store_true",
+        help="Load train.bin & chat buffer directly onto GPU VRAM (~4.4 GB for 2.2B bytes) for ZERO CPU/disk wait!",
+    )
     p_pre.add_argument("--steps", type=int, default=12000)
     p_pre.add_argument("--batch-size", type=int, default=128)
     p_pre.add_argument("--grad-accum", type=int, default=2)
