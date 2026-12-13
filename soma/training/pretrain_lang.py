@@ -164,14 +164,6 @@ class LanguagePretrainer:
             primary_texts.extend(_read_pairs(chat_dir / fname))
         empathy_texts.extend(_read_pairs(chat_dir / "empathetic_sft.jsonl"))
 
-        # Gently weave natural everyday greetings/identity dialogues (~2% of chat mix) so Phase 1 Mother speaks warmly!
-        from soma.env.datasets import SOMA_IDENTITY_DIALOGUES
-
-        id_turns = [f"<LANG>{u}|<ANS>{a}</ANS>" for u, _, a in SOMA_IDENTITY_DIALOGUES]
-        if id_turns:
-            reps = max(2, min(20, (len(primary_texts) // max(len(id_turns) * 40, 1)) + 2))
-            primary_texts.extend(id_turns * reps)
-
         if not primary_texts and not empathy_texts:
             return None, 0
 

@@ -394,10 +394,8 @@ class InteractiveTerminalMind:
         spinner.start()
 
         stream_state = {"header_shown": False, "in_think": False, "in_ans": False, "think_chars": 0, "ans_chars": 0}
-        # Only engage 4-branch Deep Preplay on substantive reasoning/math turns (keep casual "hi"/"hello" fast & crisp!)
-        is_reasoning_turn = any(ch.isdigit() or ch in "+-*/^=" for ch in active_text) or len(active_text.strip()) >= 18
-        use_preplay = self.deep_thinking and (self.forced_talk_cell is None) and is_reasoning_turn
-        use_live_stream = (not use_preplay) and (not (not mem_hint and self.rag_enabled))
+        can_escalate_preplay = self.deep_thinking and (self.forced_talk_cell is None)
+        use_live_stream = (not can_escalate_preplay) and (not (not mem_hint and self.rag_enabled))
 
         def _print_header(meta_gen: Dict[str, object], cur_mem: str, via_fix: bool, n_fix: str) -> None:
             spinner.stop()
@@ -502,29 +500,49 @@ class InteractiveTerminalMind:
                 stream_state["ans_chars"] += len(chunk)
                 _stream_write(chunk, char_delay=0.016)
 
-        # Pass 1: Raw neural perception & self-denoising inside SOMA's Looped Cells (or 0-param Deep Preplay!)
-        if use_preplay:
-            gen = deliberate_with_preplay(
-                organism=self.organism,
-                image=img,
-                prompt=full_prompt,
-                tokenizer=self.tokenizer,
-                epoch="math" if any(ch.isdigit() or ch in "+-*/^=" for ch in active_text) else "language",
-                num_branches=4,
-                loops=self.loops,
-                allow_backtrack=True,
+        # Pass 1 (System 1 — fast biological reflex): run ONE neural forward pass first!
+        gen = self.organism.generate_with_reasoning(
+            image=img,
+            prompt=full_prompt,
+            tokenizer=self.tokenizer,
+            loops=self.loops,
+            forced_cell_idx=self.forced_talk_cell,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            stream_callback=_live_cb if use_live_stream else None,
+        )
+        # Biological ACC System-1 -> System-2 Escalation (ZERO hardcoded string/length/symbol rules!):
+        # Wake 4-branch Hippocampal Preplay ONLY when SOMA's OWN brain signals uncertainty (`verifier_prob` low,
+        # high Shannon logit entropy, empty answer) OR SOMA's OWN Sparse Router selected a non-language reasoning cell.
+        if can_escalate_preplay:
+            active_c = list(gen.get("active_cells") or [0])
+            primary_c = active_c[0] if active_c else 0
+            primary_spec = (
+                self.organism.cells[primary_c].specialty.lower()
+                if 0 <= primary_c < self.organism.num_cells
+                else "language"
             )
-        else:
-            gen = self.organism.generate_with_reasoning(
-                image=img,
-                prompt=full_prompt,
-                tokenizer=self.tokenizer,
-                loops=self.loops,
-                forced_cell_idx=self.forced_talk_cell,
-                temperature=self.temperature,
-                top_p=self.top_p,
-                stream_callback=_live_cb if use_live_stream else None,
+            primary_is_lang = any(tag in primary_spec for tag in ("language", "dialogue", "science_logic"))
+            ver_p = float(gen.get("verifier_prob", 0.5))
+            avg_t = gen.get("avg_adaptive_temp")
+            high_entropy = (avg_t is not None) and (float(avg_t) > 0.35)
+            need_system2 = (
+                (ver_p < 0.65)
+                or high_entropy
+                or (not str(gen.get("answer") or "").strip())
+                or (not primary_is_lang)
             )
+            if need_system2:
+                gen = deliberate_with_preplay(
+                    organism=self.organism,
+                    image=img,
+                    prompt=full_prompt,
+                    tokenizer=self.tokenizer,
+                    epoch="language" if primary_is_lang else "math",
+                    num_branches=4,
+                    loops=self.loops,
+                    allow_backtrack=True,
+                )
 
         # Pass 2 (Neural Self-RAG): if SOMA's own brain emitted `<THINK>fix: <clean></THINK>`,
         # ONLY accept it when it is a genuine typo rewrite (high char similarity) OR grounds a new ROM fact!
