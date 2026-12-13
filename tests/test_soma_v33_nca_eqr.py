@@ -381,3 +381,89 @@ def test_progressive_nca_evolve_and_language_8planet_be3(tmp_path: Path) -> None
     # Verify harvested checkpoint reloads cleanly with strict weights_only=True!
     reloaded, _, _ = load_organism_checkpoint(eco_dir, torch.device("cpu"), allow_migrate=False)
     assert reloaded.nca_tissue is not None and reloaded.nca_tissue.num_tissue_cells == 4
+
+
+def test_byte_ngram_repetition_penalty_preserves_english_and_kills_phrase_loops() -> None:
+    """Verify Exact Byte-Level N-Gram Loop Penalty:
+      1. Zero single-byte distortion on natural English ('e', ' ', 't', 'a' repeating 4-7x in 20 chars).
+      2. Strong negative penalty on exact repeated phrase continuation byte ('of calls of calls of call' -> 's').
+      3. Hard -inf ban on 4+ consecutive identical bytes ('vvv' -> 'v').
+    """
+    codec = RawByteCodec()
+    base_logits = torch.full((BYTE_VOCAB_SIZE,), 10.0)
+
+    # 1. Natural English sentence repeating 'e' (7x), 't' (5x), ' ' (4x) must suffer ZERO distortion!
+    en_ids = codec.encode_raw("the letter entered the street")
+    adj_en = EvoOrganism._apply_repetition_penalty(base_logits, en_ids, penalty=1.12)
+    for ch in (" ", "e", "t", "r", "a", "o", "s"):
+        tid = codec.encode_raw(ch)[0]
+        assert float(adj_en[tid].item()) == 10.0, f"Single byte '{ch}' was distorted in normal English: {adj_en[tid].item()}"
+
+    # 2. Exact phrase loop: "of calls of calls of call" -> continuing with 's' repeats a 9-byte phrase 2x -> hard banned!
+    loop_ids = codec.encode_raw("she saw of calls of calls of call")
+    adj_loop = EvoOrganism._apply_repetition_penalty(base_logits, loop_ids, penalty=1.12)
+    s_tid = codec.encode_raw("s")[0]
+    w_tid = codec.encode_raw("w")[0]
+    assert float(adj_loop[s_tid].item()) < 5.0, f"Looping continuation byte 's' was not penalized: {adj_loop[s_tid].item()}"
+    assert float(adj_loop[w_tid].item()) == 10.0, "Non-looping byte 'w' should remain untouched!"
+
+    # 3. 4 consecutive identical bytes banned
+    run_ids = codec.encode_raw("hello vvv")
+    adj_run = EvoOrganism._apply_repetition_penalty(base_logits, run_ids, penalty=1.12)
+    v_tid = codec.encode_raw("v")[0]
+    assert adj_run[v_tid].item() == float("-inf")
+
+
+def test_sft_resume_protects_pretrained_english_shell_and_damps_untrained_vision(tmp_path: Path) -> None:
+    """Verify Stage-1 -> Stage-2 SFT Handoff prevents catastrophic English forgetting:
+      - Cell 0 protected at 0.15x LR, shared reading/writing shell at 0.25x LR, NCA daughters at 1.0x LR.
+      - Legacy broca_loss disabled (0.0); GOD alignment detaches token_emb.weight.
+      - Untrained vision_encoder.norm.weight damped to ~0.15 on fresh Stage-1 handoff.
+      - Smooth 5% LR warmup ramps from Step 1 before cosine decay.
+    """
+    set_seed(99)
+    codec = RawByteCodec()
+    stage1_dir = tmp_path / "stage1_base"
+    org = _tiny_org(equilibrium_mode=False, use_nca_tissue=False, deltanet_loop_mode="none")
+    save_organism_checkpoint(org, stage1_dir, tokenizer=codec, backup=False)
+    (stage1_dir / "pretrain_metrics.jsonl").write_text('{"step": 100, "val_lm": 1.10}\n', encoding="utf-8")
+
+    loaded, _, tok = load_organism_checkpoint(stage1_dir, torch.device("cpu"), allow_migrate=False)
+    loaded.set_equilibrium_mode(True, step_emb_scale=1.0, eq_noise_std=0.08, async_fire_prob=0.80)
+    loaded.enable_nca_tissue(num_cells=2, max_tissue_cells=8)
+
+    universe = ScientificUniverse(image_size=32, data_mode="synthetic")
+    engine = CellularEvolutionEngine(
+        organism=loaded,
+        tokenizer=tok,
+        universe=universe,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "stage2_nca",
+        lr=6.0e-4,
+        mother_lr_scale=0.15,
+        shell_lr_scale=0.25,
+        resume_dir=stage1_dir,
+        enable_self_surgery=False,
+        seed=99,
+    )
+
+    assert engine.broca_loss_weight == 0.0, "Legacy broca_loss must be 0.0 on resume/NCA SFT!"
+    assert 0 in engine.protected_cells, "Mother Cell 0 must be protected from Step 1 on resume!"
+    v_norm_mean = float(loaded.vision_encoder.norm.weight.abs().mean().item())
+    assert v_norm_mean < 0.25, f"Untrained vision_encoder norm was not damped on Stage-1 handoff: {v_norm_mean}"
+
+    scales = engine._compute_group_lr_scales()
+    assert scales[id(loaded.cells[0].out_gate)] == 0.15
+    assert scales[id(loaded.token_emb.weight)] == 0.25
+    assert scales[id(loaded.hnet_router.bound_thresh)] == 0.25
+    assert scales.get(id(loaded.nca_tissue.d_w_gate), 1.0) == 1.0  # type: ignore[union-attr]
+
+    # Verify smooth LR warmup (Step 1 << Step 50 peak > Step 1000 end)
+    engine._apply_cosine_lr(1, 1000)
+    lr_s1 = max(pg["lr"] for pg in engine.optimizer.param_groups)
+    engine._apply_cosine_lr(50, 1000)
+    lr_peak = max(pg["lr"] for pg in engine.optimizer.param_groups)
+    engine._apply_cosine_lr(1000, 1000)
+    lr_end = max(pg["lr"] for pg in engine.optimizer.param_groups)
+    assert lr_s1 < lr_peak * 0.20, f"LR warmup missing at step 1: lr_s1={lr_s1}, lr_peak={lr_peak}"
+    assert lr_end < lr_peak * 0.25, f"Cosine decay missing at end: lr_end={lr_end}, lr_peak={lr_peak}"

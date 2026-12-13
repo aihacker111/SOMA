@@ -340,20 +340,33 @@ def cmd_evolve(args: argparse.Namespace) -> None:
 
     universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
 
+    is_resume_sft = (resume_dir is not None)
+    is_nca = organism.nca_tissue is not None
+    cfg_lr = float(evo_cfg.get("lr", 1.5e-3))
+    if getattr(args, "lr", None) is not None:
+        eff_lr = float(args.lr)
+    elif is_resume_sft:
+        eff_lr = min(cfg_lr, 6.0e-4)
+    else:
+        eff_lr = cfg_lr
+    eff_jepa_w = 0.10 if (is_resume_sft and is_nca) else float(evo_cfg.get("jepa_loss_weight", 0.35))
+    eff_halt_w = 0.0 if is_nca else float(evo_cfg.get("halt_kl_weight", 0.05))
+
     engine = CellularEvolutionEngine(
         organism=organism,
         tokenizer=tokenizer,
         universe=universe,
         runtime=runtime,
         run_dir=Path(args.run_dir),
-        lr=float(evo_cfg.get("lr", 1.5e-3)),
+        lr=eff_lr,
         mother_lr_scale=float(evo_cfg.get("mother_lr_scale", 0.15)),
+        shell_lr_scale=float(evo_cfg.get("shell_lr_scale", 0.25)),
         mutation_std=float(evo_cfg.get("mutation_std", 0.015)),
         tournament_candidates=args.tournament_candidates,
         tournament_eval_steps=int(evo_cfg.get("tournament_eval_steps", 6)),
-        jepa_loss_weight=float(evo_cfg.get("jepa_loss_weight", 0.35)),
+        jepa_loss_weight=eff_jepa_w,
         deep_supervision_weight=float(evo_cfg.get("deep_supervision_weight", 0.25)),
-        halt_kl_weight=float(evo_cfg.get("halt_kl_weight", 0.05)),
+        halt_kl_weight=eff_halt_w,
         load_balance_weight=float(evo_cfg.get("load_balance_weight", 0.02)),
         sleep_replay_steps=int(evo_cfg.get("sleep_replay_steps", 4)),
         enable_self_surgery=not args.no_self_surgery,
@@ -943,6 +956,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--grpo-group", type=int, default=4, help="Competing rollouts per GRPO task (default: 4)")
     p_evolve.add_argument("--steps-per-epoch", type=int, default=60)
     p_evolve.add_argument("--batch-size", type=int, default=32)
+    p_evolve.add_argument("--lr", type=float, default=None, help="Override peak evolution/SFT learning rate (default: 6e-4 for NCA SFT resume)")
     p_evolve.add_argument("--tournament-candidates", type=int, default=3)
     p_evolve.add_argument("--epochs", default="language,math", help="Comma-separated epochs (default: `language,math` for Language Mother + Super-Math Daughters)")
     p_evolve.add_argument("--native-lean", action="store_true")

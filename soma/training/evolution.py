@@ -79,6 +79,7 @@ class CellularEvolutionEngine:
         run_dir: Path,
         lr: float = 1.5e-3,
         mother_lr_scale: float = 0.15,
+        shell_lr_scale: float = 0.25,
         mutation_std: float = 0.015,
         tournament_candidates: int = 3,
         tournament_eval_steps: int = 6,
@@ -86,7 +87,7 @@ class CellularEvolutionEngine:
         deep_supervision_weight: float = 0.25,
         halt_kl_weight: float = 0.05,
         load_balance_weight: float = 0.02,
-        broca_loss_weight: float = 0.25,
+        broca_loss_weight: Optional[float] = None,
         vocal_loss_weight: float = 0.0,
         sleep_replay_steps: int = 4,
         enable_self_surgery: bool = True,
@@ -106,6 +107,7 @@ class CellularEvolutionEngine:
 
         self.base_lr = lr
         self.mother_lr_scale = mother_lr_scale
+        self.shell_lr_scale = shell_lr_scale
         self.mutation_std = mutation_std
         self.tournament_candidates = tournament_candidates
         self.tournament_eval_steps = tournament_eval_steps
@@ -113,7 +115,15 @@ class CellularEvolutionEngine:
         self.deep_supervision_weight = deep_supervision_weight
         self.halt_kl_weight = halt_kl_weight
         self.load_balance_weight = load_balance_weight
-        self.broca_loss_weight = broca_loss_weight
+        # Disable legacy broca_loss when resuming pretrained base or using NCA Tissue:
+        # `forward_broca_translate` bypasses Prelude+H-Net+Coda and corrupts Cell 0 + final_norm + token_emb!
+        # Living Utterance (`fsq_bus`) handles GOD language without touching Cell 0.
+        if broca_loss_weight is None:
+            self.broca_loss_weight = (
+                0.0 if (resume_dir is not None or getattr(organism, "nca_tissue", None) is not None) else 0.15
+            )
+        else:
+            self.broca_loss_weight = float(broca_loss_weight)
         self.vocal_loss_weight = vocal_loss_weight
         self.sleep_replay_steps = sleep_replay_steps
         self.enable_self_surgery = enable_self_surgery
@@ -160,13 +170,31 @@ class CellularEvolutionEngine:
                 self.history = [EvolutionEvent(**ev) for ev in json.loads(hist_p.read_text(encoding="utf-8"))]
             else:
                 self.history = []
-            # Only permanently protect Root Cell 0 on --resume (works for BOTH legacy colonies & NCA Tissue!)
-            has_multi = self.organism.num_cells > 1 or (
-                self.organism.nca_tissue is not None and self.organism.nca_tissue.num_tissue_cells > 1
+            # Protect Root Cell 0 immediately on --resume from Pretrain / NCA Tissue / Multi-cell!
+            is_fresh_pretrain_handoff = (
+                (resume_dir / "pretrain_metrics.jsonl").exists()
+                and not hist_p.exists()
+            )
+            has_multi = (
+                self.organism.num_cells > 1
+                or self.organism.nca_tissue is not None
+                or is_fresh_pretrain_handoff
             )
             self.protected_cells = {0} if has_multi else set()
             self.protected_until: Dict[int, int] = {}
             self.global_step = self.history[-1].step if self.history else 0
+            # Stage-1 -> Stage-2 Zero-Shock Vision Damping: Stage 1 pretrain is text-only (vision_encoder untrained).
+            # Damp vision LayerNorm scale (1.0 -> 0.15) so 16 random visual tokens don't drown out short prompts like "hi"!
+            if is_fresh_pretrain_handoff and hasattr(self.organism, "vision_encoder"):
+                with torch.no_grad():
+                    v_norm = getattr(self.organism.vision_encoder, "norm", None)
+                    if v_norm is not None and hasattr(v_norm, "weight") and v_norm.weight is not None:
+                        if float(v_norm.weight.abs().mean().item()) > 0.5:
+                            v_norm.weight.mul_(0.15)
+                    tv_norm = getattr(self.organism.target_vision_encoder, "norm", None)
+                    if tv_norm is not None and hasattr(tv_norm, "weight") and tv_norm.weight is not None:
+                        if float(tv_norm.weight.abs().mean().item()) > 0.5:
+                            tv_norm.weight.mul_(0.15)
         else:
             self.hippocampus = SharedHippocampus(max_memories=256)
             self.translator = CellularLanguageTranslator(vocab_size=self.organism.fsq_bus.vocab_size)
@@ -222,6 +250,13 @@ class CellularEvolutionEngine:
     def _compute_group_lr_scales(self) -> Dict[int, float]:
         protected = self._active_protected_cells()
         group_scales: Dict[int, float] = {}
+        # When resuming a pretrained base, protect the English reading/writing shell (0.25x LR) and
+        # Mother Cell 0 (0.15x LR) while letting newborn NCA Tissue daughters / adapters learn at full 1.0x LR!
+        if self.resume_dir is not None and self.shell_lr_scale < 1.0:
+            shell_prefixes = ("token_emb.", "engram_ram.", "prelude.", "hnet_router.", "coda.", "final_norm.")
+            for name, p in self.organism.named_parameters():
+                if any(name.startswith(pref) for pref in shell_prefixes):
+                    group_scales[id(p)] = float(self.shell_lr_scale)
         for idx, cell in enumerate(self.organism.cells):
             scale = self.mother_lr_scale if idx in protected else 1.0
             for p in cell.parameters():
@@ -263,8 +298,15 @@ class CellularEvolutionEngine:
         had_expired = any(self.global_step >= until for until in self.protected_until.values())
         if had_expired:
             self._sync_optimizer_preserve_state(lr_mult=1.0)
-        progress = min(1.0, max(0.0, step_in_epoch / max(total_steps, 1)))
-        mult = 0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * progress))
+        tot = max(total_steps, 1)
+        # Smooth 5% linear LR warmup (prevents cold AdamW/Muon buffers from shocking pretrained English weights!)
+        warmup = min(300, max(10, int(0.05 * tot))) if tot >= 40 else 0
+        if warmup > 0 and step_in_epoch <= warmup:
+            mult = 0.05 + 0.95 * (float(step_in_epoch) / float(warmup))
+        else:
+            decay_steps = max(1, tot - warmup)
+            progress = min(1.0, max(0.0, float(step_in_epoch - warmup) / float(decay_steps)))
+            mult = 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * progress))
         set_hybrid_muon_lr(self.optimizer, self.base_lr * mult)
 
     def _compute_losses(self, out, target_ids: torch.Tensor, label_smoothing: float = 0.0) -> Dict[str, torch.Tensor]:
@@ -425,7 +467,8 @@ class CellularEvolutionEngine:
         broca_loss_val = 0.0
         god_intel_val = 0.0
         vocal_loss_val = 0.0
-        lm_smooth = 0.05 if epoch == "language" else 0.0
+        # Keep label smoothing at 0.0 for byte-level LM: smoothing smears probability onto control/special tags!
+        lm_smooth = 0.0
         use_asym = self.asymmetric_colony and (self.organism.num_cells >= 2)
         with autocast_context(self.runtime):
             out = self.organism(
@@ -441,7 +484,7 @@ class CellularEvolutionEngine:
             total_loss = losses["total"]
 
             # Diachronic GOD-Contact Language Evolution (Proto -> Pidgin -> Creole -> English!)
-            # Uses STRICTLY prompt-only concept bytes (ZERO future answer leakage!)
+            # Uses STRICTLY prompt-only concept bytes AND detached `token_emb` so pretrained English is never skewed!
             god_lvl = float(getattr(self.organism.fsq_bus, "god_contact_level", torch.tensor(0.0)).item())
             if samples and out.bus_tokens is not None and god_lvl > 0.0 and hasattr(self.organism.fsq_bus, "compute_god_alignment_loss"):
                 c_ids_list = [
@@ -450,9 +493,9 @@ class CellularEvolutionEngine:
                 ]
                 c_ids_t = torch.tensor(c_ids_list, dtype=torch.long, device=self.runtime.device)
                 god_loss, god_intel_val = self.organism.fsq_bus.compute_god_alignment_loss(
-                    out.bus_tokens, c_ids_t, self.organism.token_emb.weight
+                    out.bus_tokens, c_ids_t, self.organism.token_emb.weight.detach()
                 )
-                total_loss = total_loss + (0.20 * god_lvl) * god_loss
+                total_loss = total_loss + (0.15 * god_lvl) * god_loss
 
             if samples and out.bus_tokens is not None and self.broca_loss_weight > 0.0:
                 tr_inp_list, tr_tgt_list = [], []

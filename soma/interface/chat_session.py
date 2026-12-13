@@ -530,6 +530,7 @@ class InteractiveTerminalMind:
             tokenizer=self.tokenizer,
             loops=self.loops,
             forced_cell_idx=self.forced_talk_cell,
+            include_broca=(self.organism.nca_tissue is None),
             temperature=self.temperature,
             top_p=self.top_p,
             stream_callback=_live_cb if use_live_stream else None,
@@ -616,9 +617,11 @@ class InteractiveTerminalMind:
         if not stream_state["header_shown"]:
             _print_header(gen, mem_hint, mem_via_self_fix, neural_fix)
             print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Statistical Decoder : {_ANSI_DIM}{stat_en}{_ANSI_RESET}")
-            print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Broca Neural Trans. : \"{_ANSI_DIM}{gen.get('broca_translation') or '(warming up)'}{_ANSI_RESET}\"")
-            sys.stdout.write(f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_DIM}{_ANSI_ITALIC}Thinking            : ")
-            _stream_write(think_txt or "(warming up)", char_delay=0.010, suffix_ansi=f"{_ANSI_RESET}\n")
+            if gen.get("broca_translation"):
+                print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Broca Neural Trans. : \"{_ANSI_DIM}{gen.get('broca_translation')}{_ANSI_RESET}\"")
+            if think_txt:
+                sys.stdout.write(f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_DIM}{_ANSI_ITALIC}Thinking            : ")
+                _stream_write(think_txt, char_delay=0.010, suffix_ansi=f"{_ANSI_RESET}\n")
             sys.stdout.write(f"{_ANSI_GREEN}└─ SOMA Says        : {_ANSI_RESET}")
             _stream_write(
                 ans or "(still learning to speak — use /teach <think> | <answer>)",
@@ -640,7 +643,9 @@ class InteractiveTerminalMind:
                 )
             avg_t = gen.get("avg_adaptive_temp")
             t_note = f" | Auto-Temp={avg_t:.2f}" if isinstance(avg_t, float) else ""
-            print(f"   {_ANSI_DIM}[Broca Gloss: \"{gen.get('broca_translation') or '(warming up)'}\" | {stat_en}{t_note}]{_ANSI_RESET}\n")
+            b_gloss = str(gen.get("broca_translation") or "").strip()
+            b_part = f"Broca Gloss: \"{b_gloss}\" | " if b_gloss else ""
+            print(f"   {_ANSI_DIM}[{b_part}{stat_en}{t_note}]{_ANSI_RESET}\n")
 
         if ans:
             self.recent_turns.append((user_text[:60], ans[:80]))

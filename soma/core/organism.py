@@ -1905,25 +1905,51 @@ class EvoOrganism(nn.Module):
         if not recent_tokens:
             return adjusted
 
-        # Gentle byte-friendly window (bytes naturally repeat letters like 'e','t',' ', so avoid crushing valid English!)
-        window = recent_tokens[-20:]
+        # Ban 4+ identical consecutive bytes/tokens (allows valid 'll', 'oo', '1000' while killing 'vvvvvv'!)
+        if len(recent_tokens) >= 3 and recent_tokens[-1] == recent_tokens[-2] == recent_tokens[-3]:
+            tok = recent_tokens[-1]
+            if 0 <= tok < adjusted.shape[0]:
+                adjusted[tok] = float("-inf")
+
+        if adjusted.shape[0] <= 512:
+            # EXACT Byte-Level Multi-Character N-Gram Loop Penalty (ZERO single-byte penalty!):
+            # Normal English repeats ' ', 'e', 't', 'a', 'o', 'i', 'n' 3-6x in 20 bytes; penalizing single-byte
+            # frequency destroys grammar and forces rare consonant word-salad. Instead, detect EXACT repeated
+            # multi-byte suffixes (n = 5, 8, 12, 16) and penalize ONLY the exact continuation byte that loops!
+            window = recent_tokens[-96:]
+            w_len = len(window)
+            if w_len >= 6 and penalty > 1.0:
+                pen_scale = max(0.5, min(2.0, (penalty - 1.0) / 0.12))
+                for n, base_pen in ((16, 6.0), (12, 3.8), (8, 2.2), (5, 1.2)):
+                    if w_len <= n:
+                        continue
+                    suf = window[-n:]
+                    match_counts: Dict[int, int] = {}
+                    for i in range(0, w_len - n):
+                        if window[i : i + n] == suf:
+                            nxt = window[i + n]
+                            match_counts[nxt] = match_counts.get(nxt, 0) + 1
+                    for nxt, m_cnt in match_counts.items():
+                        if 0 <= nxt < adjusted.shape[0]:
+                            if n >= 8 and m_cnt >= 2:
+                                adjusted[nxt] = float("-inf")
+                            else:
+                                adjusted[nxt] = adjusted[nxt] - (base_pen * pen_scale * min(m_cnt, 3))
+            return adjusted
+
+        # Legacy BPE token-level repetition penalty (vocab > 512 where tokens are whole words/subwords)
+        window = recent_tokens[-24:]
         counts: Dict[int, int] = {}
         for tok in window:
             counts[tok] = counts.get(tok, 0) + 1
         for tok, cnt in counts.items():
-            if 0 <= tok < adjusted.shape[0] and cnt >= 3:
-                eff_cnt = min(cnt - 2, 4)
+            if 0 <= tok < adjusted.shape[0] and cnt >= 2:
+                eff_cnt = min(cnt - 1, 4)
                 if adjusted[tok] > 0:
                     adjusted[tok] = adjusted[tok] / (penalty ** eff_cnt)
                 else:
                     adjusted[tok] = adjusted[tok] * (penalty ** eff_cnt)
                 adjusted[tok] = adjusted[tok] - 0.08 * eff_cnt
-
-        # Ban 4+ identical consecutive bytes/tokens (allows valid 'll', 'oo', '1000' while killing runaway loops!)
-        if len(recent_tokens) >= 3 and recent_tokens[-1] == recent_tokens[-2] == recent_tokens[-3]:
-            tok = recent_tokens[-1]
-            if 0 <= tok < adjusted.shape[0]:
-                adjusted[tok] = float("-inf")
         return adjusted
 
     @torch.no_grad()

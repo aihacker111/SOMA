@@ -211,7 +211,7 @@ PYTORCH_ALLOC_CONF=expandable_segments:True \
 python main.py evolve \
   --resume runs/soma_v31_base --run-dir runs/soma_v33_lang_nca \
   --device cuda:1 --amp --data-mode real --data-dir data \
-  --epochs language --steps-per-epoch 6000 --batch-size 48 \
+  --epochs language --steps-per-epoch 6000 --batch-size 48 --lr 6e-4 \
   --bptt-loops 8 --train-latent-steps 2 \
   --equilibrium --nca-tissue --tissue-cells 8 --max-tissue-cells 8 \
   --dashboard-host 127.0.0.1 --dashboard-port 28899
