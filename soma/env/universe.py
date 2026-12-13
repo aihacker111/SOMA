@@ -480,23 +480,25 @@ class ScientificUniverse:
         tokenizer: SymbolTokenizer,
         max_seq_len: int,
         rng: random.Random,
+        latent_steps: int = 0,
     ) -> Dict[str, object]:
         samples = [self.sample_one(epoch, rng) for _ in range(batch_size)]
         images = torch.stack([s.image for s in samples], dim=0)
         next_images = torch.stack([s.next_image for s in samples], dim=0)
 
-        # Dynamic batch padding: pad ONLY to longest real sequence in this batch (rounded up to multiple of 8,
-        # capped at max_seq_len) instead of hard-padding every batch to 512 -> 3-4x faster evolution!
+        # Dynamic batch padding + optional strictly-causal COCONUT <LATENT> slots right after prompt (+0 params!)
+        lat_prefix = "<LATENT>" * max(0, min(int(latent_steps), 4))
         raw_fulls: List[List[int]] = []
         raw_prompt_lens: List[int] = []
         max_real_len = 16
         pad_id = tokenizer.PAD_ID
         for s in samples:
-            full_all = tokenizer.encode(s.prompt + s.full_target, max_len=max_seq_len, add_bos=True, add_eos=True)
+            eff_prompt = s.prompt + lat_prefix
+            full_all = tokenizer.encode(eff_prompt + s.full_target, max_len=max_seq_len, add_bos=True, add_eos=True)
             real_len = len(full_all)
             while real_len > 2 and full_all[real_len - 1] == pad_id:
                 real_len -= 1
-            prompt_only = tokenizer.encode(s.prompt, max_len=max_seq_len, add_bos=True, add_eos=False)
+            prompt_only = tokenizer.encode(eff_prompt, max_len=max_seq_len, add_bos=True, add_eos=False)
             prompt_len = sum(1 for tok in prompt_only if tok != pad_id)
             raw_fulls.append(full_all)
             raw_prompt_lens.append(prompt_len)

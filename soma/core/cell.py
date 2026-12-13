@@ -64,8 +64,11 @@ class SwiGLU(nn.Module):
         self.w_up = nn.Linear(d_model, hidden_dim, bias=False)
         self.w_down = nn.Linear(hidden_dim, d_model, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+    def forward(self, x: torch.Tensor, neuron_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        h = F.silu(self.w_gate(x)) * self.w_up(x)
+        if neuron_mask is not None:
+            h = h * neuron_mask.view(1, 1, -1).to(h.dtype)
+        return self.w_down(h)
 
 
 class LoopedTransformerBlock(nn.Module):
@@ -130,6 +133,8 @@ class LoopedTransformerBlock(nn.Module):
         decay_bias: Optional[torch.Tensor] = None,
         return_state: bool = False,
         run_deltanet: Optional[bool] = None,
+        mem_mix_bias: Optional[torch.Tensor] = None,
+        swiglu_mask: Optional[torch.Tensor] = None,
     ):
         bsz, seqlen, dim = x.shape
         h = self.norm1(x)
@@ -173,14 +178,15 @@ class LoopedTransformerBlock(nn.Module):
                 init_state=delta_state,
                 chunk_size=self.delta_chunk_size,
             )
-            mix = torch.sigmoid(self.mem_mix_gate).view(1, self.n_heads, 1, 1).to(attn_local.dtype)
+            mix_logits = self.mem_mix_gate if mem_mix_bias is None else (self.mem_mix_gate + mem_mix_bias.to(self.mem_mix_gate.dtype))
+            mix = torch.sigmoid(mix_logits).view(1, self.n_heads, 1, 1).to(attn_local.dtype)
             attn_out = (1.0 - mix) * attn_local + mix * attn_mem
         else:
             attn_out = attn_local
 
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seqlen, dim)
         x = x + residual_scale * self.proj(attn_out)
-        x = x + residual_scale * self.ffn(self.norm2(x))
+        x = x + residual_scale * self.ffn(self.norm2(x), neuron_mask=swiglu_mask)
         if return_state:
             return x, next_state
         return x
@@ -359,6 +365,13 @@ class LoopedCell(nn.Module):
         self.register_buffer("lp_ema", torch.tensor(0.0))
         self.register_buffer("surprisal_ema", torch.tensor(1.0))
 
+        # SOMA v3.0 Evolutionary Morphological + Temperament DNA & ATP Reserve (0 extra trainable params!)
+        # temperament_dna = [curiosity, empowerment, precision, skepticism]
+        self.register_buffer("temperament_dna", torch.tensor([0.55, 0.55, 0.55, 0.45], dtype=torch.float32))
+        self.register_buffer("atp_energy", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("mem_mix_bias", torch.zeros(self.n_heads, dtype=torch.float32))
+        self.register_buffer("swiglu_plasticity_mask", torch.ones(mlp_hidden, dtype=torch.float32))
+
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
@@ -482,6 +495,8 @@ class LoopedCell(nn.Module):
                     decay_bias=self.decay_gene,
                     return_state=True,
                     run_deltanet=True,
+                    mem_mix_bias=self.mem_mix_bias,
+                    swiglu_mask=self.swiglu_plasticity_mask,
                 )
                 assert next_states is not None
                 next_states.append(st_out)
@@ -496,6 +511,8 @@ class LoopedCell(nn.Module):
                     decay_bias=self.decay_gene,
                     return_state=False,
                     run_deltanet=run_deltanet,
+                    mem_mix_bias=self.mem_mix_bias,
+                    swiglu_mask=self.swiglu_plasticity_mask,
                 )
 
         delta_h = self.loop_norm(h_blk) - h_in

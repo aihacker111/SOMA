@@ -28,6 +28,7 @@ from soma.core.cell import LoopedCell
 from soma.core.checkpoint import save_organism_checkpoint
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.empowerment import VariationalEmpowermentOrgan
+from soma.core.genome import CellMetabolism, mutate_cell_genome
 from soma.core.organism import EvoOrganism
 from soma.core.surgeon import (
     SURGERY_ACTIONS,
@@ -41,7 +42,7 @@ from soma.core.surgeon import (
     snapshot_organism_cells,
 )
 from soma.core.tokenizer import SymbolTokenizer
-from soma.env.sandbox import SymbolicLibrary, verify_in_sandbox
+from soma.env.sandbox import SymbolicLibrary, evaluate_process_steps, verify_in_sandbox
 from soma.env.universe import ScientificUniverse
 from soma.memory.hippocampus import SharedHippocampus
 from soma.memory.mini_rag import MiniRAGTruthStore
@@ -167,6 +168,9 @@ class CellularEvolutionEngine:
         enable_self_surgery: bool = True,
         use_native_lean: bool = False,
         resume_dir: Optional[Path] = None,
+        eco_selection: bool = False,
+        asymmetric_colony: bool = True,
+        variable_loops: bool = True,
         seed: int = 42,
     ) -> None:
         self.organism = organism.to(runtime.device)
@@ -190,6 +194,10 @@ class CellularEvolutionEngine:
         self.sleep_replay_steps = sleep_replay_steps
         self.enable_self_surgery = enable_self_surgery
         self.use_native_lean = use_native_lean
+        self.eco_selection = bool(eco_selection)
+        self.asymmetric_colony = bool(asymmetric_colony)
+        self.variable_loops = bool(variable_loops)
+        self.metabolism = CellMetabolism()
         self.rng = random.Random(seed)
 
         self.resume_dir = resume_dir
@@ -236,9 +244,10 @@ class CellularEvolutionEngine:
         self.mother_protect_duration: int = 250  # Temporary protection for non-root mother cells (expires automatically!)
 
         self.lang_log_path = self.run_dir / "emergent_language.jsonl"
+        self.chronicle_log_path = self.run_dir / "language_chronicle.jsonl"
         self.metrics_log_path = self.run_dir / "metrics.jsonl"
         if resume_dir is None or resume_dir.resolve() != self.run_dir.resolve():
-            for p in (self.lang_log_path, self.metrics_log_path):
+            for p in (self.lang_log_path, self.chronicle_log_path, self.metrics_log_path):
                 if p.exists():
                     p.unlink()
 
@@ -378,9 +387,13 @@ class CellularEvolutionEngine:
         social_emp = out.social_emp_loss if getattr(out, "social_emp_loss", None) is not None else torch.zeros_like(lm_loss)
         mem_emp = out.mem_emp_loss if getattr(out, "mem_emp_loss", None) is not None else torch.zeros_like(lm_loss)
 
+        # Monotonic Depth Loss (+0 params): deeper recurrent loops MUST strictly improve over mid loops!
+        mono_depth_loss = F.relu(lm_loss - mid_lm_loss.detach() + 0.01)
+
         total = (
             lm_loss
             + self.deep_supervision_weight * mid_lm_loss
+            + 0.06 * mono_depth_loss
             + 0.12 * mtp_loss
             + self.jepa_loss_weight * jepa_loss
             + self.halt_kl_weight * out.halt_kl_loss
@@ -401,6 +414,16 @@ class CellularEvolutionEngine:
             "lb": out.load_balance_loss,
         }
 
+    @staticmethod
+    def _strip_prompt_tags(prompt_text: str) -> str:
+        """Extract clean prompt concept text (NEVER touches response/answer!) for GOD-contact grounding."""
+        import re
+
+        txt = re.sub(r"<MEM>.*?</MEM>", "", prompt_text, flags=re.DOTALL)
+        txt = re.sub(r"<[A-Z_/]+>", "", txt)
+        txt = txt.replace("|", " ").strip()
+        return " ".join(txt.split())[:40]
+
     def train_step(self, epoch: str, batch_size: int, loops: Optional[int] = None) -> Dict[str, object]:
         self.organism.train()
         batch = self.universe.sample_batch(
@@ -409,6 +432,7 @@ class CellularEvolutionEngine:
             tokenizer=self.tokenizer,
             max_seq_len=self.organism.max_seq_len,
             rng=self.rng,
+            latent_steps=int(getattr(self.organism, "train_latent_steps", 0)),
         )
         images = batch["images"].to(self.runtime.device)
         next_images = batch["next_images"].to(self.runtime.device)
@@ -417,14 +441,43 @@ class CellularEvolutionEngine:
         prompt_lens = batch["prompt_lens"].to(self.runtime.device)
         samples = batch["samples"]
 
+        # Variable-Loop Recurrence (+0 params): train across varying depths so inference loop scaling truly works!
+        eff_loops = loops if loops is not None else self.organism.default_loops
+        step_loops = eff_loops
+        if self.variable_loops and eff_loops >= 8 and self.rng.random() < 0.30:
+            step_loops = self.rng.randint(max(4, eff_loops // 2), eff_loops)
+
         self.optimizer.zero_grad(set_to_none=True)
         broca_loss_val = 0.0
+        god_intel_val = 0.0
         vocal_loss_val = 0.0
         lm_smooth = 0.05 if epoch == "language" else 0.0
+        use_asym = self.asymmetric_colony and (self.organism.num_cells >= 2)
         with autocast_context(self.runtime):
-            out = self.organism(images, input_ids, next_images=next_images, loops=loops, prompt_lens=prompt_lens)
+            out = self.organism(
+                images,
+                input_ids,
+                next_images=next_images,
+                loops=step_loops,
+                prompt_lens=prompt_lens,
+                asymmetric_colony=use_asym,
+            )
             losses = self._compute_losses(out, target_ids, label_smoothing=lm_smooth)
             total_loss = losses["total"]
+
+            # Diachronic GOD-Contact Language Evolution (Proto -> Pidgin -> Creole -> English!)
+            # Uses STRICTLY prompt-only concept bytes (ZERO future answer leakage!)
+            god_lvl = float(getattr(self.organism.fsq_bus, "god_contact_level", torch.tensor(0.0)).item())
+            if out.bus_tokens is not None and god_lvl > 0.0 and hasattr(self.organism.fsq_bus, "compute_god_alignment_loss"):
+                c_ids_list = [
+                    self.tokenizer.encode(self._strip_prompt_tags(s.prompt) or s.epoch, max_len=28, add_bos=True, add_eos=True)
+                    for s in samples
+                ]
+                c_ids_t = torch.tensor(c_ids_list, dtype=torch.long, device=self.runtime.device)
+                god_loss, god_intel_val = self.organism.fsq_bus.compute_god_alignment_loss(
+                    out.bus_tokens, c_ids_t, self.organism.token_emb.weight
+                )
+                total_loss = total_loss + (0.20 * god_lvl) * god_loss
 
             if out.bus_tokens is not None and self.broca_loss_weight > 0.0:
                 tr_inp_list, tr_tgt_list = [], []
@@ -435,7 +488,7 @@ class CellularEvolutionEngine:
                     tr_tgt_list.append([-100 if (pos == 0 or tok == self.tokenizer.PAD_ID) else tok for pos, tok in enumerate(full_tr[1:])])
                 tr_inp = torch.tensor(tr_inp_list, dtype=torch.long, device=self.runtime.device)
                 tr_tgt = torch.tensor(tr_tgt_list, dtype=torch.long, device=self.runtime.device)
-                broca_logits = self.organism.forward_broca_translate(out.bus_tokens.detach(), tr_inp, loops=min(3, loops or self.organism.default_loops))
+                broca_logits = self.organism.forward_broca_translate(out.bus_tokens.detach(), tr_inp, loops=min(3, eff_loops))
                 broca_loss = F.cross_entropy(broca_logits.reshape(-1, broca_logits.size(-1)), tr_tgt.reshape(-1), ignore_index=-100)
                 total_loss = total_loss + self.broca_loss_weight * broca_loss
                 broca_loss_val = float(broca_loss.item())
@@ -544,6 +597,49 @@ class CellularEvolutionEngine:
                 print(f"  >>> [Lexical Mitosis] Cells {birth_ev}!", flush=True)
                 self.organism.fsq_bus.last_invented_event = None
 
+        # Biological ATP Energy Metabolism step (drives natural-selection Mitosis & Apoptosis!)
+        atp_levels = self.metabolism.step_metabolism(
+            cells=self.organism.cells,
+            active_indices=out.active_cell_indices,
+            lm_loss=float(losses["lm"].item()),
+            lp_val=lp_val,
+            emp_mi=emp_mi_val,
+            eff_loops=out.effective_loops,
+        )
+
+        # Log periodic Diachronic Language Chronicle + Counterfactual Causal Bus KL
+        causal_kl_val = 0.0
+        if self.global_step % 25 == 0 and out.bus_tokens is not None and hasattr(self.organism.fsq_bus, "decode_living_utterance"):
+            living_utt = self.organism.fsq_bus.decode_living_utterance(
+                out.bus_tokens.detach(), self.organism.token_emb.weight, self.tokenizer
+            )
+            if self.organism.num_cells >= 2:
+                causal_kl_val = self.organism.measure_causal_bus_kl(
+                    images[: min(4, images.shape[0])],
+                    input_ids[: min(4, input_ids.shape[0])],
+                    prompt_lens=prompt_lens[: min(4, prompt_lens.shape[0])],
+                    loops=min(6, eff_loops),
+                    asymmetric_colony=self.asymmetric_colony,
+                )
+            with self.chronicle_log_path.open("a", encoding="utf-8") as cf:
+                cf.write(
+                    json.dumps(
+                        {
+                            "step": self.global_step,
+                            "epoch": epoch,
+                            "stage": getattr(self.organism.fsq_bus, "language_stage", "proto"),
+                            "god_contact": round(god_lvl, 3),
+                            "intelligibility": round(god_intel_val, 4),
+                            "causal_bus_kl": causal_kl_val,
+                            "living_utterance": living_utt,
+                            "concept_prompt": self._strip_prompt_tags(samples[0].prompt) if samples else "",
+                            "active_cells": out.active_cell_indices,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
         row_metrics = {
             "step": self.global_step,
             "epoch": epoch,
@@ -555,6 +651,10 @@ class CellularEvolutionEngine:
             "jepa_loss": round(jepa_val, 4),
             "learning_progress": round(lp_val, 4),
             "emp_mi": round(emp_mi_val, 4),
+            "god_intelligibility": round(god_intel_val, 4),
+            "language_stage": getattr(self.organism.fsq_bus, "language_stage", "proto"),
+            "causal_bus_kl": causal_kl_val,
+            "atp": atp_levels,
             "hnet_ratio": round(float(getattr(out, "compression_ratio", 1.0)), 2),
             "hnet_overflow_pct": round(float(getattr(out, "overflow_pct", 0.0)), 4),
             "colony_share": round(float(getattr(out, "colony_primary_share", 1.0)), 3),
@@ -717,6 +817,8 @@ class CellularEvolutionEngine:
             daughter.usage_ema.zero_()
             if hasattr(daughter, "update_jepa_shadow"):
                 daughter.update_jepa_shadow(tau=0.0)  # Sync shadow to fresh daughter baseline
+        # SOMA v3.0 Darwinian Morphological + Temperament DNA Mutation (+0 trainable params!)
+        mutate_cell_genome(daughter, rng_std=0.15, generation=daughter.generation)
         return daughter.to(self.runtime.device)
 
     def _select_mother_cell(self) -> int:
@@ -1345,12 +1447,13 @@ class CellularEvolutionEngine:
                     thinking_text=str(gen["thinking"]),
                 )
                 has_fmt = bool(str(gen["thinking"]).strip() and str(gen["answer"]).strip())
+                proc = evaluate_process_steps(str(gen["thinking"]), str(gen["answer"]), epoch=epoch)
                 tool_emp = VariationalEmpowermentOrgan.tool_empowerment_score(
-                    str(gen["thinking"]), str(gen["answer"]), vr.note, vr.passed
+                    str(gen["thinking"]), str(gen["answer"]), vr.note, vr.passed, epoch=epoch
                 )
                 group_max_tool_emp = max(group_max_tool_emp, tool_emp)
-                # Bounded arXiv:1703.01732 LP + Tool Empowerment bonus strictly <= 0.20 (NEVER overrides real 1.0 pass!)
-                intrinsic_bonus = min(0.20, 0.08 * lp_norm + 0.12 * tool_emp) if (not vr.passed) else 0.0
+                # Bounded Dopamine TD Process Reward + LP bonus strictly <= 0.30 (NEVER overrides a real 1.0 pass!)
+                intrinsic_bonus = min(0.30, 0.70 * float(proc["process_reward"]) + 0.05 * lp_norm) if (not vr.passed) else 0.0
                 rew = float(vr.mdl_score) + (0.04 if has_fmt else 0.0) + intrinsic_bonus
                 if float(vr.mdl_score) > group_max_score:
                     group_max_score = float(vr.mdl_score)
@@ -1394,6 +1497,9 @@ class CellularEvolutionEngine:
             std_r = float(rew_t.std(unbiased=False).item())
             if has_verifiable_signal and std_r >= 1e-4:
                 adv = ((rew_t - rew_t.mean()) / (std_r + 1e-4)).clamp(-3.0, 3.0)
+                # Audit safety: on all-fail cold-start groups, damp advantage 0.25x so wrong final answers are never over-reinforced!
+                if group_passed == 0:
+                    adv = adv * 0.25
                 max_l = max(len(s) for s in rollout_seqs)
                 if max_l > len(p_ids) + 1:
                     padded = [s + [pad_id] * (max_l - len(s)) for s in rollout_seqs]
@@ -1471,7 +1577,7 @@ class CellularEvolutionEngine:
     ) -> None:
         print(f"\n[SOMA v1.0] Starting evolution on {self.runtime.description} | data_mode={self.universe.data_mode.upper()}")
         if self.universe.real_hub is not None and self.universe.real_hub.has_any():
-            print(f"[SOMA v0.9] Real datasets loaded: {self.universe.real_hub.summary()}")
+            print(f"[SOMA v3.0] Real datasets loaded: {self.universe.real_hub.summary()}")
         stats = self.organism.parameter_breakdown()
         goal_cells = min(max(int(target_cells), 0), self.organism.max_cells)
         total_planned_steps = max(1, len(epochs) * steps_per_epoch)
@@ -1485,10 +1591,10 @@ class CellularEvolutionEngine:
             scheduled_mitosis_steps = [max(1, int(round((k + 0.5) * stride))) for k in range(needed)]
 
         print(
-            f"[SOMA v1.0] Start state: {stats['num_cells']} cell(s) -> target={goal_cells or self.organism.max_cells} cell(s) | "
+            f"[SOMA v3.0] Start state: {stats['num_cells']} cell(s) -> target={goal_cells or self.organism.max_cells} cell(s) | "
             f"{stats['organism_total']:,} params (hard cap: 5,000,000) | "
             f"Engram RAM={stats['engram_ram']:,} | Mini-RAG ROM={len(self.rom_rag)} facts | "
-            f"Hippocampus={len(self.hippocampus)}\n"
+            f"Hippocampus={len(self.hippocampus)} | EcoSelection={'ON' if self.eco_selection else 'OFF'} | AsymColony={'ON' if self.asymmetric_colony else 'OFF'}\n"
         )
 
         cum_step = 0
@@ -1521,6 +1627,13 @@ class CellularEvolutionEngine:
             for step in range(1, steps_per_epoch + 1):
                 cum_step += 1
                 self._apply_cosine_lr(step, steps_per_epoch)
+                # Diachronic GOD-Contact Ramp: first 15% pure primordial Proto-Language (0.0) -> smoothly ramps to 1.0!
+                if hasattr(self.organism.fsq_bus, "set_god_contact"):
+                    cur_frac = cum_step / float(total_planned_steps)
+                    god_lvl = max(0.0, min(1.0, (cur_frac - 0.15) / 0.75))
+                    # Never lower existing GOD contact when resuming a mature organism
+                    prev_lvl = float(self.organism.fsq_bus.god_contact_level.item())
+                    self.organism.fsq_bus.set_god_contact(max(prev_lvl, god_lvl))
                 # Continual Interleaved Replay (33% on previous epochs):
                 # Prevents Catastrophic Forgetting of English chat during math/proof/cs epochs AND
                 # trains the Sparse Router to truly discriminate (<LANG> -> Cell 0/1 vs <MATH> -> Cell 2)!
@@ -1555,8 +1668,57 @@ class CellularEvolutionEngine:
                         flush=True,
                     )
 
+                # Natural-Selection ATP Economy (`--eco-selection`): high ATP -> organic Mitosis; ATP <= 0.15 -> Apoptosis!
+                if self.eco_selection and not scheduled_mitosis_steps:
+                    eco_mother = self.metabolism.check_mitosis_candidate(
+                        self.organism.cells, self.global_step, self.organism.max_cells
+                    )
+                    if eco_mother is not None:
+                        ep_bar.clear()
+                        self.metabolism.last_eco_event_step = self.global_step
+                        self.organism.cells[eco_mother].atp_energy.mul_(0.55)  # Division spends mother's ATP reserve!
+                        ev = self.run_mitosis_tournament(target_epoch=epoch, batch_size=batch_size, loops=loops)
+                        print(
+                            f"  >>> [ATP MITOSIS] High-ATP Cell {eco_mother} divided -> Child Cell {ev.child_cell} ({ev.specialty}) | "
+                            f"Params={ev.total_params:,}",
+                            flush=True,
+                        )
+                    else:
+                        eco_victim = self.metabolism.check_apoptosis_victim(self.organism.cells, self.global_step)
+                        if eco_victim is not None and self.organism.num_cells > 1:
+                            ep_bar.clear()
+                            self.metabolism.last_eco_event_step = self.global_step
+                            dead_spec = self.organism.cells[eco_victim].specialty
+                            old_n = self.organism.num_cells
+                            del self.organism.cells[eco_victim]
+                            # Keep router head slots & protection indices aligned after deleting eco_victim!
+                            with torch.no_grad():
+                                r_out = self.organism.router[-1]
+                                if isinstance(r_out, nn.Linear) and eco_victim < old_n - 1:
+                                    for j in range(eco_victim, old_n - 1):
+                                        r_out.weight.data[j].copy_(r_out.weight.data[j + 1])
+                                        if r_out.bias is not None:
+                                            r_out.bias.data[j] = r_out.bias.data[j + 1]
+                            self.protected_cells = {
+                                (cid - 1 if cid > eco_victim else cid)
+                                for cid in self.protected_cells
+                                if cid != eco_victim
+                            }
+                            self.protected_until = {
+                                (cid - 1 if cid > eco_victim else cid): step_u
+                                for cid, step_u in self.protected_until.items()
+                                if cid != eco_victim
+                            }
+                            self._sync_optimizer_preserve_state(lr_mult=1.0)
+                            print(
+                                f"  >>> [ATP APOPTOSIS] Starved Cell {eco_victim} ({dead_spec}) died naturally | "
+                                f"Remaining cells={self.organism.num_cells}",
+                                flush=True,
+                            )
+
                 if (
                     not scheduled_mitosis_steps
+                    and not self.eco_selection
                     and not plateau_triggered
                     and step >= max(20, steps_per_epoch // 2)
                     and len(recent_losses) >= 12

@@ -16,8 +16,18 @@ from .emergent_bus import EmergentLanguageBus
 from .empowerment import VariationalEmpowermentOrgan
 from .engram import EngramConditionalMemory
 from .fsq_bus import FSQCommunicationBus
+from .genome import (
+    CellMetabolism,
+    CellVitalitySnapshot,
+    EpigeneticPlasmidBank,
+    MitochondrialPlasmid,
+    describe_temperament,
+    extract_mitochondrial_plasmid,
+    mutate_cell_genome,
+)
 from .hnet_sensory import ChunkingPack, HNetByteRouter
 from .organism import EvoOrganism, OrganismForwardOutput, TextPretrainOutput
+from .preplay import deliberate_with_preplay
 from .surgeon import (
     SURGERY_ACTIONS,
     MetaSurgeonPolicy,
@@ -37,10 +47,13 @@ __all__ = [
     "BYTE_OFFSET",
     "BYTE_SPECIAL_TOKENS",
     "BYTE_VOCAB_SIZE",
+    "CellMetabolism",
     "CellOutput",
+    "CellVitalitySnapshot",
     "ChunkingPack",
     "EmergentLanguageBus",
     "EngramConditionalMemory",
+    "EpigeneticPlasmidBank",
     "EvoBPETokenizer",
     "EvoOrganism",
     "FSQCommunicationBus",
@@ -49,6 +62,7 @@ __all__ = [
     "LoopedCell",
     "LoopedTransformerBlock",
     "MetaSurgeonPolicy",
+    "MitochondrialPlasmid",
     "OrganismForwardOutput",
     "RMSNorm",
     "RawByteCodec",
@@ -61,11 +75,15 @@ __all__ = [
     "autocast_context",
     "build_checkpoint_payload",
     "build_organism_config",
+    "deliberate_with_preplay",
+    "describe_temperament",
+    "extract_mitochondrial_plasmid",
     "gated_deltanet_chunkwise",
     "gated_deltanet_step_exact",
     "load_any_tokenizer",
     "load_checkpoint_dict",
     "load_organism_checkpoint",
+    "mutate_cell_genome",
     "resolve_device",
     "save_organism_checkpoint",
     "set_seed",

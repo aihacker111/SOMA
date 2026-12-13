@@ -21,7 +21,8 @@ model:
   use_deltanet: true
   deltanet_loop_mode: "ends"  # Runs DeltaNet in Prelude + Coda + first/last cell loop (O(1) streaming, ~85% fewer WY solves)
   hnet_target_ratio: 4.0
-  bus_max_radicals: 8         # Sweet-spot 8^4 = 4,096 core self-drawn glyphs x unbounded utterance length
+  bus_max_radicals: 8         # Sweet-spot 8^4 = 4,096 core self-drawn glyphs x unbounded utterance length + living byte head
+  train_latent_steps: 2       # Strictly-causal COCONUT <LATENT> slots right after prompt (+0 extra params!)
   image_size: 32
   image_channels: 3
   default_loops: 16

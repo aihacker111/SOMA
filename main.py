@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI entrypoint for SOMA v2.0 (Tokenizer-Free Living Organism | <=5M | DeltaNet + Spores | Muon | Benchmarks)."""
+"""CLI entrypoint for SOMA v3.0 (Biological Evolution | Diachronic GOD Language | 0-Param Deep Thinking | Endosymbiosis)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import argparse
 import json
 import random
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import torch
 
@@ -17,6 +17,7 @@ from soma.core import (
     EvoOrganism,
     RawByteCodec,
     SymbolTokenizer,
+    describe_temperament,
     load_any_tokenizer,
     load_checkpoint_dict,
     load_organism_checkpoint,
@@ -34,7 +35,7 @@ from soma.env import (
 from soma.eval import ALL_BENCHMARK_TASKS, run_benchmark_suite
 from soma.interface import InteractiveTerminalMind
 from soma.memory import CellularLanguageTranslator, EpisodicSporeBank, SharedHippocampus, format_reasoning_report
-from soma.training import CellularEvolutionEngine, LanguagePretrainer
+from soma.training import CellularEvolutionEngine, LanguagePretrainer, run_endosymbiotic_assimilation
 
 
 def load_yaml_config(path: Path) -> Dict[str, Any]:
@@ -86,6 +87,7 @@ def build_organism_from_cfg(
         hnet_target_ratio=float(m.get("hnet_target_ratio", 4.0)),
         bus_max_radicals=int(m.get("bus_max_radicals", 8)),
         deltanet_loop_mode=str(m.get("deltanet_loop_mode", "ends")),
+        train_latent_steps=int(m.get("train_latent_steps", 0)),
     )
 
 
@@ -184,13 +186,14 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     stats = organism.parameter_breakdown()
     hub = RealDatasetHub(Path(args.data_dir))
 
-    print("\n============== SOMA v2.0 True Living Organism Inspection ==============")
+    print("\n============== SOMA v3.0 True Living Organism Inspection ==============")
     print(f"Runtime Device        : {runtime.description}")
     print(
         f"Core Architecture     : d={organism.d_model}, GQA={organism.n_heads}Q/{organism.n_kv_heads}KV + Gated DeltaNet + mHC-2 | "
         f"H-Net={'ON' if organism.use_hnet else 'OFF'} | Pre={organism.prelude_layers}L + Cell({organism.n_blocks_per_cell}L x {organism.default_loops} loops) + Coda={organism.coda_layers}L"
     )
-    print(f"Infinite Token Axes   : 1) Raw UTF-8 Bytes + H-Net (0 BPE) | 2) Gated DeltaNet + Episodic Spores | 3) PQ Visual Script ({organism.fsq_bus.vocab_size:,} core glyphs x unbounded length)")
+    print(f"Infinite Token Axes   : 1) Raw UTF-8 Bytes + H-Net (0 BPE) | 2) Gated DeltaNet + Episodic Spores | 3) PQ Visual + Living GOD Bus ({organism.fsq_bus.vocab_size:,} core glyphs)")
+    print(f"Biological Thinking   : Causal COCONUT latent_steps={organism.train_latent_steps} (+0 params) | Genome/ATP DNA (+0 params) | Preplay+Backtrack (+0 params)")
     print(f"Shared Vision Encoder : {stats['vision_encoder']:>10,} params")
     print(f"Raw Byte Embeddings   : {stats['symbol_embeddings']:>10,} params (vocab={organism.vocab_size}, tied with LM head)")
     print(f"H-Net Byte Router     : {stats['hnet_byte_router']:>10,} params (strictly-causal ~{organism.hnet_target_ratio:g}x dynamic chunking)")
@@ -198,11 +201,12 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     print(f"MTP 2-Step Lookahead  : {stats['mtp_lookahead']:>10,} params (predicts x_(t+2) for planning)")
     print(f"Engram RAM Table      : {stats['engram_ram']:>10,} params (O(1) hashed 2-byte+3-byte)")
     print(f"Sparse Colony Router  : {stats['sparse_router']:>10,} params (Colony Global Workspace top-k)")
-    print(f"PQ Visual Script Bus  : {stats['fsq_language_bus']:>10,} params ({organism.fsq_bus.max_radicals}^4={organism.fsq_bus.vocab_size:,} core glyphs, self-drawn)")
+    print(f"PQ Visual + GOD Bus   : {stats['fsq_language_bus']:>10,} params ({organism.fsq_bus.max_radicals}^4={organism.fsq_bus.vocab_size:,} core glyphs + Diachronic Living Utterance)")
     print(f"Empowerment Organ     : {stats['empowerment_organ']:>10,} params (Social + Memory + Evolutionary + Tool MI)")
     print(f"Neural Vocal Tract    : {stats['neural_vocal_tract']:>10,} params (warm glottal, 0 external TTS)")
     print(f"Meta-Surgeon Policy   : {stats['meta_surgeon']:>10,} params (14-dim LP+Empowerment self-surgery)")
-    print(f"Per LoopedCell (CPU)  : {stats['per_cell']:>10,} params (DeltaNet[{organism.deltanet_loop_mode}] + mHC2 + Gaussian JEPA + Verifier)")
+    print(f"Epigenetic Plasmids   : {stats['epigenetic_plasmids']:>10,} params ({len(organism.plasmids)} absorbed Mitochondrial Plasmid(s))")
+    print(f"Per LoopedCell (CPU)  : {stats['per_cell']:>10,} params (DeltaNet[{organism.deltanet_loop_mode}] + mHC2 + Gaussian JEPA + Verifier + DNA/ATP)")
     print("-----------------------------------------------------------------------")
     print(f"1-Cell (Day-0 Stem)   : {stats['organism_total']:>10,} params")
     print(f"{organism.max_cells}-Cell (Hard Cap)     : {stats['max_cells_projected_total']:>10,} params (<= 5,000,000 hard cap)")
@@ -251,16 +255,18 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         tokenizer = RawByteCodec() if organism.vocab_size == BYTE_VOCAB_SIZE else SymbolTokenizer(organism.vocab_size)
 
     eff_loops = args.loops if args.loops is not None else organism.default_loops
+    if args.train_latent_steps is not None:
+        organism.train_latent_steps = max(0, min(int(args.train_latent_steps), 4))
     if args.bptt_loops > 0:
         organism.set_bptt_loops(args.bptt_loops)
-        print(f"[SOMA v2.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
+        print(f"[SOMA v3.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
 
     if args.compile and runtime.mode == "cuda":
         try:
             organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
-            print("[SOMA v2.0] Enabled torch.compile (Triton/Inductor fused kernels on CUDA)")
+            print("[SOMA v3.0] Enabled torch.compile (Triton/Inductor fused kernels on CUDA)")
         except Exception as exc:
-            print(f"[SOMA v2.0] torch.compile skipped: {exc}")
+            print(f"[SOMA v3.0] torch.compile skipped: {exc}")
 
     universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
 
@@ -283,6 +289,9 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         enable_self_surgery=not args.no_self_surgery,
         use_native_lean=args.native_lean,
         resume_dir=resume_dir,
+        eco_selection=bool(args.eco_selection),
+        asymmetric_colony=not bool(args.no_asymmetric),
+        variable_loops=not bool(args.no_variable_loops),
         seed=args.seed,
     )
 
@@ -397,6 +406,53 @@ def cmd_chat(args: argparse.Namespace) -> None:
     mind.run_repl()
 
 
+def cmd_assimilate(args: argparse.Namespace) -> None:
+    """Endosymbiotic Assimilation: absorb specialist daughters into Mother Cell 0 + compact Mitochondrial Plasmids."""
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    resume_dir = Path(args.resume)
+    run_dir = Path(args.run_dir)
+    organism, _, tokenizer = load_organism_checkpoint(
+        resume_dir, runtime.device, allow_migrate=bool(args.allow_migrate)
+    )
+    universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
+    epochs = [e.strip() for e in args.epochs.split(",") if e.strip()]
+    eff_loops = args.loops if args.loops is not None else organism.default_loops
+
+    print(
+        f"\n[SOMA v3.0 Endosymbiosis] Absorbing {max(0, organism.num_cells - 1)} daughter cell(s) into Mother Cell 0\n"
+        f"  Source Colony : {resume_dir.resolve()} ({organism.num_cells} cells, {organism.parameter_breakdown()['organism_total']:,} params)\n"
+        f"  Output Dir    : {run_dir.resolve()}\n"
+        f"  Config        : epochs={epochs} | steps={args.steps} | batch={args.batch_size} | loops={eff_loops} | plasmid_rank={args.plasmid_rank} | ewc={args.ewc_lambda}"
+    )
+    report = run_endosymbiotic_assimilation(
+        organism=organism,
+        tokenizer=tokenizer,
+        universe=universe,
+        runtime=runtime,
+        run_dir=run_dir,
+        epochs=epochs,
+        steps=args.steps,
+        batch_size=args.batch_size,
+        loops=eff_loops,
+        plasmid_rank=args.plasmid_rank,
+        lr=args.lr,
+        ewc_lambda=args.ewc_lambda,
+        max_lang_degrade=args.max_lang_degrade,
+        force_commit=bool(args.force_assimilate),
+        seed=args.seed,
+    )
+    verdict = "COMMITTED" if report.committed else "ROLLED_BACK"
+    print(f"\n================ Endosymbiotic Assimilation ({verdict}) ================")
+    print(f"  Cells          : {report.cells_before} -> {report.cells_after} (+{report.plasmids_absorbed} Mitochondrial Plasmids)")
+    print(f"  Total Params   : {report.params_before:,} -> {report.params_after:,} (-{report.param_reduction_pct:.1f}%)")
+    print(f"  Colony Val     : {report.colony_val_by_epoch}")
+    print(f"  Mother Before  : {report.mother_before_by_epoch}")
+    print(f"  Mother After   : {report.mother_after_by_epoch}")
+    print(f"  Verdict Note   : {report.note}")
+    print("=========================================================================\n")
+
+
 def cmd_analyze(args: argparse.Namespace) -> None:
     run_dir = Path(args.run_dir)
     ckpt_path = run_dir / "organism.pt"
@@ -405,15 +461,54 @@ def cmd_analyze(args: argparse.Namespace) -> None:
 
     ckpt = load_checkpoint_dict(ckpt_path, map_location="cpu")
     stats = ckpt["parameter_breakdown"]
-    print(f"\n================ Analysis: {run_dir} ================")
-    print(f"Total Cells : {stats['num_cells']} | Total Params : {stats['organism_total']:,}")
+    print(f"\n================ SOMA v3.0 Analysis: {run_dir} ================")
+    print(
+        f"Total Cells : {stats['num_cells']} | Plasmids : {len(ckpt.get('plasmid_metadata', []))} | "
+        f"Total Params : {stats['organism_total']:,} | Version : {ckpt.get('version', 'unknown')}"
+    )
 
-    print("\n--- Specialized Cells ---")
+    print("\n--- Specialized Cells (DNA Temperament & ATP Vitality) ---")
     for c in ckpt.get("cell_metadata", []):
+        dna = c.get("temperament_dna")
+        arch = describe_temperament(torch.tensor(dna))[1] if dna else "balanced"
+        atp = c.get("atp_energy", 1.0)
+        act = c.get("active_neuron_frac", 1.0)
         print(
             f"  Cell {c['index']}: specialty={c['specialty']:<16} gen={c['generation']} "
-            f"loops={c['default_loops']} fitness={c['fitness_ema']:.4f} usage={c['usage_ema']:.4f}"
+            f"loops={c['default_loops']} ATP={atp:.2f} active={act*100:.0f}% soul='{arch}' "
+            f"fitness={c['fitness_ema']:.4f} usage={c['usage_ema']:.4f}"
         )
+
+    plasmids_meta = ckpt.get("plasmid_metadata", [])
+    if plasmids_meta:
+        print(f"\n--- Absorbed Epigenetic Mitochondrial Plasmids ({len(plasmids_meta)}) ---")
+        for pm in plasmids_meta:
+            print(
+                f"  Plasmid[{pm['source_specialty']:<16}] rank={pm['rank']} params={pm['params']:,} "
+                f"gate_scale={pm['gate_scale']:.3f}"
+            )
+
+    assim_path = run_dir / "assimilation_report.json"
+    if assim_path.exists():
+        ar = json.loads(assim_path.read_text(encoding="utf-8"))
+        print(
+            f"\n--- Endosymbiosis Report ({'COMMITTED' if ar.get('committed') else 'ROLLED_BACK'}) ---\n"
+            f"  Cells: {ar.get('cells_before')} -> {ar.get('cells_after')} | "
+            f"Params: {ar.get('params_before', 0):,} -> {ar.get('params_after', 0):,} (-{ar.get('param_reduction_pct', 0):.1f}%)\n"
+            f"  Mother Val After: {ar.get('mother_after_by_epoch')}"
+        )
+
+    chron_path = run_dir / "language_chronicle.jsonl"
+    if chron_path.exists():
+        c_rows = [json.loads(ln) for ln in chron_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if c_rows:
+            print(f"\n--- Diachronic Language Chronicle ({len(c_rows)} snapshots -> GOD) ---")
+            for row in c_rows[-5:]:
+                print(
+                    f"  step={row.get('step', 0):4d} [{row.get('stage', 'proto'):<7}] "
+                    f"god_contact={row.get('god_contact', 0.0):.2f} intel={row.get('intelligibility', 0.0):.2f} | "
+                    f"\"{row.get('living_utterance', '')[:64]}\""
+                )
 
     hist_path = run_dir / "evolution_history.json"
     if hist_path.exists():
@@ -541,7 +636,7 @@ def cmd_stream(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="soma",
-        description="SOMA v2.0: Tokenizer-Free Self-Evolving Living Organism (<=5M params)",
+        description="SOMA v3.0: Biological Self-Evolving Organism (Diachronic GOD Language | 0-Param Deep Thinking | Endosymbiosis | <=5M)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -618,10 +713,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--epochs", default="language,math,proof,physics,biology,cs")
     p_evolve.add_argument("--native-lean", action="store_true")
     p_evolve.add_argument("--no-self-surgery", action="store_true", help="Disable Level 1+2 Meta-Surgeon self-surgery (for ablation)")
+    p_evolve.add_argument("--eco-selection", action="store_true", help="Enable biological ATP-driven organic Mitosis & Apoptosis")
+    p_evolve.add_argument("--no-asymmetric", action="store_true", help="Disable Asymmetric Colony partial observability (for ablation)")
+    p_evolve.add_argument("--no-variable-loops", action="store_true", help="Disable Variable-Loop Recurrence + Monotonic Depth Loss")
+    p_evolve.add_argument("--train-latent-steps", type=int, default=None, help="Override causal COCONUT <LATENT> slots (0..4, +0 params)")
     p_evolve.add_argument("--seed", type=int, default=42)
     p_evolve.add_argument("--run-dir", default="runs/default")
     p_evolve.add_argument("--config", default="configs/default.yaml")
     p_evolve.set_defaults(func=cmd_evolve)
+
+    p_assim = sub.add_parser("assimilate", help="Endosymbiotic Assimilation: compress multi-cell Colony into 1 Mother + Mitochondrial Plasmids (~1.78M)")
+    p_assim.add_argument("--resume", required=True, help="Source multi-cell Colony checkpoint directory")
+    p_assim.add_argument("--run-dir", required=True, help="Destination directory for assimilated compact 1-cell Mother")
+    p_assim.add_argument("--epochs", default="language,math,cs", help="Comma-separated domains to preserve during distillation")
+    p_assim.add_argument("--steps", type=int, default=400, help="Colony-to-Mother KL + CE + Fisher EWC self-distillation steps")
+    p_assim.add_argument("--batch-size", type=int, default=16)
+    p_assim.add_argument("--loops", type=int, default=None)
+    p_assim.add_argument("--plasmid-rank", type=int, default=12, help="SVD rank per Epigenetic Mitochondrial Plasmid (~5.2K params at rank=12)")
+    p_assim.add_argument("--lr", type=float, default=8.0e-4)
+    p_assim.add_argument("--ewc-lambda", type=float, default=0.08, help="Mother Language Fisher EWC protection weight")
+    p_assim.add_argument("--max-lang-degrade", type=float, default=0.12, help="Max allowed language val loss increase before atomic rollback")
+    p_assim.add_argument("--force-assimilate", action="store_true", help="Commit assimilated Mother even if validation gate fails")
+    p_assim.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
+    p_assim.add_argument("--data-dir", default="data")
+    p_assim.add_argument("--allow-migrate", action="store_true")
+    p_assim.add_argument("--device", default="auto")
+    p_assim.add_argument("--amp", action="store_true")
+    p_assim.add_argument("--seed", type=int, default=42)
+    p_assim.set_defaults(func=cmd_assimilate)
 
     p_reason = sub.add_parser("reason", help="Show step-by-step reasoning + Hippocampus <MEM> + English FSQ translation")
     p_reason.add_argument("--run-dir", required=True)

@@ -20,6 +20,7 @@ import torch
 
 from soma.core.bpe_tokenizer import load_any_tokenizer
 from soma.core.byte_codec import BYTE_VOCAB_SIZE
+from soma.core.genome import MitochondrialPlasmid
 from soma.core.organism import EvoOrganism
 from soma.memory.spores import EpisodicSporeBank
 
@@ -28,7 +29,7 @@ def build_organism_config(organism: EvoOrganism, tokenizer_file: Optional[str] =
     """Build the canonical checkpoint config dict from a live EvoOrganism."""
     bus_max_radicals = int(getattr(organism.fsq_bus, "max_vocab", getattr(organism, "bus_max_radicals", 8)))
     return {
-        "version": "2.0",
+        "version": "3.0",
         "d_model": int(organism.d_model),
         "n_heads": int(organism.n_heads),
         "n_kv_heads": int(organism.n_kv_heads),
@@ -48,11 +49,13 @@ def build_organism_config(organism: EvoOrganism, tokenizer_file: Optional[str] =
         "max_cells": int(organism.max_cells),
         "top_k_cells": int(organism.top_k_cells),
         "num_cells": int(organism.num_cells),
+        "num_plasmids": len(getattr(organism, "plasmids", [])),
         "use_hnet": bool(organism.use_hnet),
         "use_deltanet": bool(organism.use_deltanet),
         "hnet_target_ratio": float(getattr(organism, "hnet_target_ratio", 4.0)),
         "bus_max_radicals": bus_max_radicals,
         "deltanet_loop_mode": str(getattr(organism, "deltanet_loop_mode", "ends")),
+        "train_latent_steps": int(getattr(organism, "train_latent_steps", 0)),
         "tokenizer_file": tokenizer_file,
     }
 
@@ -72,11 +75,15 @@ def build_checkpoint_payload(
                 "generation": int(c.generation),
                 "default_loops": int(c.default_loops),
                 "decay_gene": [round(float(v), 3) for v in c.decay_gene.detach().cpu().tolist()],
+                "temperament_dna": [round(float(v), 3) for v in c.temperament_dna.detach().cpu().tolist()] if hasattr(c, "temperament_dna") else [0.55, 0.55, 0.55, 0.45],
+                "atp_energy": round(float(c.atp_energy.item()), 4) if hasattr(c, "atp_energy") else 1.0,
+                "active_neuron_frac": round(float(c.swiglu_plasticity_mask.mean().item()), 4) if hasattr(c, "swiglu_plasticity_mask") else 1.0,
                 "fitness_ema": round(float(c.fitness_ema.item()), 4),
                 "usage_ema": round(float(c.usage_ema.item()), 4),
             }
             for i, c in enumerate(organism.cells)
         ],
+        "plasmid_metadata": organism.plasmids.metadata() if hasattr(organism, "plasmids") else [],
         "parameter_breakdown": {str(k): int(v) for k, v in organism.parameter_breakdown().items()},
         "state_dict": {
             k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v.detach().cpu()
@@ -185,6 +192,7 @@ def load_organism_checkpoint(
         hnet_target_ratio=float(c.get("hnet_target_ratio", 4.0)),
         bus_max_radicals=inferred_bus_radicals,
         deltanet_loop_mode=str(c.get("deltanet_loop_mode", "ends")),
+        train_latent_steps=int(c.get("train_latent_steps", 0)),
     )
     meta = ckpt.get("cell_metadata", [])
     for i in range(1, int(c["num_cells"])):
@@ -195,6 +203,17 @@ def load_organism_checkpoint(
     if meta:
         organism.cells[0].specialty = meta[0]["specialty"]
         organism.cells[0].default_loops = int(meta[0]["default_loops"])
+
+    # Recreate absorbed Epigenetic Mitochondrial Plasmids before strict state_dict loading!
+    for pm in ckpt.get("plasmid_metadata", []):
+        organism.plasmids.add_plasmid(
+            MitochondrialPlasmid(
+                d_model=int(c["d_model"]),
+                rank=int(pm.get("rank", 12)),
+                specialty=str(pm.get("specialty", "organelle")),
+                origin_temperament=pm.get("origin_temperament"),
+            )
+        )
 
     try:
         organism.load_state_dict(clean_sd, strict=True)

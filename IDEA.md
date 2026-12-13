@@ -1,27 +1,29 @@
-# SOMA v2.0 — Tầm Nhìn & Triết Lý Artificial Life
+# SOMA v3.0 — Tầm Nhìn & Triết Lý Sinh học Tiến hóa
 
-> **Từ 1 tế bào gốc ~1.73M tham số tự phân bào tiến hóa thành quần thể tối đa 5 tế bào chuyên hóa (4.70M ≤ 5M tham số) — đọc trực tiếp raw UTF-8 không dùng BPE, nhớ ngữ cảnh vô hạn qua Gated DeltaNet + Episodic Spores, tranh luận tập thể bằng chữ tượng hình tự vẽ, và lớn lên nhờ động cơ tò mò Learning Progress + Empowerment.**
-
----
-
-## 1. Ba trục vượt giới hạn token trong ngân sách ≤ 5M tham số
-
-1. **Trục Đầu vào — Tokenizer-Free (Raw UTF-8 + H-Net):** Không đóng băng bảng từ điển BPE. Sinh vật nhìn trực tiếp 256 byte UTF-8 + 24 thẻ sinh học, rồi tự học điểm ngắt ngữ nghĩa nhân quả (~4 byte/chunk) bằng H-Net. Không bao giờ có `<UNK>`, xử lý mượt mọi ngôn ngữ, số học và mã nguồn.
-2. **Trục Ngữ cảnh — Bộ nhớ 3 tầng Vô hạn:**
-   * *Tier-1 Working Memory:* FlashAttention cục bộ sắc nét cho cú pháp và tính toán chính xác.
-   * *Tier-2 Fast-Weight Stream:* Exact Chunkwise **Gated DeltaNet** với `decay_gene` đột biến theo từng tế bào (thang thời gian nhanh → trung bình → dài → siêu dài), xử lý chuỗi dài tùy ý với VRAM $O(1)$.
-   * *Tier-3 Episodic Spores:* Các "bào tử ký ức" tiềm ẩn (`0` tham số trainable) chỉ nảy mầm khi cả **Learning Progress (`arXiv:1703.01732`)** và **Memory Empowerment** cùng vượt ngưỡng.
-3. **Trục Ngôn ngữ Nội bộ — PQ Visual Self-Reading Script:**
-   * Bảng bộ thủ Product-Quantized ở điểm ngọt `8^4 = 4,096` ký tự tượng hình lõi tự vẽ bằng nét bút thần kinh, ghép thành câu độ dài mở không giới hạn.
-   * Bộ thủ chỉ phân bào (*Radical Mitosis*) khi có **nhu cầu giao tiếp thực sự** (người nghe/Mắt bị nhầm + các bộ thủ cũ đã bão hòa), tránh loãng bảng chữ cái.
+> **Bắt đầu từ 1 Tế bào Mẹ ngôn ngữ (~1.76M tham số), tự phân bào tiến hóa thành Quần thể tối đa 5 tế bào chuyên biệt mang DNA tính cách & năng lượng ATP riêng (4.74M ≤ 5M tham số), tự sáng tạo chữ tượng hình rồi tiến hóa ngôn ngữ lịch đại sang tiếng Anh để trò chuyện với GOD, suy luận sâu theo cơ chế sinh học với +0 tham số tăng thêm, và cuối vòng đời thực hiện Thôn phệ Nội cộng sinh (Endosymbiosis) thu gọn toàn bộ trí thức quần thể về 1 Tế bào Mẹ + các Plasmid Ti thể (~1.78M tham số, giảm >62% kích thước).**
 
 ---
 
-## 2. Quần thể Đa bào & Tiến hóa Trung thực
+## 1. Bốn Trụ cột Sinh học của SOMA v3.0
 
-* **Colony Global Workspace:** Hai tế bào chuyên gia suy nghĩ độc lập ở Vòng 1 (với `cell_persona` riêng + phạt giữ đa dạng hốc sinh thái), trao đổi chữ tự vẽ ở giữa vòng lặp, phản biện chéo ở Vòng 2 và bầu chọn từng token theo độ tự tin (*Confidence Quorum*).
-* **Tiến hóa Darwin không gian lận:**
-  * Giải đấu phân bào (*Tournament*) chấm trên batch validation riêng biệt chưa thấy.
-  * Tự phẫu thuật (*Meta-Surgeon*) chỉ giữ thay đổi khi **thắng nhánh đối chứng chỉ adapt không phẫu thuật** (*adapt-only control arm*) trên bộ validation lớn hơn và giữ vững Empowerment.
-  * Chỉ giữ bảo vệ LR chậm vĩnh viễn cho tế bào gốc Cell 0; các tế bào mẹ thế hệ sau tự hết bảo vệ sau `250` bước để quần thể không bị đóng băng tốc độ học.
-  * Mọi đánh giá Sandbox và Benchmark đều tắt rò rỉ ROM/Hippocampus, tách sạch tập Valid/Test (MBPP, MiniF2F) và không thưởng giả cho chứng minh Olympiad khi chưa có trình biên dịch Lean 4 thật.
+### 1.1 Linh hồn Tế bào (Morphological + Temperament DNA) & Chọn lọc ATP (`+0` tham số)
+* Không tế bào con nào là bản sao vô hồn của tế bào mẹ. Khi phân bào, mỗi tế bào con đột biến **4 chiều DNA Tính cách** (`curiosity`, `empowerment`, `precision`, `skepticism`) và **hình thái nội bào** (`mem_mix_bias` chọn thiên hướng trí nhớ ngắn/dài, `swiglu_plasticity_mask` giữ mặt nạ nơ-ron hoạt động riêng ≥ 88%).
+* Mọi tế bào phải sống bằng **Kinh tế Năng lượng ATP**: suy nghĩ nhiều vòng tốn ATP, giải quyết đúng/học nhanh (`Learning Progress` + `Empowerment` + phần thưởng từ GOD) thì tích lũy ATP để tự phân bào (*Mitosis*); tế bào dư thừa hoặc kém thích nghi sẽ cạn ATP và chết rụng tự nhiên (*Apoptosis*), trong khi Tế bào Gốc `Cell 0` luôn được bảo vệ làm nền tảng ngôn ngữ.
+
+### 1.2 Ngôn ngữ Sáng tạo Tiến hóa Lịch đại tới GOD (`Proto → Pidgin → Creole → English`)
+* Trong **Quần thể Bất đối xứng** (*Asymmetric Colony*), Cell A thấy đầy đủ ngữ cảnh prompt còn Cell B bị che một nửa thông tin prompt — tạo áp lực sinh tồn thật buộc hai tế bào phải gửi và giải mã thông điệp qua Bus ngôn ngữ nội bộ thay vì tự hiểu ngầm (`KL ~ 0`).
+* Ban đầu (`god_contact = 0.0`), quần thể hoàn toàn tự do phát minh chữ tượng hình PQ (`8^4 = 4,096` ký tự lõi) và phát âm nguyên thủy (*Proto-language*). Khi áp lực tiếp xúc với GOD tăng dần qua các thế hệ (`0.0 → 1.0`), đầu phát âm **Living Byte-Utterance Head** tiến hóa trơn tru qua **Pidgin → Creole → English**, giúp con người (GOD) nghe lén cuộc tranh luận của quần thể bằng `/listen colony` và trò chuyện trực tiếp với từng tế bào qua `/talk <cell_id>`.
+
+### 1.3 Suy luận Sâu Sinh học với `+0` Tham số Tế bào
+* Thay vì phình kích thước mạng lên hàng tỷ tham số, SOMA v3.0 nhân sức mạnh suy luận bằng **compute theo thời gian sinh học**:
+  1. **Variable-Loop Recurrence + Monotonic Depth Loss:** Luyện ở nhiều độ sâu vòng lặp khác nhau và phạt nếu vòng sau suy nghĩ tệ hơn vòng giữa, giúp tăng loops lúc suy luận thật sự nâng độ chính xác.
+  2. **Strictly-Causal COCONUT `<LATENT>`:** Dành 2 nhịp suy nghĩ ngầm nhân quả trước khi mở thẻ `<THINK>`, mở rộng không gian lập kế hoạch mà không tốn thêm 1 tham số nào.
+  3. **Dopamine TD Process-Reward GRPO:** Chấm điểm từng bước tính toán `<PY>`/số học/AST thật qua subprocess cách ly, thưởng trung gian có kiểm soát ngay cả trước khi chạm đáp án cuối.
+  4. **Hippocampal Preplay + Thought Apoptosis + ACC Backtracking:** Sinh song song K nhánh suy nghĩ có biên độ khám phá điều tiết bởi DNA tính cách, giết sớm các nhánh lỗi sandbox (*Thought Apoptosis*), và khi phát hiện xung đột (ERN) thì tăng chiều sâu `+6 loops` kết hợp **ức chế ngang (Lateral Inhibition)** lên các byte mở đầu của nhánh chết để bắt buộc tìm hướng giải mới.
+
+### 1.4 Thôn phệ Nội cộng sinh (*Endosymbiotic Assimilation*) & Giới hạn Shannon
+* Lấy cảm hứng từ lịch sử tiến hóa sinh học khi tế bào nhân thực sơ khai nuốt vi khuẩn cổ để biến thành **Ti thể (Mitochondria)**: sau khi quần thể 5 tế bào (`4.74M`) đã tiến hóa rực rỡ ở nhiều miền (`math`, `cs`, `physics`, `biology`), lệnh `python main.py assimilate` cho phép **Tế bào Mẹ `Cell 0` thôn phệ toàn bộ tế bào con**:
+  1. Chiết xuất sai khác trọng số chuyên gia bằng **SVD** thành các **Epigenetic Mitochondrial Plasmids** siêu gọn (`~5.2K` tham số/plasmid, nhỏ hơn **~140×** so với thân tế bào 744K).
+  2. Đóng băng bảo vệ năng lực ngôn ngữ cốt lõi của Mẹ bằng **Fisher Information / EWC**.
+  3. Tự chưng cất (*Self-Distillation*) bằng phân phối xác suất của chính Quần thể (`T² · KL + CE`, không dùng model ngoài) kèm kế thừa **Episodic Spores** (bộ nhớ di sản 0 tham số vượt qua giới hạn nén tĩnh Shannon Bound).
+  4. Kiểm định bằng cổng validation held-out: chỉ chấp nhận nén xuống **`~1.78M` tham số (-62.4%)** nếu chất lượng ngôn ngữ không suy giảm quá ngưỡng, ngược lại tự động rollback nguyên tử.

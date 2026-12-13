@@ -1,19 +1,19 @@
-# SOMA v2.0 — Self-Organizing Multicellular Architecture
+# SOMA v3.0 — Self-Organizing Multicellular Architecture
 
-**Tokenizer-Free Living Multicellular Organism (≤ 5,000,000 Hard Cap, ZERO BPE, ZERO Teacher Model)**
+**Biological Evolution · Diachronic GOD Language · 0-Param Deep Thinking · Endosymbiotic Assimilation (≤ 5,000,000 Hard Cap, ZERO BPE, ZERO External Teacher)**
 
-[![Params](https://img.shields.io/badge/5--Cell%20Cap-4.70M%20%E2%89%A4%205M-brightgreen)]()
+[![Params](https://img.shields.io/badge/5--Cell%20Colony-4.74M%20%E2%89%A4%205M-brightgreen)]()
+[![Assimilated](https://img.shields.io/badge/Assimilated%20Mother-~1.78M%20(-62%25)-blueviolet)]()
 [![Tokenizer](https://img.shields.io/badge/Tokenizer-FREE%20Raw%20UTF--8%20%2B%20H--Net-blue)]()
-[![Memory](https://img.shields.io/badge/3--Tier%20Memory-FlashAttn%20%7C%20Gated%20DeltaNet%20%7C%20Spores-purple)]()
-[![Optimizer](https://img.shields.io/badge/Optimizer-Hybrid%20Muon%20%2B%20AdamW-orange)]()
+[![Thinking](https://img.shields.io/badge/Deep%20Thinking-%2B0%20Params%20(COCONUT%2BPreplay%2BACC)-orange)]()
 [![Devices](https://img.shields.io/badge/Device-CUDA%20(%2BAMP%2Fcompile)%20%7C%20CPU%20%7C%20MPS-teal)]()
 
-> **SOMA v2.0** là một sinh vật AI đa bào tự tiến hóa trong trần cứng **≤ 5,000,000 tham số** (`1 tế bào = 1,727,027` → `5 tế bào = 4,704,567`):
-> * **Tokenizer-Free (ZERO BPE):** Đọc trực tiếp **280 byte UTF-8 thô + thẻ sinh học** (`RawByteCodec`) kết hợp **H-Net Dynamic Byte-Chunking** có mask `<PAD>` nghiêm ngặt (nén động ~4 byte/chunk, 0 `<UNK>`, đọc mọi ngôn ngữ/toán/code).
-> * **3 Tầng Trí Nhớ Vô Hạn:** Tier-1 Local FlashAttention + Tier-2 **Gated DeltaNet** (trạng thái $O(1)$ liên tục với `decay_gene` đột biến đa thang thời gian) + Tier-3 **Episodic Spore Bank** (0 tham số trainable, mở rộng vô hạn qua `stream` và `/read`).
-> * **Colony Global Workspace & PQ Visual Script:** Các tế bào tranh luận song song 2 vòng (Round 1 → Bus chữ tượng hình PQ tự vẽ `8^4 = 4,096` ký tự lõi × độ dài câu vô hạn, mở rộng khi người nghe nhầm → Round 2 Cross-Attention → Quorum theo từng token).
-> * **Động cơ Nội sinh Thống nhất:** Gaussian Surprisal + EMA $k$-step Learning Progress (`arXiv:1703.01732`) + Variational Empowerment (Social, Memory, Evolutionary).
-> * **Tối ưu & Kiểm định Trung thực:** Hybrid **Muon + AdamW** (chuẩn Moonlight RMS=0.20, giữ nguyên momentum qua phân bào/phẫu thuật), Sandbox subprocess cách ly có timeout + giới hạn tài nguyên OS, checkpoint `weights_only=True` nguyên tử + `--allow-migrate`, tách sạch tập train/test **MBPP** và **MiniF2F**.
+> **SOMA v3.0** là một sinh vật AI đa bào tiến hóa theo đúng sinh học tự nhiên trong trần cứng **≤ 5,000,000 tham số** (`1 tế bào gốc = 1,759,955` → `5 tế bào quần thể = 4,737,495` → **Thôn phệ Nội cộng sinh xuống 1 tế bào Mẹ + 4 Plasmid Ti thể = `~1,780,695`, giảm >62% tham số!**):
+> * **Linh hồn & Tiến hóa Sinh học (`+0` tham số trainable):** Mỗi tế bào sở hữu **DNA Tính cách** (`temperament_dna`: tò mò, empowerment, chuẩn xác, hoài nghi), **Đột biến Hình thái học** (`mem_mix_bias`, `swiglu_plasticity_mask`), và **Kinh tế Năng lượng ATP** điều khiển phân bào (*Mitosis*) và chết rụng (*Apoptosis*) tự nhiên (`--eco-selection`).
+> * **Ngôn ngữ Sáng tạo Tiến hóa Lịch đại tới GOD (`Proto → Pidgin → Creole → English`):** Hai tế bào trong **Quần thể Bất đối xứng** (*Asymmetric Colony*, nhân quả nghiêm ngặt) buộc phải giao tiếp thật qua Bus chữ tượng hình PQ (`8^4 = 4,096` ký tự lõi) + **Living Byte-Utterance Head** tự tiến hóa dần từ âm thanh/byte nguyên thủy thành tiếng Anh để giao tiếp với GOD (không hardcode, không rò rỉ đáp án, ghi nhật ký `language_chronicle.jsonl`).
+> * **Suy luận Sâu kiểu Sinh học (`+0` tham số tế bào):** Kết hợp **Variable-Loop Recurrence + Monotonic Depth Loss**, **Strictly-Causal COCONUT `<LATENT>`** (đồng bộ 100% giữa train và inference), **Dopamine TD Process-Reward GRPO** (thực thi `<PY>`/số học/AST thật trong subprocess cách ly), và **Hippocampal Preplay + Thought Apoptosis + ACC Conflict Backtracking** (ức chế nhánh chết, tăng chiều sâu suy nghĩ tự động).
+> * **Thôn phệ Nội cộng sinh (`python main.py assimilate`):** Tế bào Mẹ `Cell 0` hấp thụ toàn bộ tế bào con thành **Epigenetic Mitochondrial Plasmids** (`~5,185` tham số/plasmid, nén SVD ~140× từ 744K) kết hợp bảo vệ ngôn ngữ mẹ bằng **Fisher/EWC**, tự chưng cất KL từ Quần thể sang Mẹ (không dùng model thầy ngoài), kế thừa **Episodic Spores**, và cổng rollback nguyên tử.
+> * **Tokenizer-Free + 3 Tầng Trí nhớ Vô hạn + Kiểm định Trung thực:** Raw UTF-8 (`280` ký hiệu) + H-Net PAD-masked ~4× + FlashAttn + Gated DeltaNet + Episodic Spores + Hybrid Muon (`RMS=0.20`) + checkpoint `weights_only=True` nguyên tử + tách sạch tập Valid/Test (MBPP, MiniF2F).
 
 ---
 
@@ -21,30 +21,34 @@
 
 ```text
 SOMA/
-├── main.py                       # CLI: download-data | prepare-corpus | pretrain-lang | inspect | evolve | reason | chat | stream | benchmark | analyze
-├── README.md                     # Hướng dẫn cài đặt & sử dụng SOMA v2.0
-├── ARCHITECTURE.md               # Kiến trúc chi tiết & phân bổ tham số (1.73M -> 4.70M <= 5M)
-├── IDEA.md                       # Triết lý Artificial Life & 3 trục vượt trần token
-├── configs/default.yaml          # Cấu hình mặc định SOMA v2.0
-├── tests/test_soma_v2.py         # Bộ pytest kiểm chứng tự động toàn bộ thuật toán & an toàn
+├── main.py                       # CLI: download-data | prepare-corpus | pretrain-lang | inspect | evolve | assimilate | reason | chat | stream | benchmark | analyze
+├── README.md                     # Hướng dẫn cài đặt & sử dụng SOMA v3.0
+├── ARCHITECTURE.md               # Kiến trúc chi tiết & bảng phân bổ tham số xác thực (1.76M -> 4.74M -> ~1.78M)
+├── IDEA.md                       # Triết lý Sinh học Tiến hóa, Ngôn ngữ GOD, Suy luận 0-Param & Nội cộng sinh
+├── configs/default.yaml          # Cấu hình mặc định SOMA v3.0 (train_latent_steps: 2)
+├── tests/
+│   ├── test_soma_v2.py           # 16 bài kiểm thử an toàn, tính nhân quả H-Net, Muon, Sandbox & benchmark splits
+│   └── test_soma_v3.py           # 9 bài kiểm thử DNA/ATP, Asymmetric Colony, GOD Language, Causal COCONUT, Preplay & Endosymbiosis
 └── soma/
     ├── core/
-    │   ├── byte_codec.py         # RawByteCodec (280 ký hiệu: 256 UTF-8 bytes + 24 thẻ sinh học)
+    │   ├── genome.py             # CellGenome (Temperament DNA + Morphology), CellMetabolism (ATP), MitochondrialPlasmid & SVD extractor
+    │   ├── preplay.py            # 0-Param Hippocampal Preplay + Thought Apoptosis + ACC Backtracking with Lateral Inhibition
+    │   ├── byte_codec.py         # RawByteCodec (280 ký hiệu: 256 UTF-8 bytes + 24 thẻ sinh học gồm <LATENT>)
     │   ├── hnet_sensory.py       # HNetByteRouter nhân quả nghiêm ngặt + PAD masking + overflow telemetry
     │   ├── deltanet.py           # Exact chunkwise WY-parallel Gated DeltaNet O(1) memory
-    │   ├── cell.py               # LoopedCell (~744K): FlashAttn + DeltaNet[ends] + mHC-2 + Gaussian JEPA + Verifier
-    │   ├── emergent_bus.py       # PQ Visual Self-Reading Bus (8^4 = 4,096 ký tự lõi, communication-need mitosis)
-    │   ├── empowerment.py        # Variational Empowerment Organ (InfoNCE Social + Memory)
+    │   ├── cell.py               # LoopedCell (744,385 params): FlashAttn + DeltaNet[ends] + mHC-2 + Gaussian JEPA + Verifier + DNA/ATP
+    │   ├── emergent_bus.py       # PQ Visual Bus (8^4=4,096 glyphs) + Diachronic Living Byte-Utterance Head (Proto->Pidgin->Creole->English)
+    │   ├── empowerment.py        # Variational Empowerment Organ (InfoNCE Social + PAD-masked Memory + Real Subprocess Tool Empowerment)
     │   ├── engram.py             # Engram O(1) hashed 2-byte + 3-byte conditional RAM
-    │   ├── surgeon.py            # MetaSurgeonPolicy (14-dim LP + Empowerment, controlled rollback)
-    │   ├── checkpoint.py         # Safe weights_only=True loader (--allow-migrate) + atomic backup writer
-    │   └── organism.py           # EvoOrganism: Colony Global Workspace, exact chunk-cached decoding, stream_infinite_text
+    │   ├── surgeon.py            # MetaSurgeonPolicy (14-dim LP + Empowerment, controlled adapt-only rollback)
+    │   ├── checkpoint.py         # Safe weights_only=True v3.0 loader (reconstructs Plasmids + DNA/ATP) + atomic backup writer
+    │   └── organism.py           # EvoOrganism: Asymmetric Colony, Epigenetic Plasmids, Causal COCONUT, exact chunk cache, measure_causal_bus_kl
     ├── modalities/               # vision.py, vocal_tract.py (0 TTS ngoài), io.py
     ├── memory/                   # spores.py (Tier-3), hippocampus.py, mini_rag.py, translator.py, evolving_lexicon.py
-    ├── env/                      # datasets.py (clean MBPP/MiniF2F splits), prover.py, sandbox.py (isolated subprocess), universe.py (dynamic batch pad), pretrain_corpus.py
-    ├── training/                 # muon.py (exact Moonlight RMS=0.20 + momentum-preserving sync), pretrain_lang.py, evolution.py
+    ├── env/                      # datasets.py (clean splits), prover.py, sandbox.py (isolated subprocess + evaluate_process_steps), universe.py
+    ├── training/                 # muon.py, pretrain_lang.py, evolution.py (ATP, GOD ramp, Process GRPO), endosymbiosis.py (Fisher EWC + SVD + KL)
     ├── eval/                     # benchmark.py (MMLU, ARC, SciQ, PIQA, HellaSwag, GSM8K, MATH-500, HumanEval, MBPP, MiniF2F)
-    └── interface/                # chat_session.py (/see, /screen, /cam, /read, /voice, /teach, /addfact, /surgery, /sleep)
+    └── interface/                # chat_session.py (GOD Mode: /talk, /listen colony, /deep, /reward, /penalize, /see, /read, /teach, /sleep)
 ```
 
 ---
@@ -59,7 +63,7 @@ pip install -r requirements.txt
 
 ---
 
-## 🚀 Quy trình Huấn luyện & Sử dụng Chuẩn (SOMA v2.0)
+## 🚀 Quy trình Huấn luyện, Tiến hóa & Thôn phệ Nội cộng sinh (SOMA v3.0)
 
 ### 1. Kiểm tra ngân sách tham số & kiến trúc
 ```bash
@@ -72,52 +76,66 @@ python main.py download-data --data-dir data
 python main.py prepare-corpus --corpus-dir data/corpus_v2 --data-dir data --max-mb 0
 ```
 
-### 3. Giai đoạn 1 — Pretraining Ngôn ngữ Byte-Level (Muon + H-Net + DeltaNet + MTP)
+### 3. Giai đoạn 1 — Pretraining Tế bào Mẹ Ngôn ngữ (Muon + H-Net + DeltaNet + MTP)
 ```bash
 python main.py pretrain-lang \
   --corpus-dir data/corpus_v2 \
   --chat-dir data --chat-mix 0.12 \
-  --run-dir runs/soma_v2_pretrain \
+  --run-dir runs/soma_v3_pretrain \
   --device cuda:0 --amp --compile \
   --steps 12000 --batch-size 128 --grad-accum 2 --seq-len 512 \
   --loops 16 --bptt-loops 8 --max-cells 5 \
   --lr 2.0e-3 --warmup-steps 400
 ```
 
-### 4. Giai đoạn 2 — Tiến hóa Đa bào (Mitosis + Colony Debate + Controlled Surgery + RLVR GRPO)
+### 4. Giai đoạn 2 — Tiến hóa Quần thể Sinh học (DNA/ATP + Asymmetric Colony + GOD Language + Causal COCONUT + Process GRPO)
 ```bash
 python main.py evolve \
-  --resume runs/soma_v2_pretrain \
-  --run-dir runs/soma_v2_evolved \
+  --resume runs/soma_v3_pretrain \
+  --run-dir runs/soma_v3_colony \
   --device cuda:0 --amp \
   --data-mode real --data-dir data \
   --epochs language,math,proof,physics,biology,cs \
   --steps-per-epoch 1500 --batch-size 48 \
   --loops 16 --bptt-loops 8 --target-cells 5 --max-cells 5 \
+  --train-latent-steps 2 --eco-selection \
   --grpo-steps 100 --grpo-group 4
 ```
-*(Ghi chú: GRPO trên epoch `proof` tự động bỏ qua nếu máy chưa cài Lean 4 native + bật `--native-lean`, tránh reward hacking `simp`.)*
+*(Bật `--eco-selection` để phân bào/chết rụng chạy bằng năng lượng ATP tự nhiên; bỏ `--eco-selection` nếu muốn lịch phân bào định sẵn. GRPO ở epoch `proof` tự động bỏ qua nếu chưa bật `--native-lean`.)*
 
-### 5. Đọc văn bản siêu dài với VRAM $O(1)$ (Gated DeltaNet + Episodic Spores)
+### 5. Giai đoạn 3 — Thôn phệ Nội cộng sinh (`5 tế bào 4.74M -> 1 Tế bào Mẹ + 4 Plasmid Ti thể ~1.78M`)
 ```bash
-python main.py stream --run-dir runs/soma_v2_evolved --file path/to/book.txt --window-bytes 512 --save-spores
+python main.py assimilate \
+  --resume runs/soma_v3_colony \
+  --run-dir runs/soma_v3_mother_assimilated \
+  --device cuda:0 --amp \
+  --data-mode real --data-dir data \
+  --epochs language,math,cs,physics,biology \
+  --steps 600 --batch-size 24 --loops 16 \
+  --plasmid-rank 12 --ewc-lambda 0.08 --max-lang-degrade 0.12
 ```
 
-### 6. Trò chuyện đa giác quan & Học trực tuyến (Backup nguyên tử tự động)
+### 6. Trò chuyện Chế độ GOD & Suy luận Sâu Preplay (`+0` tham số)
 ```bash
-python main.py chat --run-dir runs/soma_v2_evolved --device cpu
+python main.py chat --run-dir runs/soma_v3_colony --device cpu
 ```
-Lệnh trong terminal chat: `/see <img.png>`, `/screen`, `/cam`, `/read <long_file.txt>`, `/voice on|off`, `/listen`, `/teach <think> | <ans>`, `/addfact <fact>`, `/loops <N>`, `/fast <tol|off>`, `/lang`, `/status`, `/surgery`, `/sleep`.
+Lệnh GOD Mode & Sinh học trong terminal:
+* `/talk <cell_id|all>` — Nói chuyện trực tiếp với 1 tế bào cụ thể (xem linh hồn DNA & ATP) hoặc quay lại toàn quần thể.
+* `/listen colony` — Nghe lén cuộc tranh luận giữa 2 tế bào & xem câu *Living Utterance* theo tiến trình lịch đại (`PROTO → PIDGIN → CREOLE → ENGLISH`).
+* `/deep on|off` — Bật/tắt **Hippocampal Preplay (4 nhánh) + Thought Apoptosis + ACC Backtracking** (`+0` tham số).
+* `/reward [amt]` / `/penalize [amt]` — Thưởng/phạt ATP trực tiếp từ GOD (đồng thời đẩy nhanh tiến hóa ngôn ngữ về tiếng Anh).
+* `/status`, `/lang`, `/loops <N>`, `/fast <tol|off>`, `/read <file>`, `/see <img>`, `/voice on|off`, `/teach <think> | <ans>`, `/addfact <fact>`, `/surgery`, `/sleep`.
 
-### 7. Chấm điểm chuẩn công nghiệp (Clean Splits)
+### 7. Phân tích Quần thể, Nhật ký Ngôn ngữ & Chấm điểm Chuẩn
 ```bash
+python main.py analyze --run-dir runs/soma_v3_mother_assimilated
 python main.py benchmark \
-  --run-dir runs/soma_v2_evolved \
+  --run-dir runs/soma_v3_mother_assimilated \
   --tasks arc_easy,sciq,mmlu_math,mmlu_cs,gsm8k,math500,humaneval,mbpp,minif2f \
   --loop-sweep 8,16,24 --limit 200 --device cuda:0 --amp
 ```
 
-### 8. Chạy bộ kiểm thử tự động (`pytest`)
+### 8. Chạy toàn bộ bộ kiểm thử tự động (`25/25 pytest`)
 ```bash
-pytest -q tests/test_soma_v2.py
+pytest -v tests/test_soma_v2.py tests/test_soma_v3.py
 ```

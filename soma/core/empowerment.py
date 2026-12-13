@@ -119,25 +119,26 @@ class VariationalEmpowermentOrgan(nn.Module):
         answer_text: str,
         sandbox_note: str,
         passed: bool,
+        epoch: str = "math",
     ) -> float:
         """
-        Causal Sandbox Tool Empowerment score in [0.0, 1.0]:
-          - Rewards executable tool usage (`<PY>`, Python `def`, Lean tactic) that runs cleanly
-            and produces non-trivial causal output rather than crashing or emitting empty/garbage text.
+        Real Executable Sandbox Tool Empowerment score in [0.0, 1.0]:
+          - NEVER rewards fake keyword strings (`<py>`, `def `) that fail execution!
+          - Uses `evaluate_process_steps` (isolated subprocess execution + arithmetic check + AST parse)
+            so causal control over tools is measured honestly.
         """
         if passed:
             return 1.0
-        note_l = (sandbox_note or "").lower()
-        t_clean = (thinking_text or "").strip()
         a_clean = (answer_text or "").strip()
         if not a_clean:
             return 0.0
-        # Penalize syntax/runtime crashes (zero causal control over the sandbox!)
+        note_l = (sandbox_note or "").lower()
         if any(err in note_l for err in ("syntax", "error", "exception", "timeout", "failed to parse", "empty")):
-            return 0.05
-        score = 0.15
-        if "<py>" in t_clean.lower() or "def " in a_clean or "return " in a_clean:
-            score += 0.35
-        if "pot" in note_l or "executed" in note_l or "pass" in note_l:
-            score += 0.35
-        return min(0.85, score)
+            return 0.0
+        from soma.env.sandbox import evaluate_process_steps
+
+        proc = evaluate_process_steps(thinking_text, answer_text, epoch=epoch)
+        if proc["valid_steps"] <= 0:
+            return 0.0
+        # Map real verified process reward [0..0.35] cleanly into [0..0.75] (strictly < 1.0 pass!)
+        return min(0.75, round(proc["process_reward"] * 2.15, 4))

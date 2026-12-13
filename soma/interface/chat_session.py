@@ -25,7 +25,9 @@ import torch.nn.functional as F
 from soma.core.byte_codec import BYTE_VOCAB_SIZE
 from soma.core.checkpoint import save_organism_checkpoint
 from soma.core.device import RuntimeDevice, autocast_context
+from soma.core.genome import CellMetabolism, describe_temperament
 from soma.core.organism import EvoOrganism
+from soma.core.preplay import deliberate_with_preplay
 from soma.core.surgeon import apply_redo_neuron_surgery, measure_dormant_swiglu_ratio
 from soma.core.tokenizer import SymbolTokenizer
 from soma.env.sandbox import try_eval_user_math
@@ -177,47 +179,61 @@ class InteractiveTerminalMind:
         )
         self.top_p: float = 0.85
         self.recent_turns: List[Tuple[str, str]] = []  # Short-term conversational working memory
+        # SOMA v3.0 GOD-Mode & Biological Deep Deliberation controls
+        self.forced_talk_cell: Optional[int] = None
+        self.deep_thinking: bool = False
+        self.metabolism = CellMetabolism()
 
     def _cell_specialties(self) -> Dict[int, str]:
         return {i: c.specialty for i, c in enumerate(self.organism.cells)}
 
     def _print_banner(self) -> None:
         stats = self.organism.parameter_breakdown()
+        lang_stage = getattr(self.organism.fsq_bus, "language_stage", "proto")
+        n_plasmids = len(getattr(self.organism, "plasmids", []))
         print("\n=====================================================================")
-        print("  SOMA Interactive Terminal Mind (Language | Vision | Voice)")
+        print("  SOMA v3.0 Interactive Terminal Mind (GOD Mode | Colony | Vision | Voice)")
         print("=====================================================================")
         print(f"  Device      : {self.runtime.description}")
-        print(f"  Brain       : {stats['num_cells']} cell(s) | {stats['organism_total']:,} params (Engram RAM={stats['engram_ram']:,}) | loops={self.loops}")
+        print(
+            f"  Brain       : {stats['num_cells']} cell(s) + {n_plasmids} plasmid(s) | "
+            f"{stats['organism_total']:,} params (Engram RAM={stats['engram_ram']:,}) | loops={self.loops}"
+        )
         em_vocab = getattr(self.organism.fsq_bus, "num_active_symbols", self.organism.fsq_bus.vocab_size)
         n_spores = len(getattr(self.organism, "spore_bank", []))
         print(
             f"  Memory      : Spores={n_spores} | Hippocampus={len(self.hippocampus)} | Mini-RAG ROM={len(self.rom_rag)} facts | "
-            f"Lexicon={len(self.lexicon)} | Emergent Script={em_vocab:,} glyphs"
+            f"Language Stage={lang_stage.upper()} ({em_vocab:,} glyphs)"
         )
         samp_desc = (
-            "AUTO (self-regulated Entropy + Min-P — adapts to brain confidence!)"
+            "AUTO (self-regulated Entropy + Min-P)"
             if self.temperature is None
             else f"temp={self.temperature:.2f}, top_p={self.top_p:.2f} (manual)"
         )
-        print(f"  Sampling    : {samp_desc} | Neural Voice={'ON' if self.voice_enabled else 'OFF'}")
+        print(
+            f"  Modes       : {samp_desc} | Deep Preplay={'ON' if self.deep_thinking else 'OFF'} | "
+            f"Neural Voice={'ON' if self.voice_enabled else 'OFF'}"
+        )
         print(f"  Checkpoint  : {self.run_dir.resolve()}")
         print("---------------------------------------------------------------------")
-        print("  Commands:")
+        print("  Commands (GOD Mode & Biology):")
         print("    <message>              Talk directly to SOMA (live thinking + streaming!)")
-        print("    /lang                  Inspect SOMA's self-invented Emergent Alphabet & glyphs")
-        print("    /loops <N>             Change thinking loops live (e.g. /loops 16 for 3x faster chat!)")
-        print("    /fast <tol|off>        Toggle dynamic early-exit (e.g. /fast 2.0 auto-stops once converged)")
-        print("    /temp <auto|0.0..1.2>  Set sampling mode ('auto'=self-regulated brain confidence, 0.0=greedy)")
-        print("    /see <image_path>      Show an image (PNG/JPG) to Vision encoder")
-        print("    /screen                Let SOMA look at your desktop screen")
-        print("    /cam                   Capture 1 live frame from your webcam")
-        print("    /voice on | off        Toggle self-evolved Neural Vocal Tract (.wav)")
-        print("    /listen                Speak to SOMA via microphone (STT)")
+        print("    /talk <cell_id|all>    Speak directly to 1 specific cell (soul/DNA) or full colony")
+        print("    /listen colony         Eavesdrop on internal cell-to-cell debate & Living Utterance")
+        print("    /deep on | off         Toggle 0-param Hippocampal Preplay + ACC Backtracking")
+        print("    /reward | /penalize    Grant or deduct biological ATP energy (+ boost GOD language)")
+        print("    /lang                  Inspect Emergent Alphabet & Diachronic GOD Language stage")
+        print("    /loops <N>             Change thinking loops live (e.g. /loops 16 or /loops 32)")
+        print("    /fast <tol|off>        Toggle dynamic early-exit (auto-stops once converged)")
+        print("    /temp <auto|0.0..1.2>  Set sampling mode ('auto'=Entropy+Min-P, 0.0=greedy)")
+        print("    /read <file_path>      Stream arbitrarily long file via O(1) DeltaNet + Spores")
+        print("    /see <img_path>        Show an image (PNG/JPG) to Vision encoder (/screen, /cam)")
+        print("    /voice on | off        Toggle self-evolved Neural Vocal Tract (.wav) | /listen (mic)")
         print("    /teach <think> | <ans> Teach correct reasoning & answer live!")
         print("    /addfact <truth fact>  Add a permanent truth fact to Mini-RAG ROM")
         print("    /surgery               Inspect dormant neurons & run Level-2 ReDo plasticity surgery")
         print("    /sleep                 Sleep Consolidation (STaR replay + save)")
-        print("    /status                Inspect cells, feelings & memory")
+        print("    /status                Inspect cells (ATP, DNA Soul, Plasmids), feelings & memory")
         print("    /quit                  Save & exit")
         print("=====================================================================\n")
 
@@ -378,7 +394,7 @@ class InteractiveTerminalMind:
         spinner.start()
 
         stream_state = {"header_shown": False, "in_think": False, "in_ans": False, "think_chars": 0, "ans_chars": 0}
-        use_live_stream = not (not mem_hint and self.rag_enabled)  # Wait for potential Pass-2 ROM fix only if no ROM yet
+        use_live_stream = (not self.deep_thinking) and (not (not mem_hint and self.rag_enabled))
 
         def _print_header(meta_gen: Dict[str, object], cur_mem: str, via_fix: bool, n_fix: str) -> None:
             spinner.stop()
@@ -386,6 +402,13 @@ class InteractiveTerminalMind:
                 f"\n{_ANSI_CYAN}┌─ [SOMA | Feeling: {self.state.feeling_label()} | "
                 f"Energy={self.state.energy:.2f}, Curiosity={self.state.curiosity:.2f}, Comfort={self.state.comfort:.2f}]{_ANSI_RESET}"
             )
+            if self.forced_talk_cell is not None and self.forced_talk_cell < self.organism.num_cells:
+                fc = self.organism.cells[self.forced_talk_cell]
+                f_arch = describe_temperament(fc.temperament_dna)[1] if hasattr(fc, "temperament_dna") else "balanced"
+                print(
+                    f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_YELLOW}GOD Direct Talk     : Cell {self.forced_talk_cell} "
+                    f"({fc.specialty}, ATP={float(fc.atp_energy.item()):.2f}, soul='{f_arch}'){_ANSI_RESET}"
+                )
             print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Vision Input        : {self.current_image_desc}")
             if hebbian_hits:
                 print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Hebbian Recall      : {', '.join(hebbian_hits)} (earned from experience)")
@@ -428,6 +451,18 @@ class InteractiveTerminalMind:
                 )
             else:
                 print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Cellular Signal     : {meta_gen.get('fsq_symbols')}")
+            liv_utt = str(meta_gen.get("living_utterance") or "").strip()
+            lang_st = str(meta_gen.get("language_stage") or getattr(self.organism.fsq_bus, "language_stage", "proto"))
+            if liv_utt:
+                print(
+                    f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_MAGENTA}Living Utterance    : \"{liv_utt}\" [{lang_st.upper()} -> GOD]{_ANSI_RESET}"
+                )
+            pp_stats = meta_gen.get("preplay_stats")
+            if isinstance(pp_stats, dict):
+                print(
+                    f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_YELLOW}Biological Preplay  : branches={pp_stats.get('branches_tested')} | "
+                    f"pruned={pp_stats.get('branches_pruned')} | backtracked={'YES' if pp_stats.get('backtracked') else 'NO'}{_ANSI_RESET}"
+                )
             stream_state["header_shown"] = True
 
         def _live_cb(kind: str, payload: object) -> None:
@@ -464,16 +499,29 @@ class InteractiveTerminalMind:
                 stream_state["ans_chars"] += len(chunk)
                 _stream_write(chunk, char_delay=0.016)
 
-        # Pass 1: Raw neural perception & self-denoising inside SOMA's Looped Cells
-        gen = self.organism.generate_with_reasoning(
-            image=img,
-            prompt=full_prompt,
-            tokenizer=self.tokenizer,
-            loops=self.loops,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            stream_callback=_live_cb if use_live_stream else None,
-        )
+        # Pass 1: Raw neural perception & self-denoising inside SOMA's Looped Cells (or 0-param Deep Preplay!)
+        if self.deep_thinking and self.forced_talk_cell is None:
+            gen = deliberate_with_preplay(
+                organism=self.organism,
+                image=img,
+                prompt=full_prompt,
+                tokenizer=self.tokenizer,
+                epoch="math" if any(ch.isdigit() for ch in active_text) else "language",
+                num_branches=4,
+                loops=self.loops,
+                allow_backtrack=True,
+            )
+        else:
+            gen = self.organism.generate_with_reasoning(
+                image=img,
+                prompt=full_prompt,
+                tokenizer=self.tokenizer,
+                loops=self.loops,
+                forced_cell_idx=self.forced_talk_cell,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                stream_callback=_live_cb if use_live_stream else None,
+            )
 
         # Pass 2 (Neural Self-RAG): if SOMA's own brain emitted `<THINK>fix: <clean></THINK>`,
         # ONLY accept it when it is a genuine typo rewrite (high char similarity) OR grounds a new ROM fact!
@@ -664,19 +712,89 @@ class InteractiveTerminalMind:
         if cmd == "/status":
             stats = self.organism.parameter_breakdown()
             n_sp = len(getattr(self.organism, "spore_bank", []))
+            lang_stage = getattr(self.organism.fsq_bus, "language_stage", "proto")
+            god_lvl = float(getattr(self.organism.fsq_bus, "god_contact_level", torch.tensor(0.0)).item())
             print(
-                f"\n  [Status] Cells={stats['num_cells']} | Params={stats['organism_total']:,} (Engram RAM={stats['engram_ram']:,}) | "
+                f"\n  [Status] Cells={stats['num_cells']} | Plasmids={len(self.organism.plasmids)} | "
+                f"Params={stats['organism_total']:,} (Engram RAM={stats['engram_ram']:,}) | "
                 f"Spores={n_sp} | Hippocampus={len(self.hippocampus)} | ROM={len(self.rom_rag)}"
+            )
+            print(
+                f"  [GOD & Lang] Stage={lang_stage.upper()} (god_contact={god_lvl:.2f}) | "
+                f"Talk Focus={'Cell ' + str(self.forced_talk_cell) if self.forced_talk_cell is not None else 'Colony'} | "
+                f"Deep Preplay={'ON' if self.deep_thinking else 'OFF'}"
             )
             print(f"  [Homeostasis] {self.state.feeling_label()} | Energy={self.state.energy:.2f} | Curiosity={self.state.curiosity:.2f} | Comfort={self.state.comfort:.2f}")
             print(f"  [Vision] {self.current_image_desc} | [Neural Voice] {'ON' if self.voice_enabled else 'OFF'}")
             for i, c in enumerate(self.organism.cells):
                 dg = [round(float(v), 2) for v in getattr(c, "decay_gene", torch.zeros(1)).detach().cpu().tolist()]
+                atp = float(getattr(c, "atp_energy", torch.tensor(1.0)).item())
+                dna = getattr(c, "temperament_dna", None)
+                arch = describe_temperament(dna)[1] if dna is not None else "balanced"
+                act_frac = float((c.swiglu_plasticity_mask > 0.5).float().mean().item()) if hasattr(c, "swiglu_plasticity_mask") else 1.0
                 print(
                     f"    Cell {i}: specialty={c.specialty:<16} loops={c.default_loops} "
-                    f"decay_gene={dg} fitness={c.fitness_ema.item():.4f}"
+                    f"ATP={atp:.2f} active={act_frac*100:.0f}% soul='{arch}' "
+                    f"decay={dg} fitness={c.fitness_ema.item():.4f}"
                 )
+            if len(self.organism.plasmids) > 0:
+                print(f"  [Epigenetic Mitochondrial Plasmids ({len(self.organism.plasmids)})]")
+                for pm in self.organism.plasmids.metadata():
+                    print(f"    Plasmid[{pm['source_specialty']:<16}] rank={pm['rank']} params={pm['params']:,}")
             print()
+            return True
+
+        if cmd == "/talk":
+            if not arg or arg.lower() in {"all", "colony", "reset", "none"}:
+                self.forced_talk_cell = None
+                print("  [GOD Talk] Switched back to full Colony routing (all cells collaborate).")
+                return True
+            try:
+                cid = int(arg)
+                if 0 <= cid < self.organism.num_cells:
+                    self.forced_talk_cell = cid
+                    c = self.organism.cells[cid]
+                    arch = describe_temperament(c.temperament_dna)[1] if hasattr(c, "temperament_dna") else "balanced"
+                    print(
+                        f"  [GOD Talk] Direct link to Cell {cid} ({c.specialty} | ATP={float(c.atp_energy.item()):.2f} | soul='{arch}'). "
+                        f"Type '/talk all' to return to colony."
+                    )
+                else:
+                    print(f"  [GOD Talk] Invalid cell id {cid} (available: 0..{self.organism.num_cells - 1}).")
+            except ValueError:
+                print("  Usage: /talk <cell_id|all>, e.g. '/talk 0' or '/talk all'")
+            return True
+
+        if cmd == "/deep":
+            if arg.lower() in {"on", "1", "true"}:
+                self.deep_thinking = True
+                print("  [Deep Preplay] ON — 0-param Hippocampal Preplay (4 branches) + Thought Apoptosis + ACC Backtracking!")
+            elif arg.lower() in {"off", "0", "false"}:
+                self.deep_thinking = False
+                print("  [Deep Preplay] OFF — standard single-pass cached thinking.")
+            else:
+                print(f"  [Deep Preplay] Current state: {'ON' if self.deep_thinking else 'OFF'} (use '/deep on' or '/deep off')")
+            return True
+
+        if cmd in {"/reward", "/penalize"}:
+            sign = 1.0 if cmd == "/reward" else -1.0
+            try:
+                amt = abs(float(arg)) if arg else 0.25
+            except ValueError:
+                amt = 0.25
+            active = list(self.last_gen.get("active_cells", [0])) if self.last_gen else [0]  # type: ignore[arg-type]
+            updated = self.metabolism.apply_god_feedback(self.organism.cells, active, delta_atp=sign * amt)
+            if sign > 0 and hasattr(self.organism.fsq_bus, "set_god_contact"):
+                cur_g = float(self.organism.fsq_bus.god_contact_level.item())
+                self.organism.fsq_bus.set_god_contact(min(1.0, cur_g + 0.05))
+                self.state.comfort = round(min(1.0, self.state.comfort + 0.08), 2)
+            else:
+                self.state.comfort = round(max(0.1, self.state.comfort - 0.08), 2)
+            atp_str = ", ".join(f"Cell {k}: ATP={v:.2f}" for k, v in zip(active, updated))
+            print(
+                f"  [GOD Selection] Applied {sign*amt:+.2f} ATP -> {atp_str} | "
+                f"Language Stage={getattr(self.organism.fsq_bus, 'language_stage', 'proto').upper()}"
+            )
             return True
 
         if cmd == "/read":
@@ -744,6 +862,30 @@ class InteractiveTerminalMind:
             return True
 
         if cmd == "/listen":
+            if arg.lower() == "colony":
+                if not self.last_gen:
+                    print("  [Colony Listen] No turn yet — send a message first, then run '/listen colony'!")
+                    return True
+                stage = str(self.last_gen.get("language_stage") or getattr(self.organism.fsq_bus, "language_stage", "proto"))
+                em_sc = str(self.last_gen.get("emergent_script") or "")
+                liv = str(self.last_gen.get("living_utterance") or "")
+                debate = list(self.last_gen.get("debate_transcript") or [])  # type: ignore[arg-type]
+                active = list(self.last_gen.get("active_cells") or [0])  # type: ignore[arg-type]
+                print(f"\n  {_ANSI_MAGENTA}[GOD Eavesdrop — Colony Debate | Language Stage: {stage.upper()}]{_ANSI_RESET}")
+                print(f"    Emergent Script  : {em_sc}")
+                print(f"    Living Utterance : \"{liv or '(warming up)'}\"")
+                if debate:
+                    for ln in debate:
+                        print(f"    Debate           : {ln}")
+                else:
+                    print(f"    Debate           : (single-cell turn by Cell {active[0]})")
+                for cid in active:
+                    if 0 <= cid < self.organism.num_cells:
+                        c = self.organism.cells[cid]
+                        arch = describe_temperament(c.temperament_dna)[1] if hasattr(c, "temperament_dna") else "balanced"
+                        print(f"    Speaker Cell {cid}   : {c.specialty} | ATP={float(c.atp_energy.item()):.2f} | soul='{arch}'")
+                print()
+                return True
             heard, msg = listen_microphone()
             print(f"  [Mic] {msg}")
             if heard:

@@ -524,6 +524,72 @@ def verify_python_mbpp_detailed(code_str: str, tests: List[str], timeout_s: floa
     )
 
 
+def evaluate_process_steps(thinking_text: str, answer_text: str, epoch: str = "math") -> Dict[str, Any]:
+    """
+    Dopamine TD Biological Process-Reward Verifier (runs ONLY inside isolated subprocess; 0 fake string hacks!):
+      - Evaluates multi-step `py: ...` assignments or concrete arithmetic checks inside `<THINK>`.
+      - Checks Python AST validity on `cs` code drafts.
+      - Returns strict bounded `process_reward` in [0.0, 0.35] (NEVER exceeds a verified 1.0 final pass!).
+    """
+    t = (thinking_text or "").strip()
+    a = (answer_text or "").strip()
+    out: Dict[str, Any] = {
+        "valid_steps": 0,
+        "failed_steps": 0,
+        "executed_val": None,
+        "process_reward": 0.0,
+        "has_conflict": False,
+    }
+    if not t and not a:
+        out["has_conflict"] = True
+        return out
+
+    # 1. Execute every `py: ...` block inside <THINK> via isolated subprocess
+    py_matches = re.findall(r"py\s*:\s*([^\n]+)", t, flags=re.IGNORECASE)
+    for raw_snip in py_matches[:4]:
+        snip = raw_snip.split("->", 1)[0].strip()
+        val = eval_pot_python(f"py: {snip}", timeout_s=1.0)
+        if val is not None:
+            out["valid_steps"] += 1
+            out["executed_val"] = val
+        else:
+            out["failed_steps"] += 1
+            out["has_conflict"] = True
+
+    # 2. Check concrete arithmetic equations `lhs = rhs` inside <THINK> (e.g. `12 * 4 = 48`)
+    for lhs, rhs in re.findall(r"(\b\d+(?:\.\d+)?(?:\s*[\+\-\*\/]\s*\d+(?:\.\d+)?)+)\s*=\s*(-?\d+(?:\.\d+)?)", t)[:4]:
+        ev = safe_eval_chat_math(lhs)
+        if ev is not None:
+            try:
+                if abs(ev - float(rhs)) < 1e-4:
+                    out["valid_steps"] += 1
+                else:
+                    out["failed_steps"] += 1
+                    out["has_conflict"] = True
+            except ValueError:
+                out["failed_steps"] += 1
+                out["has_conflict"] = True
+
+    # 3. For `cs` epoch, verify real Python AST syntax of drafted answer
+    if epoch == "cs" and a:
+        if _is_safe_python_snippet(a) and ("def " in a or "return " in a):
+            out["valid_steps"] += 1
+        elif "def " in a:
+            out["failed_steps"] += 1
+            out["has_conflict"] = True
+
+    # Consistency bonus if <PY> computed result matches the final numeric answer!
+    consistent = False
+    if out["executed_val"] is not None and a:
+        nums = re.findall(r"-?\d+(?:,\d+)*(?:\.\d+)?", a)
+        if nums and nums[-1].replace(",", "") == str(out["executed_val"]):
+            consistent = True
+
+    step_score = min(0.25, 0.12 * out["valid_steps"]) + (0.10 if consistent else 0.0) - (0.10 * out["failed_steps"])
+    out["process_reward"] = round(max(0.0, min(0.35, step_score)), 4)
+    return out
+
+
 def verify_python_mbpp(code_str: str, tests: List[str]) -> tuple[bool, bool, str]:
     """Backward-compatible wrapper returning (valid_syntax, all_passed, note)."""
     valid, ok, _, note = verify_python_mbpp_detailed(code_str, tests)

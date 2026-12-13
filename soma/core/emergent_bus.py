@@ -131,6 +131,16 @@ class EmergentLanguageBus(nn.Module):
         self.vis_read_head = nn.Linear(d_model, code_dim, bias=False)
         self.vis_bus_gate = nn.Parameter(torch.full((d_model,), -0.85))
 
+        # SOMA v3.0 Living Diachronic Byte-Utterance Head (~32.5K shared params, tied with token_emb!):
+        # Evolves the organism's OWN communication channel across generations:
+        #   Proto-Language (god_contact=0) -> Pidgin -> Creole -> Individualized English readable by GOD!
+        spell_h = 48
+        self.spell_in = nn.Linear(d_model, spell_h, bias=False)
+        self.spell_gru = nn.GRUCell(spell_h, spell_h)
+        self.spell_out = nn.Linear(spell_h, d_model, bias=False)
+        self.spell_norm = nn.LayerNorm(d_model)
+        self.register_buffer("god_contact_level", torch.tensor(0.0, dtype=torch.float32))
+
         # Evolutionary radical state buffers (saved & restored inside organism.pt!)
         self.register_buffer(
             "active_radicals",
@@ -154,6 +164,117 @@ class EmergentLanguageBus(nn.Module):
         for k in range(self.num_factors):
             prod *= max(2, int(self.active_radicals[k].item()))
         return prod
+
+    @property
+    def language_stage(self) -> str:
+        """Current diachronic evolutionary stage of the emergent language under GOD contact."""
+        lvl = float(self.god_contact_level.item())
+        if lvl < 0.15:
+            return "proto"
+        if lvl < 0.45:
+            return "pidgin"
+        if lvl < 0.80:
+            return "creole"
+        return "english"
+
+    def set_god_contact(self, level: float) -> None:
+        with torch.no_grad():
+            self.god_contact_level.fill_(max(0.0, min(1.0, float(level))))
+
+    def compute_god_alignment_loss(
+        self,
+        bus_tokens: torch.Tensor,
+        target_byte_ids: torch.Tensor,
+        token_emb_weight: torch.Tensor,
+    ) -> Tuple[torch.Tensor, float]:
+        """
+        Diachronic GOD-Contact Selection Loss (ZERO future-answer leak: `target_byte_ids` MUST be prompt/concept bytes!):
+          - Teaches the Living Utterance Head to spell the cell's internal `bus_tokens` into UTF-8 bytes
+            with intensity proportional to `god_contact_level` (0.0 = pure proto-language -> 1.0 = fluent English!).
+          - Returns `(raw_ce_loss, round_trip_intelligibility in [0..1])`.
+        """
+        bsz, t_len = target_byte_ids.shape
+        device = bus_tokens.device
+        if t_len <= 1:
+            return torch.zeros((), device=device, dtype=bus_tokens.dtype), 0.0
+
+        # Context vector pooled across the emergent visual-symbolic utterance
+        ctx = torch.tanh(self.spell_in(bus_tokens.mean(dim=1)))  # (B, spell_h)
+        h = ctx
+        inp_ids = target_byte_ids[:, :-1]
+        tgt_ids = target_byte_ids[:, 1:]
+
+        step_embs = F.embedding(inp_ids.clamp(min=0), token_emb_weight)  # (B, T-1, D)
+        step_ins = self.spell_in(step_embs)  # (B, T-1, spell_h)
+
+        outs: List[torch.Tensor] = []
+        for t in range(t_len - 1):
+            h = self.spell_gru(step_ins[:, t, :] + 0.35 * ctx, h)
+            outs.append(h)
+        h_seq = torch.stack(outs, dim=1)  # (B, T-1, spell_h)
+        logits = F.linear(self.spell_norm(self.spell_out(h_seq)), token_emb_weight)  # (B, T-1, V)
+
+        masked_tgt = torch.where(tgt_ids == 0, torch.full_like(tgt_ids, -100), tgt_ids)
+        loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), masked_tgt.reshape(-1), ignore_index=-100)
+
+        with torch.no_grad():
+            valid = masked_tgt != -100
+            if int(valid.sum().item()) > 0:
+                preds = logits.argmax(dim=-1)
+                tok_acc = float((preds[valid] == masked_tgt[valid]).float().mean().item())
+                # Semantic embedding cosine (gives smooth credit during pidgin/creole stage before exact spelling!)
+                p_emb = F.normalize(F.embedding(preds[valid], token_emb_weight).float(), dim=-1)
+                t_emb = F.normalize(F.embedding(masked_tgt[valid], token_emb_weight).float(), dim=-1)
+                sem_cos = float(((p_emb * t_emb).sum(dim=-1).clamp(min=0.0)).mean().item())
+                intel = round(0.60 * tok_acc + 0.40 * sem_cos, 4)
+            else:
+                intel = 0.0
+        return loss, intel
+
+    @torch.no_grad()
+    def decode_living_utterance(
+        self,
+        bus_tokens: torch.Tensor,
+        token_emb_weight: torch.Tensor,
+        tokenizer,
+        max_bytes: int = 32,
+    ) -> str:
+        """
+        Decode the organism's ACTUAL living UTF-8 utterance directly from its internal `bus_tokens`:
+          - At Gen 0 (`proto`): emits raw primordial proto-bytes (0 hardcoded syllable tables!).
+          - Across generations under GOD contact: visibly evolves Proto -> Pidgin -> Creole -> English!
+        """
+        device = bus_tokens.device
+        bt = bus_tokens[:1].to(device)
+        ctx = torch.tanh(self.spell_in(bt.mean(dim=1)))  # (1, spell_h)
+        h = ctx
+        cur_id = torch.tensor([tokenizer.BOS_ID], dtype=torch.long, device=device)
+        out_ids: List[int] = []
+        eos_id = tokenizer.EOS_ID
+        pad_id = tokenizer.PAD_ID
+        bos_id = tokenizer.BOS_ID
+
+        for step_i in range(max_bytes):
+            emb = F.embedding(cur_id, token_emb_weight)
+            h = self.spell_gru(self.spell_in(emb) + 0.35 * ctx, h)
+            logits = F.linear(self.spell_norm(self.spell_out(h)), token_emb_weight)[0]
+            logits[pad_id] = float("-inf")
+            logits[bos_id] = float("-inf")
+            if step_i < 3:
+                logits[eos_id] = float("-inf")
+            # Restrict primordial noise to printable UTF-8 byte range + EOS so terminal output stays clean
+            if logits.shape[0] >= 280:
+                # Allow EOS (2) and printable ASCII bytes 32..126 mapped at offset 24 -> [56..150]
+                mask = torch.full_like(logits, float("-inf"))
+                mask[eos_id] = logits[eos_id]
+                mask[24 + 32 : 24 + 127] = logits[24 + 32 : 24 + 127]
+                logits = mask
+            nxt = int(logits.argmax(dim=-1).item())
+            if nxt == eos_id:
+                break
+            out_ids.append(nxt)
+            cur_id = torch.tensor([nxt], dtype=torch.long, device=device)
+        return tokenizer.decode(out_ids, skip_special=True)
 
     @property
     def active_radicals_list(self) -> List[int]:
