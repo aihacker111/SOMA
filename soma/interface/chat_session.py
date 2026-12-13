@@ -394,7 +394,10 @@ class InteractiveTerminalMind:
         spinner.start()
 
         stream_state = {"header_shown": False, "in_think": False, "in_ans": False, "think_chars": 0, "ans_chars": 0}
-        use_live_stream = (not self.deep_thinking) and (not (not mem_hint and self.rag_enabled))
+        # Only engage 4-branch Deep Preplay on substantive reasoning/math turns (keep casual "hi"/"hello" fast & crisp!)
+        is_reasoning_turn = any(ch.isdigit() or ch in "+-*/^=" for ch in active_text) or len(active_text.strip()) >= 18
+        use_preplay = self.deep_thinking and (self.forced_talk_cell is None) and is_reasoning_turn
+        use_live_stream = (not use_preplay) and (not (not mem_hint and self.rag_enabled))
 
         def _print_header(meta_gen: Dict[str, object], cur_mem: str, via_fix: bool, n_fix: str) -> None:
             spinner.stop()
@@ -500,13 +503,13 @@ class InteractiveTerminalMind:
                 _stream_write(chunk, char_delay=0.016)
 
         # Pass 1: Raw neural perception & self-denoising inside SOMA's Looped Cells (or 0-param Deep Preplay!)
-        if self.deep_thinking and self.forced_talk_cell is None:
+        if use_preplay:
             gen = deliberate_with_preplay(
                 organism=self.organism,
                 image=img,
                 prompt=full_prompt,
                 tokenizer=self.tokenizer,
-                epoch="math" if any(ch.isdigit() for ch in active_text) else "language",
+                epoch="math" if any(ch.isdigit() or ch in "+-*/^=" for ch in active_text) else "language",
                 num_branches=4,
                 loops=self.loops,
                 allow_backtrack=True,

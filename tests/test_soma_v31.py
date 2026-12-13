@@ -268,6 +268,21 @@ def test_ecosystem_8_planets_10_slots_birth_crossover_migration_death_and_dpo(tm
     assert reloaded.num_cells == 5
     assert reloaded.parameter_breakdown()["organism_total"] <= 5_000_000
 
+    # Verify post-harvest router calibration routes casual `<LANG>hi|` cleanly to Mother Language Cell 0!
+    reloaded.eval()
+    hi_raw = [t for t in codec.encode("<LANG>hi|", max_len=32, add_bos=True, add_eos=False) if t != codec.PAD_ID]
+    m_raw = [t for t in codec.encode("<MATH><EQ>3*x+5|", max_len=32, add_bos=True, add_eos=False) if t != codec.PAD_ID]
+    hi_ids = torch.tensor([hi_raw], dtype=torch.long)
+    m_ids = torch.tensor([m_raw], dtype=torch.long)
+    zero_img = torch.zeros(1, 3, 16, 16)
+    with torch.no_grad():
+        hi_out = reloaded(zero_img, hi_ids, loops=2)
+        m_out = reloaded(zero_img, m_ids, loops=2)
+    assert 0 in hi_out.active_cell_indices, f"Casual `<LANG>hi|` must route to Mother Cell 0, got {hi_out.active_cell_indices}"
+    assert float(hi_out.router_weights[0, 0].item()) > float(m_out.router_weights[0, 0].item()), (
+        "Router must give higher Mother Language weight to `<LANG>hi|` than to `<MATH>`!"
+    )
+
 
 # ---------------------------------------------------------------------------
 # 4. Real-Time 3D Solar-System Web Observatory HTTP API & GOD Actions

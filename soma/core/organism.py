@@ -635,11 +635,11 @@ class EvoOrganism(nn.Module):
             p_end_chunk = p_end_byte.clamp(min=0, max=m_len - 1)
         summary_idx = n_vis + p_end_chunk
 
-        total_len = n_vis + m_len
-        pos_grid = torch.arange(total_len, device=device).unsqueeze(0)
-        eff_end = torch.where(summary_idx > n_vis, summary_idx - 1, summary_idx).unsqueeze(1)
-        p_mask = ((pos_grid >= n_vis) & (pos_grid <= eff_end)).to(x.dtype).unsqueeze(-1)
-        prompt_ctx_mean = (x * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
+        # Strictly-causal byte-level prompt pooling: preserves ALL prompt tokens (including short `<LANG>hi|` & `<MATH><EQ>`!)
+        # without ever losing bytes between H-Net chunk boundaries or leaking answer bytes (> p_end_byte).
+        byte_pos = torch.arange(seq_len, device=device).unsqueeze(0)
+        p_mask = ((byte_pos <= p_end_byte.unsqueeze(1)) & valid_byte_mask).to(h_byte.dtype).unsqueeze(-1)
+        prompt_ctx_mean = (h_byte * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
 
         route_feat = 0.25 * jepa_current + 0.75 * prompt_ctx_mean
         route_logits = self.router(route_feat)[:, : self.num_cells]
@@ -1238,11 +1238,9 @@ class EvoOrganism(nn.Module):
         # Prompt-invariant Router & Spore retrieval (exact reuse when prompt prefix hasn't wrapped!)
         wrapped = cache.get("seq_len", 0) >= seq_len and "route_weights" in cache
         if "route_weights" not in cache or wrapped:
-            total_len = n_vis + m_len
-            pos_grid = torch.arange(total_len, device=device).unsqueeze(0)
-            eff_end = torch.where(summary_idx > n_vis, summary_idx - 1, summary_idx).unsqueeze(1)
-            p_mask = ((pos_grid >= n_vis) & (pos_grid <= eff_end)).to(x.dtype).unsqueeze(-1)
-            prompt_ctx_mean = (x * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
+            byte_pos = torch.arange(seq_len, device=device).unsqueeze(0)
+            p_mask = ((byte_pos <= p_end_byte.unsqueeze(1)) & valid_byte_mask).to(h_byte.dtype).unsqueeze(-1)
+            prompt_ctx_mean = (h_byte * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
             route_feat = 0.25 * jepa_current + 0.75 * prompt_ctx_mean
             route_weights = F.softmax(self.router(route_feat)[:, : self.num_cells], dim=-1)
             spore_tokens = (

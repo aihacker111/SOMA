@@ -1200,7 +1200,8 @@ class ProofGuidedEcosystem:
             new_cells.append(c)
         self.organism.cells = new_cells
 
-        # Align router head rows cleanly for harvested colony cells
+        # Align router head rows and calibrate Sparse Router cleanly so casual `<LANG>` chat (`hi`, `hello`)
+        # routes strictly to Mother Language Cell 0 while `<MATH>` problems route to Super-Math Daughters!
         r_out = self.organism.router[-1]
         if isinstance(r_out, nn.Linear):
             with torch.no_grad():
@@ -1208,10 +1209,116 @@ class ProofGuidedEcosystem:
                     r_out.weight.data[c_i].copy_(r_out.weight.data[0] + 0.02 * torch.randn_like(r_out.weight.data[0]))
                     if r_out.bias is not None:
                         r_out.bias.data[c_i] = r_out.bias.data[0] - 0.10
+        self._calibrate_harvested_router(chosen, steps=32)
 
         save_organism_checkpoint(self.organism, self.run_dir, tokenizer=self.tokenizer, backup=False)
         self._write_telemetry_snapshot()
         return self.organism
+
+    def _calibrate_harvested_router(self, chosen_slots: List[MonsterSlot], steps: int = 40) -> None:
+        """
+        Fast (~0.5s) joint-batch router-only calibration keeping ALL cell weights frozen!
+        Trains `organism.router` on paired `<LANG>` (universe + short everyday greetings like `hi`, `hello`)
+        vs `<MATH>` samples with 50% visual modality dropout so casual chat NEVER gets hijacked by Math
+        specialist daughters — even with custom `/see` photos or zero vision input!
+        """
+        from soma.env.datasets import SOMA_IDENTITY_DIALOGUES, render_text_structure_32
+
+        n_c = self.organism.num_cells
+        if n_c <= 1:
+            return
+        lang_indices = [i for i, sl in enumerate(chosen_slots) if SOLAR_PLANETS[sl.planet_idx].epoch == "language"] or [0]
+        math_indices = [i for i, sl in enumerate(chosen_slots) if SOLAR_PLANETS[sl.planet_idx].epoch == "math"] or [n_c - 1]
+
+        lang_tgt = torch.zeros(n_c, device=self.runtime.device, dtype=torch.float32)
+        for cid in lang_indices:
+            lang_tgt[cid] = 1.0 / float(len(lang_indices))
+        math_tgt = torch.zeros(n_c, device=self.runtime.device, dtype=torch.float32)
+        for cid in math_indices:
+            math_tgt[cid] = 1.0 / float(len(math_indices))
+
+        def _extract_route_feat(imgs_t: torch.Tensor, inp_t: torch.Tensor, plens_t: torch.Tensor) -> torch.Tensor:
+            with torch.no_grad():
+                vis = self.organism.vision_encoder(imgs_t)
+                jepa_cur = vis.mean(dim=1)
+                base_txt = self.organism.token_emb(inp_t)
+                h_byte = self.organism._run_shell_blocks(
+                    self.organism.prelude, base_txt + self.organism.engram_ram(inp_t, base_txt), attn_mask=None
+                )
+                vm = (inp_t != 0)
+                vm[:, 0] = True
+                p_end_b = (plens_t.long() - 1).clamp(min=0, max=inp_t.shape[1] - 1)
+                byte_pos = torch.arange(inp_t.shape[1], device=self.runtime.device).unsqueeze(0)
+                pm = ((byte_pos <= p_end_b.unsqueeze(1)) & vm).to(h_byte.dtype).unsqueeze(-1)
+                p_mean = (h_byte * pm).sum(dim=1) / pm.sum(dim=1).clamp(min=1.0)
+                return (0.25 * jepa_cur + 0.75 * p_mean).detach()
+
+        def _sample_greeting_prompts(k_greet: int = 4) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            seqs: List[List[int]] = []
+            imgs: List[torch.Tensor] = []
+            plens: List[int] = []
+            pad_id = getattr(self.tokenizer, "PAD_ID", 0)
+            for _ in range(k_greet):
+                q_txt, _, _ = self.rng.choice(SOMA_IDENTITY_DIALOGUES)
+                raw = [t for t in self.tokenizer.encode(f"<LANG>{q_txt}|", max_len=64, add_bos=True, add_eos=False) if t != pad_id]
+                if not raw:
+                    raw = [1]
+                seqs.append(raw)
+                plens.append(len(raw))
+                if self.rng.random() < 0.5:
+                    imgs.append(torch.from_numpy(render_text_structure_32(q_txt, accent_channel=1, size=self.organism.image_size)))
+                else:
+                    imgs.append(torch.zeros(3, self.organism.image_size, self.organism.image_size))
+            max_l = max(len(s) for s in seqs)
+            ids_t = torch.tensor([s + [pad_id] * (max_l - len(s)) for s in seqs], dtype=torch.long, device=self.runtime.device)
+            imgs_t = torch.stack(imgs, dim=0).to(self.runtime.device)
+            plens_t = torch.tensor(plens, dtype=torch.long, device=self.runtime.device)
+            return imgs_t, ids_t, plens_t
+
+        prev_reqs = [(p, p.requires_grad) for p in self.organism.parameters()]
+        for p, _ in prev_reqs:
+            p.requires_grad_(False)
+        for p in self.organism.router.parameters():
+            p.requires_grad_(True)
+
+        opt_r = torch.optim.AdamW(self.organism.router.parameters(), lr=8.0e-3)
+        self.organism.eval()
+        self.organism.router.train()
+        try:
+            for _ in range(max(1, steps)):
+                tb_l = self.universe.sample_batch(
+                    epoch="language", batch_size=4, tokenizer=self.tokenizer,
+                    max_seq_len=min(self.organism.max_seq_len, 160), rng=self.rng,
+                )
+                tb_m = self.universe.sample_batch(
+                    epoch="math", batch_size=6, tokenizer=self.tokenizer,
+                    max_seq_len=min(self.organism.max_seq_len, 160), rng=self.rng,
+                )
+                # 50% visual modality dropout prevents the router from taking synthetic-color shortcuts!
+                img_l = tb_l["images"].to(self.runtime.device)
+                img_m = tb_m["images"].to(self.runtime.device)
+                img_l[::2] = 0.0
+                img_m[::2] = 0.0
+
+                rf_l = _extract_route_feat(img_l, tb_l["input_ids"].to(self.runtime.device), tb_l["prompt_lens"].to(self.runtime.device))
+                g_img, g_ids, g_plens = _sample_greeting_prompts(k_greet=4)
+                rf_g = _extract_route_feat(g_img, g_ids, g_plens)
+                rf_m = _extract_route_feat(img_m, tb_m["input_ids"].to(self.runtime.device), tb_m["prompt_lens"].to(self.runtime.device))
+
+                rf_lang = torch.cat([rf_l, rf_g], dim=0)
+                rf_all = torch.cat([rf_lang, rf_m], dim=0)
+                tgt_all = torch.cat(
+                    [lang_tgt.unsqueeze(0).expand(rf_lang.shape[0], -1), math_tgt.unsqueeze(0).expand(rf_m.shape[0], -1)],
+                    dim=0,
+                )
+                opt_r.zero_grad(set_to_none=True)
+                logits_r = self.organism.router(rf_all)[:, :n_c].float()
+                loss_r = -(tgt_all * F.log_softmax(logits_r, dim=-1)).sum(dim=-1).mean()
+                loss_r.backward()
+                opt_r.step()
+        finally:
+            for p, req in prev_reqs:
+                p.requires_grad_(req)
 
     def evolve(
         self,
