@@ -529,7 +529,34 @@ class SolarObservatoryServer:
         return _Handler
 
     def start(self, background: bool = False) -> str:
-        self._httpd = ThreadingHTTPServer((self.host, self.port), self._build_handler())
+        class _ReusableServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        handler = self._build_handler()
+        requested_port = int(self.port)
+        httpd: Optional[ThreadingHTTPServer] = None
+        if requested_port == 0:
+            httpd = _ReusableServer((self.host, 0), handler)
+        else:
+            candidates = [requested_port + offset for offset in range(25)] + [0]
+            last_err: Optional[OSError] = None
+            for cand_port in candidates:
+                try:
+                    httpd = _ReusableServer((self.host, cand_port), handler)
+                    if cand_port != requested_port:
+                        actual = int(httpd.server_address[1])
+                        print(
+                            f"  [SOMA Observatory] Port {requested_port} already in use -> auto-switched to port {actual}",
+                            flush=True,
+                        )
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    continue
+            if httpd is None:
+                raise last_err if last_err is not None else OSError("Could not bind Solar Observatory HTTP port")
+
+        self._httpd = httpd
         actual_port = int(self._httpd.server_address[1])
         self.port = actual_port
         url = f"http://{self.host}:{actual_port}"

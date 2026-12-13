@@ -69,7 +69,7 @@ pip install -r requirements.txt
 
 ### Bước 0 — Cài thư viện & bật tối ưu bộ nhớ CUDA (chạy 1 lần đầu phiên)
 ```bash
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PYTORCH_ALLOC_CONF=expandable_segments:True
 pip install -r requirements.txt sympy pyyaml datasets z3-solver
 ```
 
