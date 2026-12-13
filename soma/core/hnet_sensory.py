@@ -33,7 +33,8 @@ class ChunkingPack:
     b_bound: torch.Tensor         # (B, T) discrete hard boundary indicator {0, 1}
     p_chunk: torch.Tensor         # (B, M_max) boundary probability of each selected chunk's opening byte
     ratio_loss: torch.Tensor      # Scalar exact H-Net compression ratio regularization loss
-    compression_ratio: torch.Tensor  # Scalar detached bytes/chunk diagnostic
+    compression_ratio: torch.Tensor  # Scalar detached real-bytes/chunk diagnostic (excludes <PAD>!)
+    overflow_pct: torch.Tensor       # Scalar detached fraction of real bytes clamped into the final chunk slot
 
 
 class HNetByteRouter(nn.Module):
@@ -71,10 +72,13 @@ class HNetByteRouter(nn.Module):
         h_byte: torch.Tensor,
         max_chunks_cap: Optional[int] = None,
         fixed_chunks: Optional[int] = None,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> ChunkingPack:
         """
         Compress strictly-causal byte features `h_byte: (B, T, D)` into dynamic semantic chunks `(B, M, D)`.
         Every chunk c is anchored at its opening boundary byte t_c, guaranteeing ZERO future-byte leakage!
+        When `valid_mask: (B, T)` is supplied (`input_ids != PAD_ID`), `<PAD>` positions are excluded from
+        boundaries, H-Net ratio loss, compression_ratio, and overflow diagnostics!
         Pass `fixed_chunks` during fixed-length pretraining for ZERO CPU-GPU sync & 100% static torch.compile shapes!
         """
         bsz, seqlen, dim = h_byte.shape
@@ -91,7 +95,17 @@ class HNetByteRouter(nn.Module):
                 p_chunk=ones.float(),
                 ratio_loss=torch.zeros((), device=device, dtype=dtype),
                 compression_ratio=torch.ones((), device=device, dtype=torch.float32),
+                overflow_pct=torch.zeros((), device=device, dtype=torch.float32),
             )
+
+        # Build strictly-causal valid non-PAD mask (position 0 always valid)
+        if valid_mask is not None:
+            vm = valid_mask.to(device=device, dtype=torch.bool).clone()
+            vm[:, 0] = True
+        else:
+            vm = torch.ones(bsz, seqlen, device=device, dtype=torch.bool)
+        vm_f = vm.float()
+        vm_rest_f = vm_f[:, 1:]
 
         # Zero-mean LayerNorm removes shared DC direction across adjacent bytes before causal cosine dissimilarity!
         h_n = F.layer_norm(self.norm(h_byte), (dim,))
@@ -107,38 +121,44 @@ class HNetByteRouter(nn.Module):
         p_first = torch.ones(bsz, 1, device=device, dtype=torch.float32)
         p_bound = torch.cat([p_first, p_rest], dim=1)                       # (B, T)
 
-        b_hard = (p_bound >= 0.5).float()
+        b_hard = ((p_bound >= 0.5) & vm).float()
         b_hard[:, 0] = 1.0
 
-        # Exact Hwang et al. (2025) H-Net Ratio Loss (UNCLAMPED so dL/dG = (N/(N-1))*(N*F - 1) ALWAYS drives F -> 1/N!)
+        # Exact Hwang et al. (2025) H-Net Ratio Loss over REAL non-PAD bytes ONLY!
         n_r = self.target_ratio
         target_rate = 1.0 / max(n_r, 1.5)
-        f_frac = b_hard[:, 1:].mean().detach()
-        g_prob = p_bound[:, 1:].mean()
+        denom_rest = vm_rest_f.sum().clamp(min=1.0)
+        f_frac = ((b_hard[:, 1:] * vm_rest_f).sum() / denom_rest).detach()
+        g_prob = (p_bound[:, 1:] * vm_rest_f).sum() / denom_rest
         ratio_loss = (n_r / max(n_r - 1.0, 1e-4)) * ((n_r - 1.0) * f_frac * g_prob + (1.0 - f_frac) * (1.0 - g_prob))
         ratio_loss = ratio_loss + 0.5 * (g_prob - target_rate).pow(2)
 
-        # Causal chunk index [0 .. m_b - 1] per byte position (depends ONLY on boundaries <= t!)
-        raw_chunk_idx = b_hard.long().cumsum(dim=1) - 1                     # (B, T)
-        counts = raw_chunk_idx[:, -1] + 1                                   # (B,)
+        # Causal chunk index [0 .. m_b - 1] per byte position (depends ONLY on real boundaries <= t!)
+        raw_unclamped = b_hard.long().cumsum(dim=1) - 1                     # (B, T)
+        counts = b_hard.long().sum(dim=1).clamp(min=1)                      # (B,)
 
         if fixed_chunks is not None:
             # Static-shape fast path: ZERO `.item()` GPU sync, ZERO torch.compile recompiles!
             m_max = max(1, min(int(fixed_chunks), seqlen))
-            raw_chunk_idx = raw_chunk_idx.clamp(max=m_max - 1)
+            raw_chunk_idx = raw_unclamped.clamp(max=m_max - 1)
             b_eff = torch.zeros_like(b_hard)
             b_eff[:, 0] = 1.0
-            b_eff[:, 1:] = (raw_chunk_idx[:, 1:] != raw_chunk_idx[:, :-1]).float()
+            b_eff[:, 1:] = ((raw_chunk_idx[:, 1:] != raw_chunk_idx[:, :-1]) & vm[:, 1:]).float()
         else:
             m_max = int(counts.max().item())
             if max_chunks_cap is not None and m_max > max_chunks_cap:
                 m_max = max(1, int(max_chunks_cap))
-                raw_chunk_idx = raw_chunk_idx.clamp(max=m_max - 1)
+                raw_chunk_idx = raw_unclamped.clamp(max=m_max - 1)
                 b_eff = torch.zeros_like(b_hard)
                 b_eff[:, 0] = 1.0
-                b_eff[:, 1:] = (raw_chunk_idx[:, 1:] != raw_chunk_idx[:, :-1]).float()
+                b_eff[:, 1:] = ((raw_chunk_idx[:, 1:] != raw_chunk_idx[:, :-1]) & vm[:, 1:]).float()
             else:
+                raw_chunk_idx = raw_unclamped
                 b_eff = b_hard
+
+        # Measure real-byte overflow fraction into the final capped chunk slot (0.0 when no truncation!)
+        overflow_bytes = ((raw_unclamped >= m_max) & vm).float().sum()
+        overflow_pct = (overflow_bytes / vm_f.sum().clamp(min=1.0)).detach()
 
         # Vectorized scatter of opening boundary bytes into (B, M_max, D)
         chunks = torch.zeros(bsz, m_max, dim, device=device, dtype=dtype)
@@ -153,7 +173,9 @@ class HNetByteRouter(nn.Module):
         pos_m = torch.arange(m_max, device=device).unsqueeze(0)
         chunk_mask = pos_m < counts.clamp(max=m_max).unsqueeze(1)           # (B, M_max)
 
-        comp_ratio = (float(seqlen) / counts.float().clamp(min=1.0)).mean().detach()
+        # True compression ratio: real non-PAD bytes divided by real chunks (never inflated by trailing <PAD>!)
+        valid_lens = vm_f.sum(dim=1).clamp(min=1.0)
+        comp_ratio = (valid_lens / counts.float().clamp(min=1.0)).mean().detach()
         return ChunkingPack(
             chunks=chunks,
             chunk_mask=chunk_mask,
@@ -163,6 +185,7 @@ class HNetByteRouter(nn.Module):
             p_chunk=p_chunk,
             ratio_loss=ratio_loss.to(dtype),
             compression_ratio=comp_ratio,
+            overflow_pct=overflow_pct,
         )
 
     def dechunk(

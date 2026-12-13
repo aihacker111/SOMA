@@ -41,7 +41,7 @@ class EpisodicSporeBank:
         self,
         d_model: int = 192,
         tokens_per_spore: int = 2,
-        dedup_sim_threshold: float = 0.92,
+        dedup_sim_threshold: float = 0.85,
     ) -> None:
         self.d_model = int(d_model)
         self.tokens_per_spore = int(tokens_per_spore)
@@ -162,26 +162,41 @@ class EpisodicSporeBank:
         }
 
     def save(self, path: Path) -> None:
+        import os
+
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "d_model": self.d_model,
-            "tokens_per_spore": self.tokens_per_spore,
-            "dedup_sim_threshold": self.dedup_sim_threshold,
+            "d_model": int(self.d_model),
+            "tokens_per_spore": int(self.tokens_per_spore),
+            "dedup_sim_threshold": float(self.dedup_sim_threshold),
             "keys": torch.stack(self._keys, dim=0) if self._keys else torch.empty(0, self.d_model, dtype=torch.float16),
             "tokens": (
                 torch.stack(self._tokens, dim=0)
                 if self._tokens
                 else torch.empty(0, self.tokens_per_spore, self.d_model, dtype=torch.float16)
             ),
-            "meta": [m.__dict__ for m in self._meta],
+            "meta": [
+                {
+                    "step": int(m.step),
+                    "epoch": str(m.epoch),
+                    "cell_idx": int(m.cell_idx),
+                    "lp_score": float(m.lp_score),
+                    "emp_score": float(m.emp_score),
+                    "snippet": str(m.snippet),
+                    "recalls": int(m.recalls),
+                }
+                for m in self._meta
+            ],
         }
-        torch.save(payload, path)
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
 
     @classmethod
     def load(cls, path: Path, d_model: int = 192) -> "EpisodicSporeBank":
         if not path.exists():
             return cls(d_model=d_model)
-        data = torch.load(path, map_location="cpu", weights_only=False)
+        data = torch.load(path, map_location="cpu", weights_only=True)
         bank = cls(
             d_model=int(data.get("d_model", d_model)),
             tokens_per_spore=int(data.get("tokens_per_spore", 2)),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI entrypoint for SOMA v0.4 (Real Datasets | --resume | CUDA & CPU | Hippocampus | Reflection)."""
+"""CLI entrypoint for SOMA v2.0 (Tokenizer-Free Living Organism | <=5M | DeltaNet + Spores | Muon | Benchmarks)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ from soma.core import (
     RawByteCodec,
     SymbolTokenizer,
     load_any_tokenizer,
+    load_checkpoint_dict,
+    load_organism_checkpoint,
     resolve_device,
     set_seed,
 )
@@ -82,82 +84,9 @@ def build_organism_from_cfg(
         use_hnet=bool(m.get("use_hnet", eff_vocab == BYTE_VOCAB_SIZE)),
         use_deltanet=bool(m.get("use_deltanet", True)),
         hnet_target_ratio=float(m.get("hnet_target_ratio", 4.0)),
+        bus_max_radicals=int(m.get("bus_max_radicals", 8)),
+        deltanet_loop_mode=str(m.get("deltanet_loop_mode", "ends")),
     )
-
-
-def load_organism_checkpoint(
-    run_dir: Path,
-    device: torch.device,
-    override_max_cells: int | None = None,
-) -> tuple[EvoOrganism, Dict[int, str], Any]:
-    ckpt_path = run_dir / "organism.pt"
-    if not ckpt_path.exists():
-        raise FileNotFoundError(f"No checkpoint found at {ckpt_path}. Run 'python main.py evolve' or 'pretrain-lang' first.")
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    c = ckpt["config"]
-    saved_max_cells = int(c["max_cells"])
-    if override_max_cells is not None and override_max_cells != saved_max_cells:
-        print(f"  [Resume] Preserving router max_cells={saved_max_cells} from checkpoint.")
-
-    organism = EvoOrganism(
-        d_model=c["d_model"],
-        n_heads=c["n_heads"],
-        n_kv_heads=int(c.get("n_kv_heads", c["n_heads"])),
-        mlp_hidden=c["mlp_hidden"],
-        n_blocks_per_cell=c["n_blocks_per_cell"],
-        prelude_layers=int(c.get("prelude_layers", 0)),
-        coda_layers=int(c.get("coda_layers", 0)),
-        engram_buckets=int(c.get("engram_buckets", 2048)),
-        engram_dim=int(c.get("engram_dim", 32)),
-        jepa_hidden=c["jepa_hidden"],
-        vocab_size=c["vocab_size"],
-        max_seq_len=c["max_seq_len"],
-        image_size=c["image_size"],
-        image_channels=c["image_channels"],
-        default_loops=c["default_loops"],
-        max_loops=c["max_loops"],
-        max_cells=saved_max_cells,
-        top_k_cells=c["top_k_cells"],
-        use_hnet=bool(c.get("use_hnet", int(c["vocab_size"]) == BYTE_VOCAB_SIZE)),
-        use_deltanet=bool(c.get("use_deltanet", True)),
-    )
-    meta = ckpt.get("cell_metadata", [])
-    for i in range(1, int(c["num_cells"])):
-        spec = meta[i]["specialty"] if i < len(meta) else f"cell_{i}"
-        gen = meta[i]["generation"] if i < len(meta) else i
-        dloops = meta[i]["default_loops"] if i < len(meta) else c["default_loops"]
-        organism.cells.append(organism._make_cell(specialty=spec, generation=gen, default_loops=dloops))
-    if meta:
-        organism.cells[0].specialty = meta[0]["specialty"]
-        organism.cells[0].default_loops = meta[0]["default_loops"]
-
-    clean_sd = {
-        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
-        for k, v in ckpt["state_dict"].items()
-    }
-    try:
-        organism.load_state_dict(clean_sd)
-    except RuntimeError:
-        model_sd = organism.state_dict()
-        compat_sd = {k: v for k, v in clean_sd.items() if k in model_sd and model_sd[k].shape == v.shape}
-        missing = organism.load_state_dict(compat_sd, strict=False)
-        print(f"  [Migrate] Loaded checkpoint into SOMA v2.0 (freshly initialized: {len(missing.missing_keys)} tensor(s)).")
-    if (run_dir / "episodic_spores.pt").exists():
-        organism.spore_bank = EpisodicSporeBank.load(run_dir / "episodic_spores.pt", d_model=organism.d_model)
-    organism.to(device)
-    specs = {i: cell.specialty for i, cell in enumerate(organism.cells)}
-
-    tok_file = c.get("tokenizer_file")
-    if tok_file and (run_dir / tok_file).exists():
-        tok_path = run_dir / tok_file
-    elif (run_dir / "byte_codec.json").exists():
-        tok_path = run_dir / "byte_codec.json"
-    elif (run_dir / "bpe_tokenizer.json").exists():
-        tok_path = run_dir / "bpe_tokenizer.json"
-    else:
-        tok_path = None
-    tokenizer = load_any_tokenizer(tok_path, vocab_size=int(c["vocab_size"]))
-    return organism, specs, tokenizer
 
 
 def cmd_prepare_corpus(args: argparse.Namespace) -> None:
@@ -233,7 +162,7 @@ def cmd_pretrain_lang(args: argparse.Namespace) -> None:
 def cmd_download_data(args: argparse.Namespace) -> None:
     data_dir = Path(args.data_dir)
     which = [x.strip() for x in args.datasets.split(",") if x.strip()]
-    print(f"\n[SOMA v0.4] Downloading real open scientific datasets into: {data_dir.resolve()}")
+    print(f"\n[SOMA v2.0] Downloading real open scientific datasets into: {data_dir.resolve()}")
     results = download_real_datasets(data_dir, which=which)
     print("\n--- Download Summary ---")
     for name, msg in results.items():
@@ -261,19 +190,19 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         f"Core Architecture     : d={organism.d_model}, GQA={organism.n_heads}Q/{organism.n_kv_heads}KV + Gated DeltaNet + mHC-2 | "
         f"H-Net={'ON' if organism.use_hnet else 'OFF'} | Pre={organism.prelude_layers}L + Cell({organism.n_blocks_per_cell}L x {organism.default_loops} loops) + Coda={organism.coda_layers}L"
     )
-    print("Infinite Token Axes   : 1) Raw UTF-8 Bytes + H-Net (0 BPE) | 2) Gated DeltaNet + Episodic Spores | 3) PQ Visual Script (1M+ glyphs)")
+    print(f"Infinite Token Axes   : 1) Raw UTF-8 Bytes + H-Net (0 BPE) | 2) Gated DeltaNet + Episodic Spores | 3) PQ Visual Script ({organism.fsq_bus.vocab_size:,} core glyphs x unbounded length)")
     print(f"Shared Vision Encoder : {stats['vision_encoder']:>10,} params")
     print(f"Raw Byte Embeddings   : {stats['symbol_embeddings']:>10,} params (vocab={organism.vocab_size}, tied with LM head)")
-    print(f"H-Net Byte Router     : {stats['hnet_byte_router']:>10,} params (strictly-causal ~4x dynamic chunking)")
+    print(f"H-Net Byte Router     : {stats['hnet_byte_router']:>10,} params (strictly-causal ~{organism.hnet_target_ratio:g}x dynamic chunking)")
     print(f"Prelude + Coda Shell  : {stats['prelude_coda']:>10,} params (Local FlashAttn + Gated DeltaNet)")
     print(f"MTP 2-Step Lookahead  : {stats['mtp_lookahead']:>10,} params (predicts x_(t+2) for planning)")
     print(f"Engram RAM Table      : {stats['engram_ram']:>10,} params (O(1) hashed 2-byte+3-byte)")
     print(f"Sparse Colony Router  : {stats['sparse_router']:>10,} params (Colony Global Workspace top-k)")
-    print(f"PQ Visual Script Bus  : {stats['fsq_language_bus']:>10,} params (32^4={organism.fsq_bus.vocab_size:,} glyphs, self-drawn)")
+    print(f"PQ Visual Script Bus  : {stats['fsq_language_bus']:>10,} params ({organism.fsq_bus.max_radicals}^4={organism.fsq_bus.vocab_size:,} core glyphs, self-drawn)")
     print(f"Empowerment Organ     : {stats['empowerment_organ']:>10,} params (Social + Memory + Evolutionary + Tool MI)")
     print(f"Neural Vocal Tract    : {stats['neural_vocal_tract']:>10,} params (warm glottal, 0 external TTS)")
     print(f"Meta-Surgeon Policy   : {stats['meta_surgeon']:>10,} params (14-dim LP+Empowerment self-surgery)")
-    print(f"Per LoopedCell (CPU)  : {stats['per_cell']:>10,} params (DeltaNet + mHC2 + Gaussian JEPA + Verifier)")
+    print(f"Per LoopedCell (CPU)  : {stats['per_cell']:>10,} params (DeltaNet[{organism.deltanet_loop_mode}] + mHC2 + Gaussian JEPA + Verifier)")
     print("-----------------------------------------------------------------------")
     print(f"1-Cell (Day-0 Stem)   : {stats['organism_total']:>10,} params")
     print(f"{organism.max_cells}-Cell (Hard Cap)     : {stats['max_cells_projected_total']:>10,} params (<= 5,000,000 hard cap)")
@@ -281,7 +210,12 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     print("=======================================================================\n")
 
     tokenizer = RawByteCodec() if organism.vocab_size == BYTE_VOCAB_SIZE else SymbolTokenizer(organism.vocab_size)
-    mode = "real" if (args.data_mode == "real" and hub.has_any()) else ("hybrid" if hub.has_any() else "synthetic")
+    if args.data_mode == "synthetic":
+        mode = "synthetic"
+    elif args.data_mode == "real":
+        mode = "real" if hub.has_any() else "synthetic"
+    else:
+        mode = "hybrid" if hub.has_any() else "synthetic"
     universe = ScientificUniverse(organism.image_size, data_mode=mode, data_dir=Path(args.data_dir))
     batch = universe.sample_batch("proof", batch_size=4, tokenizer=tokenizer, max_seq_len=organism.max_seq_len, rng=random.Random(args.seed))
     out = organism(
@@ -305,7 +239,12 @@ def cmd_evolve(args: argparse.Namespace) -> None:
 
     resume_dir = Path(args.resume) if args.resume else None
     if resume_dir is not None:
-        organism, _, tokenizer = load_organism_checkpoint(resume_dir, runtime.device, override_max_cells=args.max_cells)
+        organism, _, tokenizer = load_organism_checkpoint(
+            resume_dir,
+            runtime.device,
+            override_max_cells=args.max_cells,
+            allow_migrate=bool(args.allow_migrate),
+        )
         print(f"[SOMA v2.0] Resumed living organism from: {resume_dir.resolve()} ({organism.num_cells} cells, vocab={tokenizer.vocab_size} [{tokenizer.backend}])")
     else:
         organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
@@ -314,14 +253,14 @@ def cmd_evolve(args: argparse.Namespace) -> None:
     eff_loops = args.loops if args.loops is not None else organism.default_loops
     if args.bptt_loops > 0:
         organism.set_bptt_loops(args.bptt_loops)
-        print(f"[SOMA v1.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
+        print(f"[SOMA v2.0] Enabled Truncated Loop BPTT (forward={eff_loops} loops, backward last {args.bptt_loops} loops)")
 
     if args.compile and runtime.mode == "cuda":
         try:
             organism.cells[0] = torch.compile(organism.cells[0])  # type: ignore[assignment]
-            print("[SOMA v0.8] Enabled torch.compile (Triton/Inductor fused kernels on CUDA)")
+            print("[SOMA v2.0] Enabled torch.compile (Triton/Inductor fused kernels on CUDA)")
         except Exception as exc:
-            print(f"[SOMA v0.8] torch.compile skipped: {exc}")
+            print(f"[SOMA v2.0] torch.compile skipped: {exc}")
 
     universe = ScientificUniverse(organism.image_size, data_mode=args.data_mode, data_dir=Path(args.data_dir))
 
@@ -363,7 +302,9 @@ def cmd_reason(args: argparse.Namespace) -> None:
     runtime = resolve_device(args.device, use_amp=False)
     set_seed(args.seed)
     run_dir = Path(args.run_dir)
-    organism, specs, tokenizer = load_organism_checkpoint(run_dir, runtime.device)
+    organism, specs, tokenizer = load_organism_checkpoint(
+        run_dir, runtime.device, allow_migrate=bool(args.allow_migrate)
+    )
     organism.eval()
 
     dict_path = run_dir / "cellular_dictionary.json"
@@ -374,7 +315,7 @@ def cmd_reason(args: argparse.Namespace) -> None:
     rng = random.Random(args.seed)
 
     print(
-        f"\n[SOMA v0.4 Reasoner] Device={runtime.description} | Cells={organism.num_cells} | "
+        f"\n[SOMA v2.0 Reasoner] Device={runtime.description} | Cells={organism.num_cells} | "
         f"Data={args.data_mode.upper()} | Hippocampus={len(hippocampus)} | Reflection={'ON' if args.reflect else 'OFF'} | Epoch={args.epoch.upper()}\n"
     )
     for _ in range(args.samples):
@@ -430,7 +371,9 @@ def cmd_chat(args: argparse.Namespace) -> None:
     run_dir = Path(args.run_dir)
     ckpt_path = run_dir / "organism.pt"
     if ckpt_path.exists():
-        organism, _, tokenizer = load_organism_checkpoint(run_dir, runtime.device)
+        organism, _, tokenizer = load_organism_checkpoint(
+            run_dir, runtime.device, allow_migrate=bool(args.allow_migrate)
+        )
     else:
         print(f"[SOMA v2.0] No checkpoint at {ckpt_path} — hatching a newborn Day-0 tokenizer-free organism!")
         organism = build_organism_from_cfg(cfg, loops=args.loops, max_cells=args.max_cells)
@@ -460,7 +403,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     if not ckpt_path.exists():
         raise FileNotFoundError(f"No checkpoint found at {ckpt_path}. Run 'python main.py evolve' first.")
 
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = load_checkpoint_dict(ckpt_path, map_location="cpu")
     stats = ckpt["parameter_breakdown"]
     print(f"\n================ Analysis: {run_dir} ================")
     print(f"Total Cells : {stats['num_cells']} | Total Params : {stats['organism_total']:,}")
@@ -538,7 +481,9 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
     runtime = resolve_device(args.device, use_amp=args.amp)
     set_seed(args.seed)
     run_dir = Path(args.run_dir)
-    organism, _, tokenizer = load_organism_checkpoint(run_dir, runtime.device)
+    organism, _, tokenizer = load_organism_checkpoint(
+        run_dir, runtime.device, allow_migrate=bool(args.allow_migrate)
+    )
 
     if args.tasks.strip().lower() == "all":
         tasks = list(ALL_BENCHMARK_TASKS)
@@ -564,10 +509,39 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_stream(args: argparse.Namespace) -> None:
+    """Stream an arbitrarily long UTF-8 text file through SOMA v2.0 Gated DeltaNet + Episodic Spores (O(1) VRAM)."""
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    run_dir = Path(args.run_dir)
+    organism, _, tokenizer = load_organism_checkpoint(
+        run_dir, runtime.device, allow_migrate=bool(args.allow_migrate)
+    )
+    fpath = Path(args.file).expanduser()
+    if not fpath.exists() or not fpath.is_file():
+        raise FileNotFoundError(f"Input file not found: {fpath}")
+    text = fpath.read_text(encoding="utf-8", errors="ignore")
+    eff_loops = args.loops if args.loops is not None else organism.default_loops
+    stats = organism.stream_infinite_text(
+        text=text,
+        tokenizer=tokenizer,
+        window_bytes=int(args.window_bytes),
+        loops=eff_loops,
+        record_spores=not bool(args.no_spores),
+    )
+    if args.save_spores and not args.no_spores:
+        organism.spore_bank.save(run_dir / "episodic_spores.pt")
+    print(
+        f"\n[SOMA v2.0 Infinite Stream] File='{fpath.name}' | bytes={stats['total_bytes']:,} | "
+        f"windows={stats['windows']} (window={args.window_bytes}B) | loops={eff_loops} | "
+        f"spores_budded=+{stats['spores_budded']} (total={stats['total_spores']})\n"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="soma",
-        description="SOMA v0.4: Self-Evolving Cellular VLM (500K->5M) on Real Scientific Datasets",
+        description="SOMA v2.0: Tokenizer-Free Self-Evolving Living Organism (<=5M params)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -613,7 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--config", default="configs/default.yaml")
     p_pre.set_defaults(func=cmd_pretrain_lang)
 
-    p_inspect = sub.add_parser("inspect", help="Inspect v1.0 parameter budget (<=5M), device, and loaded real datasets")
+    p_inspect = sub.add_parser("inspect", help="Inspect SOMA v2.0 parameter budget (<=5M), device, and loaded real datasets")
     p_inspect.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_inspect.add_argument("--amp", action="store_true")
     p_inspect.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
@@ -631,6 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evolve.add_argument("--data-mode", default="real", choices=["real", "hybrid", "synthetic"])
     p_evolve.add_argument("--data-dir", default="data")
     p_evolve.add_argument("--resume", default=None, help="Resume evolution from an existing run directory (e.g. runs/stage1)")
+    p_evolve.add_argument("--allow-migrate", action="store_true", help="Allow partial weight migration if checkpoint architecture differs")
     p_evolve.add_argument("--loops", type=int, default=None, help="Recurrent loops per cell (defaults to checkpoint/config)")
     p_evolve.add_argument("--bptt-loops", type=int, default=0, help="Huginn Truncated BPTT: backprop only last K loops")
     p_evolve.add_argument("--max-cells", type=int, default=None, help="Max cells cap (defaults to config: 5 <= 5M)")
@@ -658,6 +633,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_reason.add_argument("--reflect", action="store_true", help="Enable 2-Pass Sandbox Self-Reflection")
     p_reason.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:<idx> (e.g. cuda:0, cuda:1)")
     p_reason.add_argument("--native-lean", action="store_true")
+    p_reason.add_argument("--allow-migrate", action="store_true", help="Allow partial weight migration if checkpoint architecture differs")
     p_reason.add_argument("--seed", type=int, default=42)
     p_reason.set_defaults(func=cmd_reason)
 
@@ -667,8 +643,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--loops", type=int, default=None, help="Thinking loops per turn (defaults to checkpoint's trained loops)")
     p_chat.add_argument("--early-exit", type=float, default=0.0, help="Dynamic early-exit dH threshold (e.g. 2.0 for 3-5x faster chat!)")
     p_chat.add_argument("--temp", default="auto", help="Sampling temperature: 'auto' (self-regulated Entropy+Min-P) or float e.g. 0.0")
-    p_chat.add_argument("--max-cells", type=int, default=10)
+    p_chat.add_argument("--max-cells", type=int, default=5)
     p_chat.add_argument("--voice", action="store_true", help="Enable self-evolved Neural Vocal Tract (.wav, 0 external TTS)")
+    p_chat.add_argument("--allow-migrate", action="store_true", help="Allow partial weight migration if checkpoint architecture differs")
     p_chat.add_argument("--seed", type=int, default=42)
     p_chat.add_argument("--config", default="configs/default.yaml")
     p_chat.set_defaults(func=cmd_chat)
@@ -691,8 +668,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--best-of", type=int, default=1, help="Test-Time Compute Best-of-N (1=strict pass@1, 8=maj@8/pass@8 Sandbox voting)")
     p_bench.add_argument("--limit", type=int, default=200, help="Max examples per task (0 = FULL official split)")
     p_bench.add_argument("--data-dir", default="data")
+    p_bench.add_argument("--allow-migrate", action="store_true", help="Allow partial weight migration if checkpoint architecture differs")
     p_bench.add_argument("--seed", type=int, default=42)
     p_bench.set_defaults(func=cmd_benchmark)
+
+    p_stream = sub.add_parser("stream", help="Stream an arbitrarily long text file through SOMA v2.0 O(1) DeltaNet + Spores")
+    p_stream.add_argument("--run-dir", required=True, help="Checkpoint directory to load")
+    p_stream.add_argument("--file", required=True, help="Path to UTF-8 text file to stream")
+    p_stream.add_argument("--window-bytes", type=int, default=512, help="Per-window byte chunk size (constant VRAM!)")
+    p_stream.add_argument("--loops", type=int, default=None)
+    p_stream.add_argument("--no-spores", action="store_true", help="Disable budding new Episodic Spores while streaming")
+    p_stream.add_argument("--save-spores", action="store_true", help="Persist newly budded spores to episodic_spores.pt")
+    p_stream.add_argument("--allow-migrate", action="store_true", help="Allow partial weight migration if checkpoint architecture differs")
+    p_stream.add_argument("--device", default="auto")
+    p_stream.add_argument("--amp", action="store_true")
+    p_stream.add_argument("--seed", type=int, default=42)
+    p_stream.set_defaults(func=cmd_stream)
 
     return parser
 

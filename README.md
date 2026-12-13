@@ -1,215 +1,123 @@
-# 🧬 SOMA — Self-Organizing Multicellular Architecture (v0.8)
+# SOMA v2.0 — Self-Organizing Multicellular Architecture
 
-**CPU (`Looped Cells`) + RAM (`Engram O(1)`) + ROM (`Mini-RAG Truth Store`) + Warm Self-Evolved Neural Voice (≤ 5M Cap)**
+**Tokenizer-Free Living Multicellular Organism (≤ 5,000,000 Hard Cap, ZERO BPE, ZERO Teacher Model)**
 
-[![Params](https://img.shields.io/badge/Total%20Cap-10%20Cells%20%3D%204.48M%20%E2%89%A4%205M-brightgreen)]()
-[![Memory](https://img.shields.io/badge/Memory-Looped%20CPU%20%7C%20Engram%20RAM%20%7C%20Mini--RAG%20ROM-blue)]()
-[![Voice](https://img.shields.io/badge/Voice-Warm%20Self--Evolved%20Vocal%20Tract%20(0%20TTS)-red)]()
-[![Datasets](https://img.shields.io/badge/Real%20Data-13.6K%20SciQ%20%7C%20Feynman%20%7C%20MiniF2F%20%7C%20ARC%20%7C%20MBPP%20%7C%20DNA-blueviolet)]()
-[![Devices](https://img.shields.io/badge/Device-CUDA%20(%2Bcompile)%20%7C%20CPU%20%7C%20MPS-orange)]()
+[![Params](https://img.shields.io/badge/5--Cell%20Cap-4.70M%20%E2%89%A4%205M-brightgreen)]()
+[![Tokenizer](https://img.shields.io/badge/Tokenizer-FREE%20Raw%20UTF--8%20%2B%20H--Net-blue)]()
+[![Memory](https://img.shields.io/badge/3--Tier%20Memory-FlashAttn%20%7C%20Gated%20DeltaNet%20%7C%20Spores-purple)]()
+[![Optimizer](https://img.shields.io/badge/Optimizer-Hybrid%20Muon%20%2B%20AdamW-orange)]()
+[![Devices](https://img.shields.io/badge/Device-CUDA%20(%2BAMP%2Fcompile)%20%7C%20CPU%20%7C%20MPS-teal)]()
 
-> **SOMA v0.7** tách rõ 3 tầng nhận thức giống kiến trúc máy tính & não sinh học để giữ **tổng 10 tế bào ≤ 5M tham số (`~4.48M`)** mà vẫn giàu tri thức:
-> * **CPU (`LoopedCell`):** Chuyên tư duy lặp, suy luận `<THINK>`, giao tiếp FSQ và cảm giác nội sinh.
-> * **RAM (`EngramConditionalMemory`):** Bảng bộ nhớ băm 2-gram + 3-gram truy vấn **$O(1)$ gần như 0 FLOPs** có cổng lọc ngữ cảnh.
-> * **ROM (`MiniRAGTruthStore`):** Kho fact chuẩn lưu file ngoài (`truth_rom.jsonl`) truy vấn BM25 < 0.2ms, không bao giờ làm tràn não 5M.
-> * **Thanh quản ấm tự tiến hóa (`soma/vocal_tract.py`):** 0 TTS ngoài, tự học giọng nói bằng Multi-Resolution STFT.
-
----
-
-## ✨ Tính năng nổi bật (v0.6)
-
-* 🎙️ **Giọng nói 100% Tự Tiến hóa (`soma/vocal_tract.py` — ZERO external TTS):**
-  * **Không dùng** `say`, `espeak`, `pyttsx3` hay bất kỳ model TTS dựng sẵn nào.
-  * Chính bộ não sinh 8 tín hiệu cơ thanh quản (`f0`, `voicing`, 3 cộng hưởng **Formant `F1/F2/F3`**, `openness`, `frication`, `energy`) → tổng hợp trực tiếp sóng âm **16 kHz `.wav`** thuần PyTorch, điều biến cao độ & âm lượng theo **cảm xúc nội sinh thật**.
-  * **Tai nghe khả vi (Multi-Resolution STFT):** Tự nghe lại giọng mình vừa phát và tối ưu gradient từ bập bẹ → nguyên âm/phụ âm → giọng nói riêng *(hỗ trợ thả thêm file `.wav` giọng người thật vào `data/speech_wavs/<từ>/*.wav` như Google Speech Commands / LJSpeech để bắt chước!)*.
-* 🚀 **Quy trình Train xịn trên GPU CUDA → Mang về Laptop Chat (`scripts/train_cuda_full.sh`):**
-  * Train trọn bộ 6 dataset thật (**SciQ 11.6K**, **AI Feynman**, **MiniF2F Lean 4**, **ARC-AGI**, **MBPP**, **E. coli DNA**) + tiến hóa giọng nói trên GPU CUDA (Colab/Kaggle/RunPod/NVIDIA), rồi copy thư mục `runs/cuda_full_v06/` về máy cá nhân chạy `python main.py chat --voice`.
+> **SOMA v2.0** là một sinh vật AI đa bào tự tiến hóa trong trần cứng **≤ 5,000,000 tham số** (`1 tế bào = 1,727,027` → `5 tế bào = 4,704,567`):
+> * **Tokenizer-Free (ZERO BPE):** Đọc trực tiếp **280 byte UTF-8 thô + thẻ sinh học** (`RawByteCodec`) kết hợp **H-Net Dynamic Byte-Chunking** có mask `<PAD>` nghiêm ngặt (nén động ~4 byte/chunk, 0 `<UNK>`, đọc mọi ngôn ngữ/toán/code).
+> * **3 Tầng Trí Nhớ Vô Hạn:** Tier-1 Local FlashAttention + Tier-2 **Gated DeltaNet** (trạng thái $O(1)$ liên tục với `decay_gene` đột biến đa thang thời gian) + Tier-3 **Episodic Spore Bank** (0 tham số trainable, mở rộng vô hạn qua `stream` và `/read`).
+> * **Colony Global Workspace & PQ Visual Script:** Các tế bào tranh luận song song 2 vòng (Round 1 → Bus chữ tượng hình PQ tự vẽ `8^4 = 4,096` ký tự lõi × độ dài câu vô hạn, mở rộng khi người nghe nhầm → Round 2 Cross-Attention → Quorum theo từng token).
+> * **Động cơ Nội sinh Thống nhất:** Gaussian Surprisal + EMA $k$-step Learning Progress (`arXiv:1703.01732`) + Variational Empowerment (Social, Memory, Evolutionary).
+> * **Tối ưu & Kiểm định Trung thực:** Hybrid **Muon + AdamW** (chuẩn Moonlight RMS=0.20, giữ nguyên momentum qua phân bào/phẫu thuật), Sandbox subprocess cách ly có timeout + giới hạn tài nguyên OS, checkpoint `weights_only=True` nguyên tử + `--allow-migrate`, tách sạch tập train/test **MBPP** và **MiniF2F**.
 
 ---
 
-## 📁 Cấu trúc Dự án (Modular Architecture)
+## 📁 Cấu trúc Dự án
 
 ```text
 SOMA/
-├── main.py                       # CLI: download-data | inspect | evolve | reason | chat | analyze
-├── README.md                     # Hướng dẫn cài đặt & chạy (CUDA / CPU)
-├── IDEA.md                       # Tầm nhìn & ý tưởng tiến hóa ALife → Nhà khoa học
-├── ARCHITECTURE.md               # Kiến trúc kỹ thuật CPU + RAM + ROM (≤ 5M)
-├── requirements.txt              # Thư viện Python
-├── configs/
-│   └── default.yaml              # Cấu hình siêu tham số mặc định
-├── scripts/
-│   └── train_cuda_full.sh        # Pipeline 5 giai đoạn train full trên GPU CUDA
-├── data/                         # 6 bộ Dataset khoa học thật (13,682 mẫu)
-├── voices_demo/                  # File .wav mẫu giọng nói tự tiến hóa
+├── main.py                       # CLI: download-data | prepare-corpus | pretrain-lang | inspect | evolve | reason | chat | stream | benchmark | analyze
+├── README.md                     # Hướng dẫn cài đặt & sử dụng SOMA v2.0
+├── ARCHITECTURE.md               # Kiến trúc chi tiết & phân bổ tham số (1.73M -> 4.70M <= 5M)
+├── IDEA.md                       # Triết lý Artificial Life & 3 trục vượt trần token
+├── configs/default.yaml          # Cấu hình mặc định SOMA v2.0
+├── tests/test_soma_v2.py         # Bộ pytest kiểm chứng tự động toàn bộ thuật toán & an toàn
 └── soma/
-    ├── __init__.py
-    ├── core/                     # Lõi não (CPU Looped + RAM Engram + FSQ Bus + Meta-Surgeon)
-    │   ├── bpe_tokenizer.py      # Subword BPE Tokenizer (2,048-4,096 vocab)
-    │   ├── device.py             # CUDA (+AMP/+compile) / CPU / MPS
-    │   ├── tokenizer.py          # 128-token Byte/Symbol (<THINK>/<ANS>/<MEM>/<ERR>/<TRANS>)
-    │   ├── cell.py               # LoopedCell (RoPE + QK-Norm + Cross-Attn + PonderNet)
-    │   ├── engram.py             # Engram O(1) Hashed N-gram RAM
-    │   ├── fsq_bus.py            # Kênh giao tiếp rời rạc FSQ (64 ký hiệu)
-    │   ├── surgeon.py            # MetaSurgeonPolicy (Level 1+2 tự mổ não + Rollback an toàn)
-    │   └── organism.py           # EvoOrganism (1→10 tế bào, Sparse Router, Reflection, Broca)
-    ├── modalities/               # Giác quan & Phát âm
-    │   ├── vision.py             # Tiny Visual Patch Encoder (~38K, cached)
-    │   ├── vocal_tract.py        # Warm Differentiable Neural Vocal Tract (0 external TTS)
-    │   └── io.py                 # Đọc ảnh PNG/JPG, /screen, /cam, /listen micro
-    ├── memory/                   # Trí nhớ ngoài (ROM + Hippocampus + Biên dịch)
-    │   ├── hippocampus.py        # Shared Hippocampus Verified <THINK> Pool
-    │   ├── mini_rag.py           # Mini-RAG BM25 Ground-Truth ROM (`truth_rom.jsonl`)
-    │   └── translator.py         # Statistical Decoder & Reasoning Trace Formatter
-    ├── env/                      # Vũ trụ Khoa học, Dataset thật & Sandbox
-    │   ├── datasets.py           # Tải & nạp SciQ, AI Feynman, MiniF2F, ARC, MBPP, DNA, WAV
-    │   ├── prover.py             # Mini-Mathlib / Lean 4 Kernel + Goal-State Graph
-    │   ├── universe.py           # Vũ trụ 7 kỷ nguyên đa phương thức
-    │   └── sandbox.py            # AST-Safe Sandbox (OOD, Lean 4, MBPP, ARC/DNA) + Library
-    ├── training/                 # Động cơ Tiến hóa & Huấn luyện
-    │   └── evolution.py          # Mitosis, Tournament, Apoptosis, Sleep STaR Replay
-    └── interface/                # Giao diện Tương tác Terminal
-        └── chat_session.py       # Interactive Mind (/see, /screen, /voice, /teach, /addfact, /sleep)
+    ├── core/
+    │   ├── byte_codec.py         # RawByteCodec (280 ký hiệu: 256 UTF-8 bytes + 24 thẻ sinh học)
+    │   ├── hnet_sensory.py       # HNetByteRouter nhân quả nghiêm ngặt + PAD masking + overflow telemetry
+    │   ├── deltanet.py           # Exact chunkwise WY-parallel Gated DeltaNet O(1) memory
+    │   ├── cell.py               # LoopedCell (~744K): FlashAttn + DeltaNet[ends] + mHC-2 + Gaussian JEPA + Verifier
+    │   ├── emergent_bus.py       # PQ Visual Self-Reading Bus (8^4 = 4,096 ký tự lõi, communication-need mitosis)
+    │   ├── empowerment.py        # Variational Empowerment Organ (InfoNCE Social + Memory)
+    │   ├── engram.py             # Engram O(1) hashed 2-byte + 3-byte conditional RAM
+    │   ├── surgeon.py            # MetaSurgeonPolicy (14-dim LP + Empowerment, controlled rollback)
+    │   ├── checkpoint.py         # Safe weights_only=True loader (--allow-migrate) + atomic backup writer
+    │   └── organism.py           # EvoOrganism: Colony Global Workspace, exact chunk-cached decoding, stream_infinite_text
+    ├── modalities/               # vision.py, vocal_tract.py (0 TTS ngoài), io.py
+    ├── memory/                   # spores.py (Tier-3), hippocampus.py, mini_rag.py, translator.py, evolving_lexicon.py
+    ├── env/                      # datasets.py (clean MBPP/MiniF2F splits), prover.py, sandbox.py (isolated subprocess), universe.py (dynamic batch pad), pretrain_corpus.py
+    ├── training/                 # muon.py (exact Moonlight RMS=0.20 + momentum-preserving sync), pretrain_lang.py, evolution.py
+    ├── eval/                     # benchmark.py (MMLU, ARC, SciQ, PIQA, HellaSwag, GSM8K, MATH-500, HumanEval, MBPP, MiniF2F)
+    └── interface/                # chat_session.py (/see, /screen, /cam, /read, /voice, /teach, /addfact, /surgery, /sleep)
 ```
 
 ---
 
 ## 🛠️ Cài đặt
 
-Yêu cầu **Python 3.10+**:
+Yêu cầu **Python 3.10+** và **PyTorch 2.x**:
 
 ```bash
-cd ~/Desktop/SOMA
-python3 -m venv .venv
-source .venv/bin/activate      # macOS / Linux
-```
-
-### Chế độ **CPU** (hoặc macOS)
-```bash
-pip install --upgrade pip
-pip install torch --index-url https://download.pytorch.org/whl/cpu   # Linux/Windows CPU
-# Trên macOS: pip install torch
-pip install -r requirements.txt
-```
-
-### Chế độ **NVIDIA GPU (CUDA)**
-```bash
-pip install --upgrade pip
-pip install torch --index-url https://download.pytorch.org/whl/cu124
 pip install -r requirements.txt
 ```
 
 ---
 
-## 🚀 Hướng dẫn Chạy với Dataset Thật (CUDA & CPU)
+## 🚀 Quy trình Huấn luyện & Sử dụng Chuẩn (SOMA v2.0)
 
-### Bước 1: Tải toàn bộ 5 bộ Dataset Khoa học Thật (~5–10 MB)
+### 1. Kiểm tra ngân sách tham số & kiến trúc
 ```bash
-python main.py download-data
+python main.py inspect --device cpu --data-mode synthetic
 ```
 
-### Bước 2: Kiểm tra kiến trúc & dataset thật đã nạp
+### 2. Tải dữ liệu thật & đóng gói Byte Corpus (ZERO BPE)
 ```bash
-python main.py inspect --device cpu --data-mode real      # hoặc --device cuda
+python main.py download-data --data-dir data
+python main.py prepare-corpus --corpus-dir data/corpus_v2 --data-dir data --max-mb 0
 ```
 
-### Bước 3: Train FULL Datasets trên GPU CUDA (Language-First → Khoa học, tạm tắt Voice)
-Để đạt chất lượng ngôn ngữ & suy luận cao nhất (đúng chuẩn Chinchilla ~490M tokens, BPE 2,048 từ, 10 tế bào vẫn `~4.73M ≤ 5M`), copy thư mục `SOMA` lên **Google Colab / Kaggle / RunPod / Server NVIDIA GPU** và chạy:
+### 3. Giai đoạn 1 — Pretraining Ngôn ngữ Byte-Level (Muon + H-Net + DeltaNet + MTP)
 ```bash
-pip install -r requirements.txt
-bash scripts/train_full_datasets.sh
-```
-*(Script tự chạy trọn bộ 3 pha: **Pha 1** Pretrain ngôn ngữ trên `TinyStories + Simple Wiki + FineWeb-Edu` với `train.bin` memmap + `--amp --compile` → **Pha 2** SFT trên toàn bộ 11,679 mẫu `SciQ` + Mini-RAG ROM → **Pha 3** Tiến hóa đa bào trên `AI Feynman + MiniF2F Lean 4 + E. coli DNA + ARC-AGI + MBPP`.)*
-
-Sau khi train xong, copy thư mục `runs/full_final_v08/` về máy Mac/laptop rồi chat trực tiếp:
-```bash
-python main.py chat --run-dir runs/full_final_v08 --device cpu
-```
-
-Hoặc chạy thủ công từng bước:
-```bash
-# 1. Chuẩn bị corpus pretraining & train BPE 2,048 từ (đặt --max-mb 0 để tải FULL)
-python main.py prepare-corpus --sources tinystories,simple_wiki,fineweb_edu --max-mb 500 --vocab-size 2048
-
-# 2. Pha 1: Pretrain ngôn ngữ thuần tốc độ tối đa trên CUDA
-python main.py pretrain-lang --device cuda --amp --compile --steps 15000 --batch-size 64 --grad-accum 2 --seq-len 256 --run-dir runs/full_s1_pretrain
-
-# 3. Pha 2 & 3: Nối tiếp (--resume) sang SFT SciQ & Tiến hóa 5 mảng khoa học
-python main.py evolve --device cuda --amp --resume runs/full_s1_pretrain --data-mode real --epochs language,math,proof,physics,biology,cs --steps-per-epoch 600 --batch-size 64 --run-dir runs/full_final_v08
+python main.py pretrain-lang \
+  --corpus-dir data/corpus_v2 \
+  --chat-dir data --chat-mix 0.12 \
+  --run-dir runs/soma_v2_pretrain \
+  --device cuda:0 --amp --compile \
+  --steps 12000 --batch-size 128 --grad-accum 2 --seq-len 512 \
+  --loops 16 --bptt-loops 8 --max-cells 5 \
+  --lr 2.0e-3 --warmup-steps 400
 ```
 
-#### Giai đoạn 1 — Nuôi Cell 0 (Broca Ngôn ngữ trên SciQ) + phân bào sang Toán & Vật lý (AI Feynman):
-```bash
-# Trên GPU CUDA (khuyến nghị bật --amp):
-python main.py evolve \
-  --device cuda --amp \
-  --data-mode real \
-  --epochs language,math,physics \
-  --steps-per-epoch 300 \
-  --batch-size 64 \
-  --loops 6 \
-  --max-cells 10 \
-  --run-dir runs/stage1_real
-
-# Hoặc trên CPU (gọn nhẹ):
-python main.py evolve \
-  --device cpu \
-  --data-mode real \
-  --epochs language,math,physics \
-  --steps-per-epoch 80 \
-  --batch-size 16 \
-  --loops 4 \
-  --max-cells 10 \
-  --run-dir runs/stage1_real
-```
-
-#### Giai đoạn 2 — Nối tiếp (`--resume`) sang MiniF2F Lean 4, E. coli DNA, ARC-AGI & MBPP Python:
+### 4. Giai đoạn 2 — Tiến hóa Đa bào (Mitosis + Colony Debate + Controlled Surgery + RLVR GRPO)
 ```bash
 python main.py evolve \
-  --device cuda --amp \
-  --resume runs/stage1_real \
-  --data-mode real \
-  --epochs proof,biology,cs \
-  --steps-per-epoch 400 \
-  --batch-size 64 \
-  --loops 6 \
-  --run-dir runs/stage2_real
+  --resume runs/soma_v2_pretrain \
+  --run-dir runs/soma_v2_evolved \
+  --device cuda:0 --amp \
+  --data-mode real --data-dir data \
+  --epochs language,math,proof,physics,biology,cs \
+  --steps-per-epoch 1500 --batch-size 48 \
+  --loops 16 --bptt-loops 8 --target-cells 5 --max-cells 5 \
+  --grpo-steps 100 --grpo-group 4
 ```
+*(Ghi chú: GRPO trên epoch `proof` tự động bỏ qua nếu máy chưa cài Lean 4 native + bật `--native-lean`, tránh reward hacking `simp`.)*
 
-*(Bạn cũng có thể dùng `--data-mode hybrid` để trộn 70% dataset thật + 30% mô phỏng tham số hóa, hoặc `--data-mode synthetic` khi chạy hoàn toàn offline.)*
-
-### Bước 4: Xem Reasoning từng bước + Hippocampus + 2-Pass Self-Reflection + Bản dịch Tiếng Anh
+### 5. Đọc văn bản siêu dài với VRAM $O(1)$ (Gated DeltaNet + Episodic Spores)
 ```bash
-python main.py reason --run-dir runs/stage2_real --epoch proof --data-mode real --samples 3 --reflect --device cpu
-python main.py reason --run-dir runs/stage2_real --epoch cs --data-mode real --samples 3 --reflect --device cuda
+python main.py stream --run-dir runs/soma_v2_evolved --file path/to/book.txt --window-bytes 512 --save-spores
 ```
 
-### Bước 5: Tương tác trực tiếp trên Terminal (Ngôn ngữ + Reasoning + Vision + Giọng nói + Dạy trực tiếp!)
+### 6. Trò chuyện đa giác quan & Học trực tuyến (Backup nguyên tử tự động)
 ```bash
-# Mở phiên trò chuyện tương tác trên Terminal (có giọng nói TTS với --voice)
-python main.py chat --run-dir runs/live_demo --device cpu --voice
-# (Hoặc trên CUDA: --device cuda)
+python main.py chat --run-dir runs/soma_v2_evolved --device cpu
 ```
-Trong terminal chat, bạn có thể dùng các lệnh:
-* Gõ trực tiếp câu hỏi/lời nhắn để trò chuyện và xem **cảm giác nội sinh, Loop Trace, FSQ, Broca Neural Translation, `<THINK>` và `<ANS>`**.
-* `/see <ảnh.png>` — cho mắt VLM xem một file ảnh thật.
-* `/screen` — cho mắt VLM chụp và nhìn màn hình máy tính hiện tại.
-* `/cam` — cho mắt VLM nhìn 1 khung hình webcam trực tiếp.
-* `/voice on | off` — bật/tắt **Giọng nói tự tiến hóa `.wav`** sinh trực tiếp từ Thanh quản Thần kinh của SOMA (**0 TTS ngoài**, tự lưu file vào `runs/.../voices/`).
-* `/listen` — nói chuyện qua micro (nếu đã cài `SpeechRecognition`).
-* `/teach <suy luận> | <đáp án>` — **dạy trực tiếp** cho SOMA học ngay lập tức & ghi vào Shared Hippocampus!
-* `/addfact <sự thật chuẩn>` — ghi thêm **fact vĩnh viễn vào Mini-RAG ROM (`truth_rom.jsonl`)** mà không tốn tham số não!
-* `/surgery` — kiểm tra tỷ lệ neuron chết và chạy phẫu thuật tái sinh neuron SwiGLU (*Level-2 ReDo*).
-* `/sleep` — kích hoạt Chu kỳ Ngủ (Sleep STaR Replay) & lưu checkpoint.
+Lệnh trong terminal chat: `/see <img.png>`, `/screen`, `/cam`, `/read <long_file.txt>`, `/voice on|off`, `/listen`, `/teach <think> | <ans>`, `/addfact <fact>`, `/loops <N>`, `/fast <tol|off>`, `/lang`, `/status`, `/surgery`, `/sleep`.
 
-### Bước 6: Phân tích Từ điển Ngôn ngữ Tế bào, Ký ức Hippocampus & Sổ tay Tri thức
+### 7. Chấm điểm chuẩn công nghiệp (Clean Splits)
 ```bash
-python main.py analyze --run-dir runs/stage2_real
+python main.py benchmark \
+  --run-dir runs/soma_v2_evolved \
+  --tasks arc_easy,sciq,mmlu_math,mmlu_cs,gsm8k,math500,humaneval,mbpp,minif2f \
+  --loop-sweep 8,16,24 --limit 200 --device cuda:0 --amp
 ```
 
----
-
-## 📖 Tài liệu Dự án
-* [IDEA.md](./IDEA.md) — Tầm nhìn & nguyên lý tiến hóa ALife → Nhà khoa học.
-* [ARCHITECTURE.md](./ARCHITECTURE.md) — Chi tiết kiến trúc kỹ thuật `492K → 4.32M ≤ 5M`.
-* [configs/default.yaml](./configs/default.yaml) — Cấu hình siêu tham số mặc định.
+### 8. Chạy bộ kiểm thử tự động (`pytest`)
+```bash
+pytest -q tests/test_soma_v2.py
+```

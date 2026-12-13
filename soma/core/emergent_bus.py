@@ -81,8 +81,8 @@ class EmergentLanguageBus(nn.Module):
         self,
         d_model: int = 192,
         code_dim: int = 24,
-        init_vocab: int = 4,
-        max_vocab: int = 32,
+        init_vocab: int = 2,
+        max_vocab: int = 8,
         max_msg_len: int = 8,
         min_msg_len: int = 2,
         num_strokes: int = 3,
@@ -96,9 +96,11 @@ class EmergentLanguageBus(nn.Module):
         self.num_factors = num_factors
         self.factor_dim = code_dim // num_factors
         self.init_radicals = max(2, int(init_vocab))
-        # Clamp per-factor radical cap to 32 (4 factors -> 32^4 = 1,048,576 compositional symbols!)
-        self.max_radicals = min(32, max(8, int(max_vocab) if int(max_vocab) <= 32 else 32))
-        self.vocab_size = self.max_radicals ** self.num_factors  # 1,048,576 compositional capacity!
+        # Sweet-spot per-factor radical cap (default 8 -> 8^4 = 4,096 core glyphs x unbounded utterance length L;
+        # supports up to 32 for backward compatibility with older checkpoints).
+        self.max_radicals = min(32, max(4, int(max_vocab) if int(max_vocab) <= 32 else 32))
+        self.max_vocab = self.max_radicals
+        self.vocab_size = self.max_radicals ** self.num_factors
         self.max_msg_len = max_msg_len
         self.min_msg_len = min_msg_len
         self.num_strokes = num_strokes
@@ -143,6 +145,7 @@ class EmergentLanguageBus(nn.Module):
         self.register_buffer("last_birth_step", torch.tensor(0, dtype=torch.long))
         self.last_invented_event: Optional[str] = None
         self._observed_glyph_counts: Counter[int] = Counter()
+        self._listener_err_ema: List[float] = [0.0 for _ in range(num_factors)]
 
     @property
     def num_active_symbols(self) -> int:
@@ -301,8 +304,17 @@ class EmergentLanguageBus(nn.Module):
         z_steps: torch.Tensor,   # (B, L, code_dim)
         r_steps: torch.Tensor,   # (B, L, F)
         d_steps: torch.Tensor,   # (B, L, F)
+        listener_errors: Optional[List[float]] = None,
     ) -> None:
-        """Organic Radical Mitosis: grows each radical table 4 -> 32 -> 1,048,576 compositional glyphs!"""
+        """
+        Communication-Need Radical Mitosis (Sweet-Spot Controlled):
+          - Only buds a new radical in channel k when ALL of the following hold:
+              1. Disciplined cooldown elapsed (60 / 120 / 200 steps) so vocab never floods to ceiling.
+              2. Existing radicals in channel k are genuinely saturated (min usage >= 0.03).
+              3. Communication need exists: the Eye/listener is experiencing real classification confusion
+                 (`listener_err_ema[k] >= 0.15`, or semantic collision with high residual distance when no Eye)
+                 AND a genuinely novel unrepresented concept vector appears (`mx >= max(0.50, mean_d * 1.35)`).
+        """
         self.total_steps.add_(1)
         step_now = int(self.total_steps.item())
         z_f = z_steps.view(-1, self.num_factors, self.factor_dim)
@@ -315,25 +327,39 @@ class EmergentLanguageBus(nn.Module):
             if r_f.shape[0] > 0:
                 cnt = torch.bincount(r_f[:, k].clamp(min=0, max=n_act - 1), minlength=n_act).float() / max(float(r_f.shape[0]), 1.0)
                 self.radical_usage_ema[k, :n_act].add_(0.015 * cnt[:n_act])
+            if listener_errors is not None and k < len(listener_errors):
+                self._listener_err_ema[k] = 0.90 * self._listener_err_ema[k] + 0.10 * float(listener_errors[k])
 
         min_act = min(self.active_radicals_list)
-        cooldown = 12 if min_act < 8 else (24 if min_act < 16 else 45)
+        cooldown = 60 if min_act < 4 else (120 if min_act < 6 else 200)
         if step_now - int(self.last_birth_step.item()) < cooldown:
             return
 
-        # Pick the radical channel experiencing the highest unrepresented novelty
+        # Pick the radical channel with genuine communication need (listener confusion + saturated existing radicals)
         best_k = -1
-        best_val = 0.0
+        best_score = 0.0
         best_pos = 0
+        has_listener = listener_errors is not None
         for k in range(self.num_factors):
+            n_act = int(self.active_radicals[k].item())
+            min_usage = float(self.radical_usage_ema[k, :n_act].min().item())
+            if min_usage < 0.03:
+                continue  # Existing radicals are not yet utilized; do not fragment alphabet!
+            err_k = self._listener_err_ema[k] if has_listener else 0.25
+            if has_listener and err_k < 0.15:
+                continue  # Listener decodes existing radicals cleanly -> no need to split!
+
             dk = d_f[:, k]
             pos = int(dk.argmax().item())
             mx = float(dk[pos].item())
             mean_d = float(dk.mean().item())
-            if mx >= max(0.45, mean_d * 1.30) and mx > best_val:
-                best_val = mx
-                best_k = k
-                best_pos = pos
+            # Trigger when either a distinct novel outlier stands out OR the whole channel has high distortion
+            if (mx >= max(0.50, mean_d * 1.25)) or (mean_d >= 0.70 and mx >= 0.70):
+                need_score = mx * (0.5 + err_k)
+                if need_score > best_score:
+                    best_score = need_score
+                    best_k = k
+                    best_pos = pos
 
         if best_k < 0:
             return
@@ -342,18 +368,18 @@ class EmergentLanguageBus(nn.Module):
         novel_vec = F.normalize(z_f[best_pos, best_k].detach().float(), dim=-1).to(self.radicals.dtype)
         if n_act < self.max_radicals:
             self.radicals.data[best_k, n_act].copy_(novel_vec)
-            self.radical_usage_ema[best_k, n_act] = 0.20
+            self.radical_usage_ema[best_k, n_act] = 0.15
             self.active_radicals[best_k] = n_act + 1
             self.last_birth_step.fill_(step_now)
             self.last_invented_event = (
-                f"evolved radical F{best_k}#{n_act} | radicals={self.active_radicals_list} "
-                f"(capacity={self.num_active_symbols:,} compositional glyphs!)"
+                f"evolved radical F{best_k}#{n_act} (listener_err={self._listener_err_ema[best_k]:.2f}) | "
+                f"radicals={self.active_radicals_list} (capacity={self.num_active_symbols:,} core glyphs)"
             )
         else:
             dead_r = int(self.radical_usage_ema[best_k, :n_act].argmin().item())
             if float(self.radical_usage_ema[best_k, dead_r].item()) < 0.002:
                 self.radicals.data[best_k, dead_r].copy_(novel_vec)
-                self.radical_usage_ema[best_k, dead_r] = 0.15
+                self.radical_usage_ema[best_k, dead_r] = 0.12
                 self.last_birth_step.fill_(step_now)
                 self.last_invented_event = f"recycled dormant radical F{best_k}#{dead_r}"
 
@@ -435,8 +461,9 @@ class EmergentLanguageBus(nn.Module):
 
         base_msg = self.to_dmodel(q_seq) + _sinusoidal_pos(run_len, self.d_model, device, q_seq.dtype)
 
-        # Level-2 Factored Visual Self-Reading Loop (scales cleanly to 1,048,576 glyphs!)
+        # Level-2 Factored Visual Self-Reading Loop (scales cleanly to 4,096..1M glyphs!)
         vis_signal_loss = torch.zeros((), device=device, dtype=h.dtype)
+        listener_errors: Optional[List[float]] = None
         if vision_encoder is not None:
             tablet, stroke_reg = self.compose_visual_tablet(q_seq, mask_seq)
             v_img_sz = int(getattr(vision_encoder, "image_size", 32))
@@ -467,14 +494,19 @@ class EmergentLanguageBus(nn.Module):
             if int(valid_m.sum().item()) >= 1:
                 ce_acc = torch.zeros((), device=device, dtype=torch.float32)
                 cos_acc = torch.zeros((), device=device, dtype=torch.float32)
+                listener_errors = []
                 for k in range(self.num_factors):
                     n_act_k = max(2, min(int(self.active_radicals[k].item()), self.max_radicals))
                     cb_k = F.normalize(self.radicals[k, :n_act_k].detach().float(), dim=-1)
                     rk_flat = F.normalize(read_all[:, :, k, :].reshape(-1, self.factor_dim)[valid_m], dim=-1)
                     tk_flat = F.normalize(tgt_all[:, :, k, :].reshape(-1, self.factor_dim)[valid_m], dim=-1)
                     id_k = r_seq[:, :n_fuse, k].reshape(-1)[valid_m].clamp(min=0, max=n_act_k - 1)
-                    ce_acc = ce_acc + F.cross_entropy((rk_flat @ cb_k.t()) / 0.20, id_k) / self.num_factors
+                    logits_k = (rk_flat @ cb_k.t()) / 0.20
+                    ce_acc = ce_acc + F.cross_entropy(logits_k, id_k) / self.num_factors
                     cos_acc = cos_acc + (1.0 - (rk_flat * tk_flat).sum(dim=-1)).mean() / self.num_factors
+                    with torch.no_grad():
+                        err_k = float((logits_k.argmax(dim=-1) != id_k).float().mean().item())
+                        listener_errors.append(err_k)
                 vis_signal_loss = (0.55 * ce_acc + 0.45 * cos_acc + 0.50 * stroke_reg).to(h.dtype)
             else:
                 vis_signal_loss = (0.50 * stroke_reg).to(h.dtype)
@@ -487,6 +519,7 @@ class EmergentLanguageBus(nn.Module):
                 torch.stack(z_steps, dim=1),
                 r_seq,
                 torch.stack(d_steps, dim=1),
+                listener_errors=listener_errors,
             )
             with torch.no_grad():
                 for sid_val in masked_ids[0].detach().cpu().tolist():

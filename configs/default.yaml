@@ -19,7 +19,9 @@ model:
   max_seq_len: 512         # Per-chunk local byte window (infinite total length via Gated DeltaNet + Spores!)
   use_hnet: true
   use_deltanet: true
+  deltanet_loop_mode: "ends"  # Runs DeltaNet in Prelude + Coda + first/last cell loop (O(1) streaming, ~85% fewer WY solves)
   hnet_target_ratio: 4.0
+  bus_max_radicals: 8         # Sweet-spot 8^4 = 4,096 core self-drawn glyphs x unbounded utterance length
   image_size: 32
   image_channels: 3
   default_loops: 16

@@ -485,17 +485,34 @@ class ScientificUniverse:
         images = torch.stack([s.image for s in samples], dim=0)
         next_images = torch.stack([s.next_image for s in samples], dim=0)
 
+        # Dynamic batch padding: pad ONLY to longest real sequence in this batch (rounded up to multiple of 8,
+        # capped at max_seq_len) instead of hard-padding every batch to 512 -> 3-4x faster evolution!
+        raw_fulls: List[List[int]] = []
+        raw_prompt_lens: List[int] = []
+        max_real_len = 16
+        pad_id = tokenizer.PAD_ID
+        for s in samples:
+            full_all = tokenizer.encode(s.prompt + s.full_target, max_len=max_seq_len, add_bos=True, add_eos=True)
+            real_len = len(full_all)
+            while real_len > 2 and full_all[real_len - 1] == pad_id:
+                real_len -= 1
+            prompt_only = tokenizer.encode(s.prompt, max_len=max_seq_len, add_bos=True, add_eos=False)
+            prompt_len = sum(1 for tok in prompt_only if tok != pad_id)
+            raw_fulls.append(full_all)
+            raw_prompt_lens.append(prompt_len)
+            if real_len > max_real_len:
+                max_real_len = real_len
+
+        batch_seq_len = min(max_seq_len, max(16, ((max_real_len + 7) // 8) * 8))
+
         input_ids_list: List[List[int]] = []
         target_ids_list: List[List[int]] = []
         prompt_lens_list: List[int] = []
-        for s in samples:
-            full = tokenizer.encode(s.prompt + s.full_target, max_len=max_seq_len, add_bos=True, add_eos=True)
-            prompt_only = tokenizer.encode(s.prompt, max_len=max_seq_len, add_bos=True, add_eos=False)
-            prompt_len = sum(1 for tok in prompt_only if tok != tokenizer.PAD_ID)
-
+        for full_all, prompt_len in zip(raw_fulls, raw_prompt_lens):
+            full = full_all[:batch_seq_len]
             inp = full[:-1]
             tgt = full[1:]
-            masked_tgt = [(-100 if (pos < max(prompt_len - 1, 0) or tok == tokenizer.PAD_ID) else tok) for pos, tok in enumerate(tgt)]
+            masked_tgt = [(-100 if (pos < max(prompt_len - 1, 0) or tok == pad_id) else tok) for pos, tok in enumerate(tgt)]
             input_ids_list.append(inp)
             target_ids_list.append(masked_tgt)
             prompt_lens_list.append(max(1, min(prompt_len, len(inp))))

@@ -23,9 +23,11 @@ __pycache__/
 dist/
 build/
 
-# OS & Editor files
+# OS, Archives, Local Notes & Editor files
 .DS_Store
 Thumbs.db
+Archive.zip
+docs/
 .vscode/
 .idea/
 *.swp

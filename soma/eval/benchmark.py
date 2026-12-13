@@ -23,10 +23,13 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import os
 import random
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -38,7 +41,7 @@ import torch.nn.functional as F
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
 from soma.env.datasets import RealDatasetHub, render_text_structure_32
-from soma.env.prover import verify_lean_tactic
+from soma.env.prover import check_tactic_class_match, verify_lean_tactic
 from soma.env.sandbox import eval_pot_python
 
 
@@ -174,16 +177,62 @@ def _eval_mc_items(
     )
 
 
-def _run_python_code_subprocess(code_script: str, timeout_s: float = 3.0) -> bool:
-    """Execute generated Python code + unit tests in an isolated subprocess with hard timeout."""
+def _apply_subprocess_rlimits(timeout_s: float) -> None:
+    """Apply OS-level CPU, file-size, open-FD, and memory caps inside the benchmark child process."""
     try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-c", code_script],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-        return proc.returncode == 0
+        import resource
+    except ImportError:
+        return
+    cpu_lim = max(2, int(timeout_s) + 1)
+    for res_name, soft, hard in (
+        ("RLIMIT_CPU", cpu_lim, cpu_lim + 1),
+        ("RLIMIT_FSIZE", 1 * 1024 * 1024, 1 * 1024 * 1024),
+        ("RLIMIT_NOFILE", 64, 64),
+    ):
+        res_id = getattr(resource, res_name, None)
+        if res_id is not None:
+            try:
+                cur_s, cur_h = resource.getrlimit(res_id)
+                if cur_h != resource.RLIM_INFINITY:
+                    hard = min(hard, cur_h)
+                soft = min(soft, hard)
+                resource.setrlimit(res_id, (soft, hard))
+            except Exception:
+                pass
+    # Virtual memory cap works reliably on Linux (macOS dyld reserves multi-GB virtual address space)
+    if sys.platform.startswith("linux"):
+        res_as = getattr(resource, "RLIMIT_AS", None)
+        if res_as is not None:
+            try:
+                mem_cap = 512 * 1024 * 1024
+                cur_s, cur_h = resource.getrlimit(res_as)
+                if cur_h != resource.RLIM_INFINITY:
+                    mem_cap = min(mem_cap, cur_h)
+                resource.setrlimit(res_as, (mem_cap, mem_cap))
+            except Exception:
+                pass
+
+
+def _run_python_code_subprocess(code_script: str, timeout_s: float = 3.0) -> bool:
+    """Execute generated Python code + unit tests in an isolated temp dir with OS resource limits and hard timeout."""
+    safe_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix="soma_bench_") as tmpdir:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", code_script],
+                cwd=tmpdir,
+                env=safe_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                preexec_fn=(lambda: _apply_subprocess_rlimits(timeout_s)) if os.name == "posix" else None,
+            )
+            return proc.returncode == 0
     except Exception:
         return False
 
@@ -610,7 +659,7 @@ def _eval_mbpp(
         random_baseline_pct=0.0,
         loops=loops,
         elapsed_s=round(dt, 1),
-        note="clean test split 11..510",
+        note="official unfiltered MBPP test split 11..510",
     )
 
 
@@ -623,16 +672,28 @@ def _eval_minif2f(
     limit: int,
     seed: int,
 ) -> BenchmarkResult:
+    """Evaluate strictly on the held-out MiniF2F TEST split (ZERO overlap with Valid train split!)."""
     t0 = time.time()
     hub = RealDatasetHub(data_dir, image_size=organism.image_size)
-    theorems = list(hub.minif2f)
+    theorems = list(hub.minif2f_test)
     if not theorems:
-        return BenchmarkResult("minif2f", "pass@1", 0.0, 0, 0, 0.0, loops, 0.0, note="run `download-data --datasets minif2f` first")
+        return BenchmarkResult(
+            "minif2f",
+            "lean4_pass@1",
+            0.0,
+            0,
+            0,
+            0.0,
+            loops,
+            0.0,
+            note="run `download-data --datasets minif2f` first (needs Test split)",
+        )
     rng = random.Random(seed)
     if limit > 0 and len(theorems) > limit:
         rng.shuffle(theorems)
         theorems = theorems[:limit]
 
+    has_native_lean = shutil.which("lean") is not None
     correct = 0
     organism.eval()
     for thm in theorems:
@@ -647,21 +708,30 @@ def _eval_minif2f(
             include_broca=False,
         )
         tactic = str(gen.get("answer") or "").strip()
-        _, proved, _ = verify_lean_tactic(tactic, thm, use_native_lean=False)
-        if proved:
-            correct += 1
+        if has_native_lean:
+            _, proved, _ = verify_lean_tactic(tactic, thm, use_native_lean=True)
+            if proved:
+                correct += 1
+        else:
+            if check_tactic_class_match(tactic, thm):
+                correct += 1
 
     dt = max(time.time() - t0, 1e-4)
     total = len(theorems)
     return BenchmarkResult(
         task="minif2f",
-        metric="pass@1",
+        metric="lean4_pass@1" if has_native_lean else "tactic_class_match",
         score_pct=round(100.0 * correct / max(total, 1), 2),
         correct=correct,
         total=total,
         random_baseline_pct=0.0,
         loops=loops,
         elapsed_s=round(dt, 1),
+        note=(
+            "clean MiniF2F-Test split (verified by native Lean 4)"
+            if has_native_lean
+            else "clean MiniF2F-Test split (HEURISTIC tactic-class match ONLY; install lean4 for formal proof)"
+        ),
     )
 
 

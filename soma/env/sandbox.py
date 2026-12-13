@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import ast
+import atexit
 import json
 import math
+import os
 import re
+import select
+import subprocess
+import sys
+import tempfile
+import threading
 import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .prover import verify_lean_tactic
 from .universe import ScientificSample
 
 
+# Clamped math primitives for OOD symbolic curve-fitting (protects against candidate formula overflow)
 _ALLOWED_FUNCS = {
     "sin": math.sin,
     "cos": math.cos,
@@ -38,6 +46,59 @@ _ALLOWED_BINOPS = {
 _ALLOWED_UNARYOPS = {
     ast.UAdd: lambda a: +a,
     ast.USub: lambda a: -a,
+}
+
+
+# Exact (unclamped, domain-checked) math primitives for user-facing chat <CALC>
+def _chat_sqrt(v: float) -> float:
+    if v < 0.0:
+        raise ValueError("sqrt domain error")
+    return math.sqrt(v)
+
+
+def _chat_log(v: float) -> float:
+    if v <= 0.0:
+        raise ValueError("log domain error")
+    return math.log(v)
+
+
+def _chat_exp(v: float) -> float:
+    if v > 700.0:
+        raise OverflowError("exp overflow")
+    return math.exp(v)
+
+
+def _chat_pow(a: float, b: float) -> float:
+    if abs(b) > 100.0:
+        raise OverflowError("exponent magnitude exceeds safe chat bound")
+    if a == 0.0 and b < 0.0:
+        raise ZeroDivisionError("0 to negative power")
+    if a < 0.0 and not float(b).is_integer():
+        raise ValueError("negative base with fractional exponent")
+    res = a ** b
+    if isinstance(res, complex) or math.isnan(res) or math.isinf(res) or abs(res) > 1e300:
+        raise OverflowError("power overflow")
+    return float(res)
+
+
+_CHAT_FUNCS = {
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "exp": _chat_exp,
+    "log": _chat_log,
+    "ln": _chat_log,
+    "abs": abs,
+    "sqrt": _chat_sqrt,
+}
+
+_CHAT_BINOPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b if b != 0.0 else float("nan"),
+    ast.Mod: lambda a, b: a % b if b != 0.0 else float("nan"),
+    ast.Pow: _chat_pow,
 }
 
 _SAFE_PY_BUILTINS = {
@@ -102,6 +163,44 @@ def safe_eval_expression(expr: str, var_value: float) -> Optional[float]:
         return None
 
 
+def safe_eval_chat_math(expr: str) -> Optional[float]:
+    """
+    Exact, domain-honest AST math evaluator for interactive chat `<CALC>`:
+      - Never clamps exponents at 6 (`2^10 = 1024`, `10^400` -> `None` instead of fake `1000000`).
+      - Never silently clamps invalid domains (`sqrt(-4)` -> `None`, `log(0)` -> `None`).
+    """
+    expr = expr.strip()
+    if not expr or len(expr) > 96:
+        return None
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.BinOp) and type(node.op) in _CHAT_BINOPS:
+            return float(_CHAT_BINOPS[type(node.op)](_eval(node.left), _eval(node.right)))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_UNARYOPS:
+            return float(_ALLOWED_UNARYOPS[type(node.op)](_eval(node.operand)))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CHAT_FUNCS:
+            if len(node.args) != 1 or node.keywords:
+                raise ValueError("Only 1-arg whitelisted math functions allowed.")
+            return float(_CHAT_FUNCS[node.func.id](_eval(node.args[0])))
+        raise ValueError(f"Disallowed AST node: {type(node).__name__}")
+
+    try:
+        val = _eval(tree)
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return val
+    except Exception:
+        return None
+
+
 _MATH_EXPR_RE = re.compile(
     r"(?:(?:sqrt|sin|cos|tan|exp|log|ln|abs)\s*\([^()]+\)|\([\d.\s\+\-\*\/\^\%]+\)|[\d.]+)(?:\s*[\+\-\*\/\^\%]\s*(?:(?:sqrt|sin|cos|tan|exp|log|ln|abs)\s*\([^()]+\)|\([\d.\s\+\-\*\/\^\%]+\)|[\d.]+))+|(?:sqrt|sin|cos|tan|exp|log|ln|abs)\s*\(\s*-?[\d.]+(?:\s*[\+\-\*\/\^\%]\s*-?[\d.]+)*\s*\)"
 )
@@ -110,8 +209,8 @@ _MATH_EXPR_RE = re.compile(
 def try_eval_user_math(user_text: str) -> Optional[tuple[str, str]]:
     """
     Zero-parameter Artificial Life Sandbox Reflex Organ (<CALC>):
-    Safely evaluates concrete arithmetic/math expressions in a user's message via AST sandbox
-    (0 neural params, <1ms latency) so the tiny 5M brain can explain verified exact answers!
+    Safely evaluates concrete arithmetic/math expressions in a user's message via exact AST sandbox
+    (0 neural params, <1ms latency) so the tiny <=5M brain can explain verified exact answers!
     """
     m = _MATH_EXPR_RE.search(user_text.replace("×", "*").replace("÷", "/"))
     if not m:
@@ -121,19 +220,19 @@ def try_eval_user_math(user_text: str) -> Optional[tuple[str, str]]:
     # Reject expressions containing free symbolic variables (x, t) so we only auto-calc concrete numbers
     if re.search(r"\b[xt]\b", py_expr):
         return None
-    val = safe_eval_expression(py_expr, var_value=0.0)
+    val = safe_eval_chat_math(py_expr)
     if val is None:
         return None
-    if abs(val - round(val)) < 1e-9:
+    if abs(val) < 1e15 and abs(val - round(val)) < 1e-9:
         fmt = str(int(round(val)))
     else:
-        fmt = f"{val:.6g}"
+        fmt = f"{val:.10g}"
     return raw_expr, fmt
 
 
 def _is_safe_python_snippet(code: str) -> bool:
     """Strictly block imports, dunder attribute access, and dangerous calls before sandboxed Python execution."""
-    if not code or len(code) > 512 or "__" in code:
+    if not code or len(code) > 768 or "__" in code:
         return False
     try:
         with warnings.catch_warnings():
@@ -149,11 +248,236 @@ def _is_safe_python_snippet(code: str) -> bool:
     return True
 
 
-def eval_pot_python(thinking_text: str) -> Optional[str]:
+_ISOLATED_WORKER_CODE = r"""
+import json, math, os, signal, sys, warnings
+
+SAFE_BUILTINS = {
+    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
+    "enumerate": enumerate, "filter": filter, "float": float, "int": int,
+    "len": len, "list": list, "map": map, "max": max, "min": min,
+    "range": range, "reversed": reversed, "round": round, "set": set,
+    "sorted": sorted, "str": str, "sum": sum, "tuple": tuple, "zip": zip,
+}
+
+try:
+    import resource
+    for rname, cap in (("RLIMIT_FSIZE", 0), ("RLIMIT_NOFILE", 32)):
+        rid = getattr(resource, rname, None)
+        if rid is not None:
+            try:
+                _, cur_h = resource.getrlimit(rid)
+                h = cap if cur_h == resource.RLIM_INFINITY else min(cap, cur_h)
+                resource.setrlimit(rid, (h, h))
+            except Exception:
+                pass
+    if sys.platform.startswith("linux"):
+        rid = getattr(resource, "RLIMIT_AS", None)
+        if rid is not None:
+            try:
+                cap = 256 * 1024 * 1024
+                _, cur_h = resource.getrlimit(rid)
+                h = cap if cur_h == resource.RLIM_INFINITY else min(cap, cur_h)
+                resource.setrlimit(rid, (h, h))
+            except Exception:
+                pass
+except Exception:
+    pass
+
+class _StepTimeout(Exception):
+    pass
+
+def _alarm_handler(_signum, _frame):
+    raise _StepTimeout("timeout")
+
+if hasattr(signal, "SIGALRM"):
+    signal.signal(signal.SIGALRM, _alarm_handler)
+
+def _set_timer(sec):
+    if hasattr(signal, "setitimer"):
+        signal.setitimer(signal.ITIMER_REAL, sec)
+
+def _clear_timer():
+    if hasattr(signal, "setitimer"):
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+
+for raw_line in sys.stdin:
+    raw_line = raw_line.strip()
+    if not raw_line:
+        continue
+    try:
+        req = json.loads(raw_line)
+        mode = req.get("mode")
+        code = req.get("code", "")
+        t_lim = float(req.get("timeout_s", 1.0))
+        env = {"__builtins__": SAFE_BUILTINS, "math": math}
+        if mode == "pot":
+            _set_timer(t_lim)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    exec(compile(code, "<pot_sandbox>", "exec"), env, env)
+            finally:
+                _clear_timer()
+            val = env.get("ans")
+            if val is None:
+                nums = [v for k, v in env.items() if k not in {"__builtins__", "math"} and isinstance(v, (int, float)) and not isinstance(v, bool)]
+                val = nums[-1] if nums else None
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or math.isnan(float(val)) or math.isinf(float(val)):
+                out = {"ok": False, "val": None}
+            else:
+                fval = float(val)
+                sval = str(int(round(fval))) if (abs(fval) < 1e15 and abs(fval - round(fval)) < 1e-9) else f"{fval:.6g}"
+                out = {"ok": True, "val": sval}
+        elif mode == "mbpp":
+            tests = req.get("tests", [])
+            _set_timer(t_lim)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    exec(compile(code, "<mbpp_sandbox>", "exec"), env, env)
+            except _StepTimeout:
+                _clear_timer()
+                out = {"valid": True, "all_ok": False, "score": 0.18, "note": "runtime err: TimeoutError"}
+                sys.stdout.write(json.dumps(out) + "\n")
+                sys.stdout.flush()
+                continue
+            except Exception as exc:
+                _clear_timer()
+                out = {"valid": True, "all_ok": False, "score": 0.18, "note": f"runtime err: {type(exc).__name__}"}
+                sys.stdout.write(json.dumps(out) + "\n")
+                sys.stdout.flush()
+                continue
+            finally:
+                _clear_timer()
+            if not tests:
+                out = {"valid": True, "all_ok": False, "score": 0.30, "note": "no safe unit tests"}
+            else:
+                passed = 0
+                last_err = ""
+                for t in tests:
+                    _set_timer(t_lim)
+                    try:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", SyntaxWarning)
+                            exec(compile(t, "<mbpp_test>", "exec"), env, env)
+                        passed += 1
+                    except _StepTimeout:
+                        last_err = "TimeoutError"
+                    except Exception as exc:
+                        last_err = type(exc).__name__
+                    finally:
+                        _clear_timer()
+                frac = passed / len(tests)
+                score = round(0.30 + 0.70 * frac, 4)
+                all_ok = passed == len(tests)
+                note = (
+                    f"passed all {passed}/{len(tests)} MBPP unit tests"
+                    if all_ok
+                    else f"passed {passed}/{len(tests)} MBPP tests ({last_err or 'AssertionError'})"
+                )
+                out = {"valid": True, "all_ok": all_ok, "score": score, "note": note}
+        else:
+            out = {"ok": False}
+    except _StepTimeout:
+        _clear_timer()
+        out = {"ok": False, "timeout": True}
+    except Exception:
+        _clear_timer()
+        out = {"ok": False}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"""
+
+
+class _IsolatedPythonSandbox:
+    """
+    Persistent isolated subprocess executor for PoT (`<PY>`) and MBPP verification.
+    Never executes model-generated code inside the training process; enforces OS resource limits
+    and hard wall-clock timeouts (`<= 1.5s`), killing and respawning the worker on hang/OOM.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._tmpdir: Optional[tempfile.TemporaryDirectory[str]] = None
+        atexit.register(self.close)
+
+    def _ensure_started(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._kill_proc()
+        if self._tmpdir is None:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="soma_pot_")
+        safe_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self._proc = subprocess.Popen(
+            [sys.executable, "-I", "-u", "-c", _ISOLATED_WORKER_CODE],
+            cwd=self._tmpdir.name,
+            env=safe_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        return self._proc
+
+    def _kill_proc(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._kill_proc()
+            if self._tmpdir is not None:
+                try:
+                    self._tmpdir.cleanup()
+                except Exception:
+                    pass
+                self._tmpdir = None
+
+    def run(self, payload: Dict[str, Any], timeout_s: float = 1.5) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            try:
+                proc = self._ensure_started()
+                assert proc.stdin is not None and proc.stdout is not None
+                req = dict(payload)
+                req["timeout_s"] = max(0.2, min(timeout_s * 0.75, timeout_s - 0.1))
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+
+                if os.name == "posix":
+                    ready, _, _ = select.select([proc.stdout], [], [], timeout_s)
+                    if not ready:
+                        self._kill_proc()
+                        return None
+                line = proc.stdout.readline()
+                if not line:
+                    self._kill_proc()
+                    return None
+                return json.loads(line)
+            except Exception:
+                self._kill_proc()
+                return None
+
+
+_SANDBOX_WORKER = _IsolatedPythonSandbox()
+
+
+def eval_pot_python(thinking_text: str, timeout_s: float = 1.5) -> Optional[str]:
     """
     Zero-parameter Program-of-Thoughts (<PY>) Executor:
-    Extracts and safely executes `py: ...` assignment steps emitted inside `<THINK>` (e.g.
-    `py: total = 10 * 15; ans = total - 45`) and returns the exact verified number!
+    Extracts and safely executes `py: ...` assignment steps inside an isolated subprocess with hard timeout
+    (never hangs or crashes training even on `sum(range(10**10))`!).
     """
     t = thinking_text.strip()
     if not t:
@@ -167,29 +491,17 @@ def eval_pot_python(thinking_text: str) -> Optional[str]:
     snippet = snippet.replace("^", "**")
     if not _is_safe_python_snippet(snippet):
         return None
-    env: Dict[str, object] = {"__builtins__": _SAFE_PY_BUILTINS, "math": math}
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            exec(compile(snippet, "<pot_sandbox>", "exec"), env, env)
-    except Exception:
+    res = _SANDBOX_WORKER.run({"mode": "pot", "code": snippet}, timeout_s=timeout_s)
+    if not res or not res.get("ok"):
         return None
-    val = env.get("ans")
-    if val is None:
-        # Fallback to last assigned numeric variable
-        nums = [v for k, v in env.items() if k not in {"__builtins__", "math"} and isinstance(v, (int, float))]
-        if not nums:
-            return None
-        val = nums[-1]
-    if not isinstance(val, (int, float)) or math.isnan(float(val)) or math.isinf(float(val)):
-        return None
-    fval = float(val)
-    return str(int(round(fval))) if abs(fval - round(fval)) < 1e-9 else f"{fval:.6g}"
+    val = res.get("val")
+    return str(val) if val is not None else None
 
 
-def verify_python_mbpp_detailed(code_str: str, tests: List[str]) -> tuple[bool, bool, float, str]:
+def verify_python_mbpp_detailed(code_str: str, tests: List[str], timeout_s: float = 1.5) -> tuple[bool, bool, float, str]:
     """
-    Verify a synthesized multi-line Python function against real assert unit tests with DENSE process rewards:
+    Verify a synthesized multi-line Python function against real assert unit tests in an isolated subprocess
+    with OS limits, hard timeout, and DENSE process rewards:
       - 0.00: syntax/safety error
       - 0.18: valid AST Python syntax
       - 0.30: defines/runs cleanly with 0 runtime errors
@@ -197,37 +509,19 @@ def verify_python_mbpp_detailed(code_str: str, tests: List[str]) -> tuple[bool, 
     """
     if not _is_safe_python_snippet(code_str):
         return False, False, 0.0, "invalid/unsafe python syntax"
-    env: Dict[str, object] = {"__builtins__": _SAFE_PY_BUILTINS, "math": math}
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            exec(compile(code_str, "<mbpp_sandbox>", "exec"), env, env)
-    except Exception as exc:
-        return True, False, 0.18, f"runtime err: {type(exc).__name__}"
-
     valid_tests = [t for t in tests if _is_safe_python_snippet(t)]
     if not valid_tests:
         return True, False, 0.30, "no safe unit tests"
 
-    passed_count = 0
-    last_err = ""
-    for t in valid_tests:
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                exec(compile(t, "<mbpp_test>", "exec"), env, env)
-            passed_count += 1
-        except Exception as exc:
-            last_err = f"{type(exc).__name__}"
-    frac = passed_count / len(valid_tests)
-    dense_score = round(0.30 + 0.70 * frac, 4)
-    all_ok = passed_count == len(valid_tests)
-    note = (
-        f"passed all {passed_count}/{len(valid_tests)} MBPP unit tests"
-        if all_ok
-        else f"passed {passed_count}/{len(valid_tests)} MBPP tests ({last_err or 'AssertionError'})"
+    res = _SANDBOX_WORKER.run({"mode": "mbpp", "code": code_str, "tests": valid_tests}, timeout_s=timeout_s)
+    if res is None:
+        return True, False, 0.18, "runtime err: TimeoutError"
+    return (
+        bool(res.get("valid", True)),
+        bool(res.get("all_ok", False)),
+        float(res.get("score", 0.18)),
+        str(res.get("note", "sandbox execution failed")),
     )
-    return True, all_ok, dense_score, note
 
 
 def verify_python_mbpp(code_str: str, tests: List[str]) -> tuple[bool, bool, str]:

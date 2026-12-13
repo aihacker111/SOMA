@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from soma.core.byte_codec import BYTE_VOCAB_SIZE
+from soma.core.checkpoint import save_organism_checkpoint
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
 from .evolution import _LiveProgressBar
@@ -79,10 +80,11 @@ class LanguagePretrainer:
         self.rng = np.random.default_rng(seed)
 
         # Static chunk cap for H-Net during fixed-length pretraining (clean multiple of 32 -> 0 torch.compile recompiles!)
+        # Allocate generous headroom (~seq_len / 2.0, e.g. 512 -> 256 chunks) so early compression (~1.7-2.5 B/ch)
+        # never overflows 30-50% of bytes into the final chunk slot (keeping train & inference distributions aligned!).
         self.fixed_chunks: Optional[int] = None
         if self.organism.use_hnet and seq_len >= 64:
-            # Target ~4.0x compression -> allocate ~seq_len/3.2 rounded to multiple of 32 (e.g. 512 -> 160 chunks!)
-            est = max(32, int(round((seq_len / 3.2) / 32.0)) * 32)
+            est = max(64, int(math.ceil((seq_len / 2.0) / 32.0)) * 32)
             self.fixed_chunks = min(seq_len, est)
 
         train_bin = corpus_dir / "train.bin"
@@ -101,10 +103,11 @@ class LanguagePretrainer:
             self.chat_data, self.chat_dialog_count = self._build_chat_token_buffer(chat_dir)
 
         if self.use_muon:
+            # With exact Moonlight RMS=0.20 scaling in HybridMuonAdamW, muon_lr_mult=1.0 matches AdamW LR!
             self.optimizer = build_hybrid_muon_optimizer(
                 self.organism.named_parameters(),
                 base_lr=lr,
-                muon_lr_mult=3.5,
+                muon_lr_mult=1.0,
                 weight_decay=0.04,
             )
         else:
@@ -242,10 +245,11 @@ class LanguagePretrainer:
         return lr
 
     @torch.no_grad()
-    def evaluate_val(self, batch_size: int, eval_batches: int = 4, loops: Optional[int] = None) -> tuple[float, float, float]:
+    def evaluate_val(self, batch_size: int, eval_batches: int = 4, loops: Optional[int] = None) -> tuple[float, float, float, float]:
         self.organism.eval()
         losses = []
         ratios = []
+        overflows = []
         for _ in range(eval_batches):
             x, y_both = self._sample_packed_batch("val", batch_size)
             y1 = y_both[:, :-1]
@@ -254,10 +258,13 @@ class LanguagePretrainer:
                 loss = F.cross_entropy(out.logits.reshape(-1, out.logits.size(-1)), y1.reshape(-1))
             losses.append(float(loss.item()))
             ratios.append(float(out.compression_ratio.item()))
+            ov = getattr(out, "overflow_pct", None)
+            overflows.append(float(ov.item()) if isinstance(ov, torch.Tensor) else float(ov or 0.0))
         mean_loss = sum(losses) / max(len(losses), 1)
         bpb = mean_loss / math.log(2.0)  # Standard Bits-Per-Byte metric for tokenizer-free models!
         mean_ratio = sum(ratios) / max(len(ratios), 1)
-        return mean_loss, bpb, mean_ratio
+        mean_ov = sum(overflows) / max(len(overflows), 1)
+        return mean_loss, bpb, mean_ratio, mean_ov
 
     def save_checkpoint(self, step: int, val_loss: float, val_bpb: float) -> None:
         tok_fname = "byte_codec.json" if self.organism.vocab_size == BYTE_VOCAB_SIZE else "bpe_tokenizer.json"
@@ -265,57 +272,13 @@ class LanguagePretrainer:
             src = self.corpus_dir / fname
             if src.exists():
                 shutil.copy2(src, self.run_dir / fname)
-        if tok_fname == "byte_codec.json" and not (self.run_dir / tok_fname).exists() and hasattr(self.tokenizer, "save"):
-            self.tokenizer.save(self.run_dir / tok_fname)
-
-        ckpt_path = self.run_dir / "organism.pt"
-        torch.save(
-            {
-                "config": {
-                    "version": "2.0",
-                    "d_model": self.organism.d_model,
-                    "n_heads": self.organism.n_heads,
-                    "n_kv_heads": self.organism.n_kv_heads,
-                    "mlp_hidden": self.organism.mlp_hidden,
-                    "n_blocks_per_cell": self.organism.n_blocks_per_cell,
-                    "prelude_layers": self.organism.prelude_layers,
-                    "coda_layers": self.organism.coda_layers,
-                    "engram_buckets": self.organism.engram_buckets,
-                    "engram_dim": self.organism.engram_dim,
-                    "jepa_hidden": self.organism.jepa_hidden,
-                    "vocab_size": self.organism.vocab_size,
-                    "max_seq_len": self.organism.max_seq_len,
-                    "image_size": self.organism.image_size,
-                    "image_channels": self.organism.image_channels,
-                    "default_loops": self.organism.default_loops,
-                    "max_loops": self.organism.max_loops,
-                    "max_cells": self.organism.max_cells,
-                    "top_k_cells": self.organism.top_k_cells,
-                    "num_cells": self.organism.num_cells,
-                    "use_hnet": self.organism.use_hnet,
-                    "use_deltanet": self.organism.use_deltanet,
-                    "tokenizer_file": tok_fname,
-                },
-                "cell_metadata": [
-                    {
-                        "index": i,
-                        "specialty": c.specialty,
-                        "generation": c.generation,
-                        "default_loops": c.default_loops,
-                        "decay_gene": [round(float(v), 3) for v in c.decay_gene.detach().cpu().tolist()],
-                        "fitness_ema": round(float(c.fitness_ema.item()), 4),
-                        "usage_ema": round(float(c.usage_ema.item()), 4),
-                    }
-                    for i, c in enumerate(self.organism.cells)
-                ],
-                "pretrain_stats": {"step": step, "val_loss": round(val_loss, 4), "val_bpb": round(val_bpb, 4)},
-                "parameter_breakdown": self.organism.parameter_breakdown(),
-                "state_dict": {
-                    k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
-                    for k, v in self.organism.state_dict().items()
-                },
-            },
-            ckpt_path,
+        save_organism_checkpoint(
+            self.organism,
+            self.run_dir,
+            tokenizer=self.tokenizer,
+            tokenizer_file=tok_fname,
+            extra={"pretrain_stats": {"step": int(step), "val_loss": round(float(val_loss), 4), "val_bpb": round(float(val_bpb), 4)}},
+            backup=False,
         )
 
     def train(
@@ -413,12 +376,12 @@ class LanguagePretrainer:
                 acc_loops = float(acc_loops_t.item())
                 last_lm_disp = acc_lm
                 pre_bar.clear()
-                val_loss, val_bpb, val_comp = self.evaluate_val(batch_size=batch_size, eval_batches=2, loops=loops)
+                val_loss, val_bpb, val_comp, val_ov = self.evaluate_val(batch_size=batch_size, eval_batches=2, loops=loops)
                 last_val_loss, last_val_bpb = val_loss, val_bpb
                 print(
                     f"  step {step:5d}/{total_steps} | lr={lr:.2e} | "
                     f"lm={acc_lm:.4f} mtp={acc_mtp:.4f} | val_lm={val_loss:.4f} (bpb={val_bpb:.3f}) | "
-                    f"hnet={val_comp:.2f}B/ch emp={acc_emp:.2f} | loops={acc_loops:.1f} | {byt_s:,.0f} B/s",
+                    f"hnet={val_comp:.2f}B/ch (ov={val_ov*100:.1f}%) emp={acc_emp:.2f} | loops={acc_loops:.1f} | {byt_s:,.0f} B/s",
                     flush=True,
                 )
                 with self.metrics_path.open("a", encoding="utf-8") as f:
@@ -432,6 +395,7 @@ class LanguagePretrainer:
                                 "val_lm": round(val_loss, 4),
                                 "val_bpb": round(val_bpb, 4),
                                 "hnet_ratio": round(val_comp, 3),
+                                "hnet_overflow_pct": round(val_ov, 4),
                                 "mem_emp_mi": round(acc_emp, 3),
                                 "bytes_seen": step * tokens_per_step,
                             }

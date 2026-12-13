@@ -206,17 +206,19 @@ class MiniRAGTruthStore:
         if chat_texts:
             self.fit_background_corpus(chat_texts)
 
-        # 2. Index verified domain knowledge into external ROM
+        # 2. Index clean background domain knowledge into external ROM (NEVER index eval Q&A answers or proof tactics!)
         added = 0
         for rec in getattr(real_hub, "feynman", [])[:max_per_dataset]:
             if self.add_fact("physics", rec.eq_id, f"{rec.eq_id}: {rec.expr_1d} (var {rec.var_name})", "AI-Feynman", persist=False):
                 added += 1
         for rec in getattr(real_hub, "sciq", [])[:max_per_dataset]:
-            if self.add_fact("language", rec.answer, f"{rec.question} -> {rec.explanation} [{rec.answer}]", "SciQ", persist=False):
-                added += 1
-        for task in getattr(real_hub, "minif2f", [])[:max_per_dataset]:
-            if self.add_fact("proof", task.name, f"{task.statement} closes via {task.reference_tactic}", "MiniF2F", persist=False):
-                added += 1
+            # Index ONLY general explanatory support text when it does NOT directly leak the exact Q&A answer string
+            expl = rec.explanation.strip()
+            ans_low = rec.answer.strip().lower()
+            if len(expl) >= 32 and (not ans_low or ans_low not in expl.lower()):
+                if self.add_fact("language", rec.question[:32], expl[:180], "SciQ-Support", persist=False):
+                    added += 1
+        # NOTE: MiniF2F reference tactics are deliberately NOT indexed into ROM so proofs are never leaked.
         return added
 
     @staticmethod

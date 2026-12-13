@@ -849,16 +849,23 @@ def download_real_datasets(data_dir: Path, which: Optional[List[str]] = None) ->
                 out.write_bytes(raw)
                 status[name] = f"OK ({len(raw) / 1024:.1f} KB -> {out.name})"
             elif name == "minif2f":
-                lean_dir = data_dir / "minif2f_lean4"
-                lean_dir.mkdir(parents=True, exist_ok=True)
-                count = 0
+                valid_dir = data_dir / "minif2f_lean4" / "valid"
+                test_dir = data_dir / "minif2f_lean4" / "test"
+                valid_dir.mkdir(parents=True, exist_ok=True)
+                test_dir.mkdir(parents=True, exist_ok=True)
+                n_valid, n_test = 0, 0
                 with zipfile.ZipFile(io.BytesIO(raw)) as zf:
                     for member in zf.namelist():
-                        if ("/MiniF2F/Valid/" in member or "/MiniF2F/Test/" in member) and member.endswith(".lean"):
-                            fname = Path(member).name
-                            (lean_dir / fname).write_bytes(zf.read(member))
-                            count += 1
-                status[name] = f"OK ({count} real Lean 4 Olympiad theorems -> minif2f_lean4/)"
+                        if not member.endswith(".lean"):
+                            continue
+                        fname = Path(member).name
+                        if "/MiniF2F/Valid/" in member:
+                            (valid_dir / fname).write_bytes(zf.read(member))
+                            n_valid += 1
+                        elif "/MiniF2F/Test/" in member:
+                            (test_dir / fname).write_bytes(zf.read(member))
+                            n_test += 1
+                status[name] = f"OK ({n_valid} Valid + {n_test} Test Lean 4 theorems -> minif2f_lean4/valid & test)"
             elif name == "arc_agi":
                 arc_dir = data_dir / "arc_agi"
                 arc_dir.mkdir(parents=True, exist_ok=True)
@@ -1051,7 +1058,9 @@ class RealDatasetHub:
         self.code_instruct: List[CodeInstructRecord] = []
         self.speech_wavs: List[VoiceWavRecord] = []
         self.feynman: List[FeynmanRecord] = []
-        self.minif2f: List[LeanTheoremTask] = []
+        self.minif2f_valid: List[LeanTheoremTask] = []  # Train/Valid split ONLY (ZERO test leak!)
+        self.minif2f_test: List[LeanTheoremTask] = []   # Official MiniF2F Test split ONLY (benchmark ONLY!)
+        self.minif2f: List[LeanTheoremTask] = self.minif2f_valid  # Backward-compatible alias -> train/valid ONLY
         self.arc: List[ArcRecord] = []
         self.mbpp: List[MbppRecord] = []       # Clean TRAIN-ONLY split (task_id < 11 or task_id > 510)
         self.mbpp_test: List[MbppRecord] = []  # Official Google MBPP TEST split (11 <= task_id <= 510, ZERO train leak!)
@@ -1074,7 +1083,8 @@ class RealDatasetHub:
             "sciq_language": len(self.sciq),
             "speech_wavs": len(self.speech_wavs),
             "aifeynman_physics": len(self.feynman),
-            "minif2f_lean4": len(self.minif2f),
+            "minif2f_valid_train": len(self.minif2f_valid),
+            "minif2f_test_clean": len(self.minif2f_test),
             "arc_agi_visual_cs": len(self.arc),
             "mbpp_train": len(self.mbpp),
             "mbpp_test_clean": len(self.mbpp_test),
@@ -1264,51 +1274,108 @@ class RealDatasetHub:
                 return False
         return True
 
+    @staticmethod
+    def _parse_minif2f_file(p: Path) -> Optional[LeanTheoremTask]:
+        """Parse a full Lean 4 theorem declaration preserving hypotheses and goal (not truncated to 48 chars)."""
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        pattern = re.compile(r"(theorem\s+([A-Za-z0-9_']+)\s*(.*?):=\s*)(?:by|sorry)", re.DOTALL)
+        m = pattern.search(text)
+        if not m:
+            return None
+        header_prefix = m.group(1).strip()
+        name = m.group(2).strip()
+        raw_sig = " ".join(m.group(3).split())
+        if ":" not in raw_sig:
+            return None
+
+        # Find the top-level `:` separating binders/hypotheses from the goal statement
+        depth = 0
+        split_idx = -1
+        for i, ch in enumerate(raw_sig):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0:
+                split_idx = i
+        if split_idx < 0:
+            split_idx = raw_sig.rfind(":")
+        hypotheses = raw_sig[:split_idx].strip()
+        goal = raw_sig[split_idx + 1 :].strip()
+        if not goal:
+            return None
+
+        full_stmt = f"{hypotheses} ⊢ {goal}" if hypotheses else goal
+        if len(full_stmt) > 260:
+            full_stmt = full_stmt[:257].rstrip() + "..."
+
+        # Preserve imports + exact theorem declaration header for native Lean 4 compiler checks
+        import_lines = [ln for ln in text.splitlines() if ln.strip().startswith(("import ", "open ", "set_option "))]
+        full_lean_src = ("\n".join(import_lines) + "\n" if import_lines else "") + header_prefix + " by"
+
+        low_name = name.lower()
+        if "algebra" in low_name or "poly" in low_name or "+" in goal or "*" in goal:
+            ref_tac = "ring"
+            accepted = ("ring", "linarith", "nlinarith", "omega", "simp", "norm_num")
+            tags = ("proof", "algebra_simp", "ring_tactic")
+        elif "numbertheory" in low_name or "mod" in goal or "∣" in goal:
+            ref_tac = "omega"
+            accepted = ("omega", "norm_num", "simp", "ring")
+            tags = ("proof", "modular_cycle", "ring_tactic")
+        else:
+            ref_tac = "norm_num"
+            accepted = ("norm_num", "simp", "linarith", "omega", "ring")
+            tags = ("proof", "identity", "algebra_simp")
+
+        return LeanTheoremTask(
+            name=name,
+            statement=full_stmt,
+            thinking_trace=f"minif2f {name[:24]}; analyze hypotheses then try {ref_tac}",
+            reference_tactic=ref_tac,
+            accepted_tactics=accepted,
+            concept_tags=tags,
+            goal_complexity=min(4, max(1, len(goal) // 20)),
+            source_kind="minif2f",
+            full_lean_source=full_lean_src,
+        )
+
     def _load_minif2f(self) -> None:
+        """
+        Load MiniF2F Lean 4 Olympiad theorems with STRICT Valid/Test isolation (ZERO train/test leak!):
+          - `minif2f_lean4/valid/*.lean` -> `self.minif2f_valid` (train/dev ONLY)
+          - `minif2f_lean4/test/*.lean`  -> `self.minif2f_test`  (benchmark ONLY)
+        Legacy flat layout fallback: deterministically splits flat `minif2f_lean4/*.lean` 50/50 by filename hash
+        with zero overlap until re-downloaded.
+        """
         lean_dir = self.data_dir / "minif2f_lean4"
         if not lean_dir.exists():
             return
-        # Match Lean 4 theorem headers ending in `:= by` or `:= sorry`
-        pattern = re.compile(r"theorem\s+([A-Za-z0-9_']+)\s*(.*?):=\s*(?:by|sorry)", re.DOTALL)
-        for p in sorted(lean_dir.glob("*.lean")):
-            text = p.read_text(encoding="utf-8", errors="ignore")
-            m = pattern.search(text)
-            if not m:
-                continue
-            name = m.group(1).strip()
-            body = " ".join(m.group(2).split())
-            if ":" not in body:
-                continue
-            # Extract the concluding goal after the last top-level `:` outside parentheses/braces
-            goal = body.split(":")[-1].strip()
-            if not goal:
-                continue
-            goal_compact = goal[:48].strip()
-            low_name = name.lower()
-            if "algebra" in low_name or "poly" in low_name or "+" in goal_compact or "*" in goal_compact:
-                ref_tac = "ring"
-                accepted = ("ring", "linarith", "nlinarith", "omega", "simp", "norm_num")
-                tags = ("proof", "algebra_simp", "ring_tactic")
-            elif "numbertheory" in low_name or "mod" in goal_compact or "∣" in goal_compact:
-                ref_tac = "omega"
-                accepted = ("omega", "norm_num", "simp", "ring")
-                tags = ("proof", "modular_cycle", "ring_tactic")
-            else:
-                ref_tac = "norm_num"
-                accepted = ("norm_num", "simp", "linarith", "omega", "ring")
-                tags = ("proof", "identity", "algebra_simp")
+        valid_dir = lean_dir / "valid"
+        test_dir = lean_dir / "test"
+        if valid_dir.exists() or test_dir.exists():
+            if valid_dir.exists():
+                for p in sorted(valid_dir.glob("*.lean")):
+                    task = self._parse_minif2f_file(p)
+                    if task is not None:
+                        self.minif2f_valid.append(task)
+            if test_dir.exists():
+                for p in sorted(test_dir.glob("*.lean")):
+                    task = self._parse_minif2f_file(p)
+                    if task is not None:
+                        self.minif2f_test.append(task)
+        else:
+            import hashlib
 
-            self.minif2f.append(
-                LeanTheoremTask(
-                    name=name,
-                    statement=goal_compact,
-                    thinking_trace=f"minif2f {name[:18]}; try {ref_tac}",
-                    reference_tactic=ref_tac,
-                    accepted_tactics=accepted,
-                    concept_tags=tags,
-                    goal_complexity=min(4, max(1, len(goal_compact) // 10)),
-                )
-            )
+            for p in sorted(lean_dir.glob("*.lean")):
+                task = self._parse_minif2f_file(p)
+                if task is None:
+                    continue
+                h = int(hashlib.sha256(p.name.encode("utf-8")).hexdigest()[:8], 16)
+                if h % 2 == 0:
+                    self.minif2f_valid.append(task)
+                else:
+                    self.minif2f_test.append(task)
+        self.minif2f = self.minif2f_valid
 
     def _load_arc(self) -> None:
         arc_dir = self.data_dir / "arc_agi"
@@ -1372,23 +1439,25 @@ class RealDatasetHub:
                 tests = [str(t).strip() for t in row.get("test_list", []) if str(t).strip()]
                 if not raw_code or not text or not tests:
                     continue
-                # Validate full multi-line Python syntax (NO truncation to 1-line!)
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", SyntaxWarning)
-                        ast.parse(raw_code, mode="exec")
-                except SyntaxError:
-                    continue
-                if len(raw_code) > 420:
-                    continue
+                is_official_test = 11 <= task_id <= 510
+                if not is_official_test:
+                    # Validate compact multi-line Python syntax on train split only (never filter official test split!)
+                    try:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", SyntaxWarning)
+                            ast.parse(raw_code, mode="exec")
+                    except SyntaxError:
+                        continue
+                    if len(raw_code) > 420:
+                        continue
                 rec = MbppRecord(
                     task_id=task_id,
-                    prompt_text=text[:180],
+                    prompt_text=text if is_official_test else text[:180],
                     code=raw_code,
                     short_expr=raw_code,
-                    tests=tests[:3],
+                    tests=tests if is_official_test else tests[:3],
                 )
-                if 11 <= task_id <= 510:
+                if is_official_test:
                     self.mbpp_test.append(rec)
                 else:
                     self.mbpp.append(rec)
@@ -1777,9 +1846,9 @@ class RealDatasetHub:
     def sample_real_proof(self, rng: random.Random):
         from .universe import ScientificSample
 
-        if not self.minif2f:
+        if not self.minif2f_valid:
             return None
-        task = rng.choice(self.minif2f)
+        task = rng.choice(self.minif2f_valid)
         img = render_goal_graph_32(task.statement, task.goal_complexity, solved=False, size=self.image_size)
         nxt = render_goal_graph_32(task.statement, task.goal_complexity, solved=True, size=self.image_size)
         return ScientificSample(

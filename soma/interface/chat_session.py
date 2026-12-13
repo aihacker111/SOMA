@@ -1,10 +1,10 @@
-"""Interactive Multimodal Terminal Mind for SOMA v0.7:
-  - Language + Looped <THINK> Reasoning + Dual FSQ Translation (Statistical + Broca Neural)
-  - 3-Tier Memory: CPU (Looped Cells) + RAM (Engram O(1)) + ROM (Mini-RAG BM25 + /addfact)
+"""Interactive Multimodal Terminal Mind for SOMA v2.0:
+  - Tokenizer-Free UTF-8 + Looped <THINK> Reasoning + Dual PQ Visual Bus Translation
+  - 3-Tier Infinite Memory: FlashAttn + Gated DeltaNet + Episodic Spores + Mini-RAG ROM (/addfact, /read)
   - Real Vision (/see <img_path>, /screen, /cam)
   - 100% Self-Evolved Warm Neural Voice (/voice on|off -> 16kHz .wav, ZERO external TTS) + /listen Mic
   - Live Homeostasis / Intrinsic Feeling state (Curiosity, Comfort, Energy)
-  - Online Teaching (/teach <think> | <ans>) + Sleep Consolidation (/sleep)
+  - Online Teaching (/teach <think> | <ans>) + Sleep Consolidation (/sleep) with atomic backup
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from soma.core.byte_codec import BYTE_VOCAB_SIZE
+from soma.core.checkpoint import save_organism_checkpoint
 from soma.core.device import RuntimeDevice, autocast_context
 from soma.core.organism import EvoOrganism
 from soma.core.surgeon import apply_redo_neuron_surgery, measure_dormant_swiglu_ratio
@@ -301,61 +302,11 @@ class InteractiveTerminalMind:
         print(f"  [Sleep] Consolidated {done} replay step(s), pruned {pruned_lex} weak lexicon synapse(s), restored energy=1.00, saved checkpoint to {self.run_dir}")
 
     def save_state(self) -> None:
-        ckpt_path = self.run_dir / "organism.pt"
-        tok_file = None
-        if self.organism.vocab_size == BYTE_VOCAB_SIZE:
-            tok_file = "byte_codec.json"
-            if not (self.run_dir / tok_file).exists() and hasattr(self.tokenizer, "save"):
-                self.tokenizer.save(self.run_dir / tok_file)
-        elif (self.run_dir / "bpe_tokenizer.json").exists():
-            tok_file = "bpe_tokenizer.json"
-
-        torch.save(
-            {
-                "config": {
-                    "version": "2.0",
-                    "d_model": self.organism.d_model,
-                    "n_heads": self.organism.n_heads,
-                    "n_kv_heads": self.organism.n_kv_heads,
-                    "mlp_hidden": self.organism.mlp_hidden,
-                    "n_blocks_per_cell": self.organism.n_blocks_per_cell,
-                    "prelude_layers": self.organism.prelude_layers,
-                    "coda_layers": self.organism.coda_layers,
-                    "engram_buckets": self.organism.engram_buckets,
-                    "engram_dim": self.organism.engram_dim,
-                    "jepa_hidden": self.organism.jepa_hidden,
-                    "vocab_size": self.organism.vocab_size,
-                    "max_seq_len": self.organism.max_seq_len,
-                    "image_size": self.organism.image_size,
-                    "image_channels": self.organism.image_channels,
-                    "default_loops": self.organism.default_loops,
-                    "max_loops": self.organism.max_loops,
-                    "max_cells": self.organism.max_cells,
-                    "top_k_cells": self.organism.top_k_cells,
-                    "num_cells": self.organism.num_cells,
-                    "use_hnet": self.organism.use_hnet,
-                    "use_deltanet": self.organism.use_deltanet,
-                    "tokenizer_file": tok_file,
-                },
-                "cell_metadata": [
-                    {
-                        "index": i,
-                        "specialty": c.specialty,
-                        "generation": c.generation,
-                        "default_loops": c.default_loops,
-                        "decay_gene": [round(float(v), 3) for v in c.decay_gene.detach().cpu().tolist()],
-                        "fitness_ema": round(float(c.fitness_ema.item()), 4),
-                        "usage_ema": round(float(c.usage_ema.item()), 4),
-                    }
-                    for i, c in enumerate(self.organism.cells)
-                ],
-                "parameter_breakdown": self.organism.parameter_breakdown(),
-                "state_dict": {
-                    k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
-                    for k, v in self.organism.state_dict().items()
-                },
-            },
-            ckpt_path,
+        save_organism_checkpoint(
+            self.organism,
+            self.run_dir,
+            tokenizer=self.tokenizer,
+            backup=True,
         )
         if hasattr(self.organism, "spore_bank"):
             self.organism.spore_bank.save(self.run_dir / "episodic_spores.pt")
@@ -726,6 +677,29 @@ class InteractiveTerminalMind:
                     f"decay_gene={dg} fitness={c.fitness_ema.item():.4f}"
                 )
             print()
+            return True
+
+        if cmd == "/read":
+            if not arg:
+                print("  Usage: /read /path/to/long_document.txt   (streams unbounded text via DeltaNet + Spores)")
+                return True
+            fpath = Path(arg).expanduser()
+            if not fpath.exists() or not fpath.is_file():
+                print(f"  [Stream] File not found: {fpath}")
+                return True
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+            stats_s = self.organism.stream_infinite_text(
+                text=text,
+                tokenizer=self.tokenizer,
+                window_bytes=min(self.organism.max_seq_len, 512),
+                loops=self.loops,
+                record_spores=True,
+            )
+            print(
+                f"  [Stream] Absorbed '{fpath.name}' ({stats_s['total_bytes']:,} bytes across "
+                f"{stats_s['windows']} DeltaNet window(s)) | budded={stats_s['spores_budded']} spore(s) | "
+                f"total_spores={stats_s['total_spores']}"
+            )
             return True
 
         if cmd == "/see":

@@ -115,10 +115,11 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     buf.mul_(mom).add_(g)
                     upd = g.add(buf, alpha=mom) if nesterov else buf
                     orth = _newton_schulz_orthogonalize(upd, steps=ns_steps)
-                    # Exact Moonlight / Muon RMS aspect-ratio scaling: 0.2 * sqrt(max(r, c)) / sqrt(c) = 0.2 * sqrt(max(1, r/c))
-                    rms_scale = 0.2 * math.sqrt(max(float(p.shape[0]), float(p.shape[1])))
-                    # Normalize by Frobenius scaling already inside orth (~sqrt(min(r, c))) -> exact target update RMS ~0.2
-                    step_scale = rms_scale / math.sqrt(float(min(p.shape[0], p.shape[1])))
+                    # Exact Moonlight / Muon RMS scaling:
+                    # For semi-orthogonal UV^T of shape (r, c), ||UV^T||_F^2 = min(r, c) so
+                    # RMS(UV^T) = sqrt(min(r, c) / (r * c)) = 1 / sqrt(max(r, c)).
+                    # Multiplying by 0.2 * sqrt(max(r, c)) yields exact elementwise update RMS = 0.20 (matching AdamW)!
+                    step_scale = 0.2 * math.sqrt(max(float(p.shape[0]), float(p.shape[1])))
                     if wd > 0.0:
                         p.mul_(1.0 - lr * wd)
                     p.add_(orth, alpha=-lr * step_scale)
@@ -151,17 +152,13 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         return loss
 
 
-def build_hybrid_muon_optimizer(
+def _partition_muon_groups(
     named_params: Iterable[Tuple[str, nn.Parameter]],
-    base_lr: float = 2.0e-3,
-    muon_lr_mult: float = 3.5,
-    weight_decay: float = 0.04,
+    base_lr: float,
+    muon_lr_mult: float,
+    weight_decay: float,
     group_lr_scales: Optional[Dict[int, float]] = None,
-) -> HybridMuonAdamW:
-    """
-    Cleanly partition parameters into Muon (2D hidden linear matrices) vs AdamW (embeddings, norms, 1D/genes),
-    supporting per-parameter LR scales (e.g., slower mother cells during multicellular evolution!).
-    """
+) -> List[Dict[str, object]]:
     buckets: Dict[Tuple[bool, float], List[nn.Parameter]] = {}
     exclude_substrings = ("token_emb", "engram_ram.table_", "loop_step_emb", "radicals", "codebook", "mhc_logits")
 
@@ -191,7 +188,62 @@ def build_hybrid_muon_optimizer(
                 "weight_decay": weight_decay if use_muon else (weight_decay * 0.5),
             }
         )
+    return groups
+
+
+def build_hybrid_muon_optimizer(
+    named_params: Iterable[Tuple[str, nn.Parameter]],
+    base_lr: float = 2.0e-3,
+    muon_lr_mult: float = 1.0,
+    weight_decay: float = 0.04,
+    group_lr_scales: Optional[Dict[int, float]] = None,
+) -> HybridMuonAdamW:
+    """
+    Cleanly partition parameters into Muon (2D hidden linear matrices) vs AdamW (embeddings, norms, 1D/genes),
+    supporting per-parameter LR scales (e.g., slower mother cells during multicellular evolution!).
+    With exact Moonlight RMS=0.20 scaling, `muon_lr_mult=1.0` matches AdamW LR directly.
+    """
+    groups = _partition_muon_groups(
+        named_params,
+        base_lr=base_lr,
+        muon_lr_mult=muon_lr_mult,
+        weight_decay=weight_decay,
+        group_lr_scales=group_lr_scales,
+    )
     return HybridMuonAdamW(groups, lr=base_lr, weight_decay=weight_decay)
+
+
+def sync_hybrid_muon_optimizer(
+    optimizer: HybridMuonAdamW,
+    named_params: Iterable[Tuple[str, nn.Parameter]],
+    base_lr: float,
+    muon_lr_mult: float = 1.0,
+    weight_decay: float = 0.04,
+    group_lr_scales: Optional[Dict[int, float]] = None,
+) -> HybridMuonAdamW:
+    """
+    Synchronize optimizer param groups after mitosis, apoptosis, or surgery WITHOUT wiping momentum/Adam states!
+    Every surviving Parameter keeps its exact `optimizer.state[p]` buffers intact; only removed params are pruned
+    and newly spawned cell parameters start fresh.
+    """
+    new_groups = _partition_muon_groups(
+        named_params,
+        base_lr=base_lr,
+        muon_lr_mult=muon_lr_mult,
+        weight_decay=weight_decay,
+        group_lr_scales=group_lr_scales,
+    )
+    live_ids = {id(p) for g in new_groups for p in g["params"]}  # type: ignore[union-attr]
+    # Prune dead parameters (e.g. removed via apoptosis/merge) while keeping 100% of surviving states
+    stale_keys = [p for p in list(optimizer.state.keys()) if id(p) not in live_ids]
+    for p in stale_keys:
+        del optimizer.state[p]
+
+    # Rebuild param_groups cleanly with Optimizer defaults so existing state dict stays attached to live tensors
+    optimizer.param_groups.clear()
+    for g in new_groups:
+        optimizer.add_param_group(g)
+    return optimizer
 
 
 def set_hybrid_muon_lr(optimizer: torch.optim.Optimizer, base_lr: float) -> None:

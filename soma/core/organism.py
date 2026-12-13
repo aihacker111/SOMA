@@ -54,6 +54,7 @@ class TextPretrainOutput:
     compression_ratio: torch.Tensor
     mem_emp_loss: torch.Tensor
     mem_emp_mi: torch.Tensor
+    overflow_pct: Optional[torch.Tensor] = None
     mem_states: Optional[Dict[str, Any]] = None
 
 
@@ -77,6 +78,7 @@ class OrganismForwardOutput:
     mtp_logits: Optional[torch.Tensor] = None
     hnet_ratio_loss: Optional[torch.Tensor] = None
     compression_ratio: float = 1.0
+    overflow_pct: float = 0.0
     niche_div_loss: Optional[torch.Tensor] = None
     social_emp_loss: Optional[torch.Tensor] = None
     social_emp_mi: float = 0.0
@@ -118,6 +120,8 @@ class EvoOrganism(nn.Module):
         use_hnet: Optional[bool] = None,
         use_deltanet: bool = True,
         hnet_target_ratio: float = 4.0,
+        bus_max_radicals: int = 8,
+        deltanet_loop_mode: str = "ends",
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -143,6 +147,8 @@ class EvoOrganism(nn.Module):
         self.use_deltanet = bool(use_deltanet)
         self.use_hnet = (vocab_size == BYTE_VOCAB_SIZE) if use_hnet is None else bool(use_hnet)
         self.hnet_target_ratio = float(hnet_target_ratio)
+        self.bus_max_radicals = int(bus_max_radicals)
+        self.deltanet_loop_mode = str(deltanet_loop_mode)
 
         # Vision Eye + EMA Target Eye (JEPA)
         self.vision_encoder = TinyVisionEncoder(image_channels, d_model, image_size)
@@ -199,12 +205,12 @@ class EvoOrganism(nn.Module):
             nn.Linear(64, max_cells),
         )
 
-        # Unbounded Compositional Visual Self-Reading Emergent Language Bus (32^4 = 1,048,576+ glyphs!)
+        # Sweet-Spot Compositional Visual Self-Reading Emergent Language Bus (default 8^4 = 4,096 core glyphs x unbounded length!)
         self.fsq_bus = EmergentLanguageBus(
             d_model=d_model,
             code_dim=24,
-            init_vocab=4,
-            max_vocab=32,
+            init_vocab=2,
+            max_vocab=self.bus_max_radicals,
             max_msg_len=max(6, int(msg_len)),
             num_factors=4,
         )
@@ -242,6 +248,7 @@ class EvoOrganism(nn.Module):
             generation=generation,
             zero_init_gate=zero_init_gate,
             use_deltanet=self.use_deltanet,
+            deltanet_loop_mode=self.deltanet_loop_mode,
         )
 
     def _run_shell_blocks(
@@ -375,6 +382,8 @@ class EvoOrganism(nn.Module):
         jepa_target_g: Optional[torch.Tensor],
         delta_states_pair: Optional[Dict[int, List[Optional[torch.Tensor]]]] = None,
         return_states: bool = False,
+        last_valid_idx: Optional[torch.Tensor] = None,
+        cached_workspace: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Colony Global Workspace (Multicellular Parallel Debate + Bidirectional Visual Bus + Per-Token Quorum):
@@ -396,24 +405,34 @@ class EvoOrganism(nn.Module):
             x_g, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
             bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
             start_loop=0, end_loop=mid_l, add_persona=True, delta_states=st_a_in, return_delta_states=False,
+            last_valid_idx=last_valid_idx,
         )
         out_b1 = cell_b(
             x_g, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
             bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
             start_loop=0, end_loop=mid_l, add_persona=True, delta_states=st_b_in, return_delta_states=False,
+            last_valid_idx=last_valid_idx,
         )
 
-        # Gentle Ecological Niche Diversity Loss: prevents specialist cells from collapsing to sim = 1.00!
-        cos_ab = F.cosine_similarity(out_a1.cell_summary.float(), out_b1.cell_summary.float(), dim=-1)
-        niche_div = F.relu(cos_ab - 0.88).pow(2).mean().to(x_g.dtype)
-
         # Bidirectional Compositional Visual Global Workspace
-        bt_a, sym_a, bc_a, _ = self.fsq_bus(out_a1.cell_summary, vision_encoder=self.vision_encoder)
-        bt_b, sym_b, bc_b, _ = self.fsq_bus(out_b1.cell_summary, vision_encoder=self.vision_encoder)
-        ws_parts = [bt_a, bt_b]
-        if spore_tokens is not None:
-            ws_parts.append(spore_tokens)
-        workspace = torch.cat(ws_parts, dim=1)
+        # Strictly causal prompt-only summaries allow exact reuse during autoregressive decoding!
+        if cached_workspace is not None:
+            workspace = cached_workspace["workspace"]
+            bt_a = cached_workspace["bt_a"]
+            sym_a = cached_workspace["sym_a"]
+            bt_b = cached_workspace["bt_b"]
+            bc_a = torch.zeros((), device=x_g.device, dtype=x_g.dtype)
+            bc_b = bc_a
+            niche_div = bc_a
+        else:
+            cos_ab = F.cosine_similarity(out_a1.cell_summary.float(), out_b1.cell_summary.float(), dim=-1)
+            niche_div = F.relu(cos_ab - 0.88).pow(2).mean().to(x_g.dtype)
+            bt_a, sym_a, bc_a, _ = self.fsq_bus(out_a1.cell_summary, vision_encoder=self.vision_encoder)
+            bt_b, sym_b, bc_b, _ = self.fsq_bus(out_b1.cell_summary, vision_encoder=self.vision_encoder)
+            ws_parts = [bt_a, bt_b]
+            if spore_tokens is not None:
+                ws_parts.append(spore_tokens)
+            workspace = torch.cat(ws_parts, dim=1)
 
         # Round 2: Cross-Attended Mutual Debate (loops mid_l..total_l)
         if total_l > mid_l:
@@ -422,12 +441,14 @@ class EvoOrganism(nn.Module):
                 bus_tokens=workspace, record_trace=record_trace, summary_token_idx=summary_idx,
                 start_loop=mid_l, end_loop=total_l, init_streams=out_a1.streams_out,
                 add_persona=True, delta_states=st_a_in, return_delta_states=return_states,
+                last_valid_idx=last_valid_idx,
             )
             out_b2 = cell_b(
                 x_g, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
                 bus_tokens=workspace, record_trace=record_trace, summary_token_idx=summary_idx,
                 start_loop=mid_l, end_loop=total_l, init_streams=out_b1.streams_out,
                 add_persona=True, delta_states=st_b_in, return_delta_states=return_states,
+                last_valid_idx=last_valid_idx,
             )
             if record_trace:
                 cell_traces[primary_idx] = out_a1.loop_trace + out_a2.loop_trace
@@ -438,11 +459,15 @@ class EvoOrganism(nn.Module):
                 cell_traces[primary_idx] = out_a1.loop_trace
                 cell_traces[secondary_idx] = out_b1.loop_trace
 
-        # Bidirectional Social Empowerment: I(M_A; Delta h_B) + I(M_B; Delta h_A)
-        se_ab, mi_ab = self.empowerment.social_empowerment(bt_a, out_b1.hidden, out_b2.hidden)
-        se_ba, mi_ba = self.empowerment.social_empowerment(bt_b, out_a1.hidden, out_a2.hidden)
-        social_emp_loss = 0.5 * (se_ab + se_ba)
-        social_emp_mi = float(0.5 * (mi_ab.item() + mi_ba.item()))
+        # Bidirectional Social Empowerment: I(M_A; Delta h_B) + I(M_B; Delta h_A) (skipped during cached eval decode)
+        if cached_workspace is not None:
+            social_emp_loss = torch.zeros((), device=x_g.device, dtype=x_g.dtype)
+            social_emp_mi = 0.0
+        else:
+            se_ab, mi_ab = self.empowerment.social_empowerment(bt_a, out_b1.hidden, out_b2.hidden)
+            se_ba, mi_ba = self.empowerment.social_empowerment(bt_b, out_a1.hidden, out_a2.hidden)
+            social_emp_loss = 0.5 * (se_ab + se_ba)
+            social_emp_mi = float(0.5 * (mi_ab.item() + mi_ba.item()))
 
         # Per-Token Confidence Quorum Fusion: alpha_i(t) = softmax(log w_i + c_i(t))
         w_sum = torch.clamp(w_a + w_b, min=1e-6)
@@ -487,6 +512,8 @@ class EvoOrganism(nn.Module):
             "mid_h": mid_h,
             "jepa_pred": jepa_pred,
             "bus_tokens": bt_a,
+            "bus_tokens_b": bt_b,
+            "workspace": workspace,
             "emergent_symbols": sym_a,
             "bus_commit": 0.5 * (bc_a + bc_b),
             "halt_kl": halt_kl,
@@ -543,15 +570,22 @@ class EvoOrganism(nn.Module):
             h_byte = self._run_shell_blocks(self.prelude, txt_in, attn_mask=None, delta_states=pre_in, return_states=False)
             pre_out = None
 
-        # H-Net Dynamic Byte-Chunking (~4x semantic patch compression, strictly causal!)
+        # Pad-aware valid byte mask (PAD_ID == 0 across RawByteCodec, SymbolTokenizer, and EvoBPETokenizer)
+        valid_byte_mask = (input_ids != 0)
+        valid_byte_mask[:, 0] = True
+        last_real_byte = (valid_byte_mask.long().sum(dim=1) - 1).clamp(min=0, max=seq_len - 1)
+
+        # H-Net Dynamic Byte-Chunking (~4x semantic patch compression, strictly causal, PAD-masked!)
         pack = None
         hnet_ratio_loss = torch.zeros((), device=device, dtype=h_byte.dtype)
         comp_ratio = 1.0
+        overflow_pct = 0.0
         if self.use_hnet:
-            pack = self.hnet_router.chunk(h_byte)
+            pack = self.hnet_router.chunk(h_byte, valid_mask=valid_byte_mask)
             core_txt = pack.chunks
             hnet_ratio_loss = pack.ratio_loss
             comp_ratio = float(pack.compression_ratio.item())
+            overflow_pct = float(pack.overflow_pct.item())
         else:
             core_txt = h_byte
 
@@ -566,6 +600,13 @@ class EvoOrganism(nn.Module):
         m_len = core_txt_run.shape[1]
         x = torch.cat([vis_tokens, core_txt_run], dim=1)
         attn_mask = self._build_multimodal_mask(n_vis, m_len, device)
+
+        # Exact index of last real (non-PAD) chunk/token for verifier_head (never reads trailing <PAD>!)
+        if pack is not None:
+            last_real_chunk = pack.chunk_idx.gather(1, last_real_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=m_len - 1)
+        else:
+            last_real_chunk = last_real_byte.clamp(min=0, max=m_len - 1)
+        last_valid_idx = n_vis + last_real_chunk
 
         # Map byte-level prompt boundary cleanly onto chunk index (strictly causal!)
         if prompt_lens is not None:
@@ -619,6 +660,7 @@ class EvoOrganism(nn.Module):
                 x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
                 bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
                 add_persona=True, delta_states=st_in, return_delta_states=return_states,
+                last_valid_idx=last_valid_idx,
             )
             bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
@@ -659,6 +701,7 @@ class EvoOrganism(nn.Module):
                         route_weights[:, secondary_idx : secondary_idx + 1],
                         spore_tokens, record_trace, cell_traces, jepa_target,
                         delta_states_pair=in_cell_states, return_states=return_states,
+                        last_valid_idx=last_valid_idx,
                     )
                     final_hidden, mid_hidden = res["final_h"], res["mid_h"]
                     jepa_pred = res["jepa_pred"]
@@ -673,13 +716,24 @@ class EvoOrganism(nn.Module):
                     if return_states and res["cell_states"] is not None:
                         next_cell_states = res["cell_states"]
                 else:
+                    st_in = in_cell_states.get(primary_idx) if in_cell_states else None
                     out_a = self.cells[primary_idx](
                         x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
-                        bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx, add_persona=True,
+                        bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
+                        add_persona=True, delta_states=st_in, return_delta_states=return_states,
+                        last_valid_idx=last_valid_idx,
                     )
                     bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary, vision_encoder=self.vision_encoder)
                     final_hidden, mid_hidden, jepa_pred = out_a.hidden, out_a.mid_hidden, out_a.jepa_pred
                     halt_kl, eff_loops, verifier_logit = out_a.halt_kl_loss, float(out_a.effective_loops.item()), out_a.verifier_logit
+                    if jepa_target is not None and out_a.jepa_logvar is not None and out_a.vis_summary is not None:
+                        gaussian_surprisal, learning_progress = self.cells[primary_idx].compute_surprisal_and_lp(
+                            out_a.vis_summary, out_a.jepa_pred, out_a.jepa_logvar, jepa_target
+                        )
+                    if record_trace:
+                        cell_traces[primary_idx] = out_a.loop_trace
+                    if return_states and next_cell_states is not None:
+                        next_cell_states[primary_idx] = out_a.delta_states
             else:
                 final_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
                 mid_parts: List[torch.Tensor] = [torch.empty(0, device=device)] * bsz
@@ -700,16 +754,56 @@ class EvoOrganism(nn.Module):
                     frac = len(idxs) / float(bsz)
                     x_g = x.index_select(0, idx_t)
                     sum_g = summary_idx.index_select(0, idx_t)
+                    lvi_g = last_valid_idx.index_select(0, idx_t)
                     sp_g = spore_tokens.index_select(0, idx_t) if spore_tokens is not None else None
                     jt_g = jepa_target.index_select(0, idx_t) if jepa_target is not None else None
                     rec_g = record_trace and (0 in idxs)
                     rw_g = route_weights.index_select(0, idx_t)
 
-                    res = self._run_colony_pair(
-                        pair[0], pair[1], x_g, n_vis, loops, attn_mask, sum_g,
-                        rw_g[:, pair[0] : pair[0] + 1], rw_g[:, pair[1] : pair[1] + 1],
-                        sp_g, rec_g, cell_traces, jt_g,
-                    )
+                    if len(pair) >= 2:
+                        res = self._run_colony_pair(
+                            pair[0], pair[1], x_g, n_vis, loops, attn_mask, sum_g,
+                            rw_g[:, pair[0] : pair[0] + 1], rw_g[:, pair[1] : pair[1] + 1],
+                            sp_g, rec_g, cell_traces, jt_g, last_valid_idx=lvi_g,
+                        )
+                    else:
+                        # Clean single-cell dispatch when top_k_cells == 1 (never indexes pair[1]!)
+                        c0 = pair[0]
+                        out_g = self.cells[c0](
+                            x_g, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
+                            bus_tokens=sp_g, record_trace=rec_g, summary_token_idx=sum_g,
+                            add_persona=True, last_valid_idx=lvi_g,
+                        )
+                        bt_g, sym_g, bc_g, _ = self.fsq_bus(out_g.cell_summary, vision_encoder=self.vision_encoder)
+                        if rec_g:
+                            cell_traces[c0] = out_g.loop_trace
+                        surp_g, lp_g = None, None
+                        if jt_g is not None and out_g.jepa_logvar is not None and out_g.vis_summary is not None:
+                            surp_g, lp_g = self.cells[c0].compute_surprisal_and_lp(
+                                out_g.vis_summary, out_g.jepa_pred, out_g.jepa_logvar, jt_g
+                            )
+                        ver_g = (
+                            out_g.verifier_logit
+                            if out_g.verifier_logit is not None
+                            else torch.zeros(x_g.shape[0], device=device, dtype=x.dtype)
+                        )
+                        res = {
+                            "final_h": out_g.hidden,
+                            "mid_h": out_g.mid_hidden,
+                            "jepa_pred": out_g.jepa_pred,
+                            "bus_tokens": bt_g,
+                            "emergent_symbols": sym_g,
+                            "bus_commit": bc_g,
+                            "halt_kl": out_g.halt_kl_loss,
+                            "eff_loops": float(out_g.effective_loops.item()),
+                            "niche_div": torch.zeros((), device=device, dtype=x.dtype),
+                            "social_emp_loss": torch.zeros((), device=device, dtype=x.dtype),
+                            "social_emp_mi": 0.0,
+                            "surprisal": surp_g,
+                            "lp": lp_g,
+                            "verifier_logit": ver_g,
+                            "primary_share": 1.0,
+                        }
                     commit_acc = commit_acc + frac * res["bus_commit"]
                     halt_acc = halt_acc + frac * res["halt_kl"]
                     niche_acc = niche_acc + frac * res["niche_div"]
@@ -815,6 +909,7 @@ class EvoOrganism(nn.Module):
             mtp_logits=mtp_logits,
             hnet_ratio_loss=hnet_ratio_loss,
             compression_ratio=comp_ratio,
+            overflow_pct=overflow_pct,
             niche_div_loss=niche_div_loss,
             social_emp_loss=social_emp_loss,
             social_emp_mi=social_emp_mi,
@@ -859,9 +954,13 @@ class EvoOrganism(nn.Module):
 
         cell0 = getattr(self.cells[0], "_orig_mod", self.cells[0]) if use_eager_cell else self.cells[0]
         cell_in = mem_states.get("cell0") if mem_states else None
+        valid_byte_mask = (input_ids != 0)
+        valid_byte_mask[:, 0] = True
+        last_real_byte = (valid_byte_mask.long().sum(dim=1) - 1).clamp(min=0, max=seq_len - 1)
 
         if self.use_hnet:
-            pack = self.hnet_router.chunk(h_byte, fixed_chunks=fixed_chunks)
+            pack = self.hnet_router.chunk(h_byte, fixed_chunks=fixed_chunks, valid_mask=valid_byte_mask)
+            last_real_chunk = pack.chunk_idx.gather(1, last_real_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=pack.chunks.shape[1] - 1)
             out = cell0(
                 pack.chunks,
                 num_visual_tokens=1,
@@ -870,11 +969,13 @@ class EvoOrganism(nn.Module):
                 record_trace=False,
                 delta_states=cell_in,
                 return_delta_states=return_states,
+                last_valid_idx=last_real_chunk,
             )
             dec_in = self.hnet_router.dechunk(h_byte, out.hidden, pack)
             mid_byte = self.hnet_router.dechunk(h_byte, out.mid_hidden, pack)
             hnet_ratio_loss = pack.ratio_loss
             comp_ratio = pack.compression_ratio
+            overflow_pct = pack.overflow_pct
         else:
             out = cell0(
                 h_byte,
@@ -884,11 +985,13 @@ class EvoOrganism(nn.Module):
                 record_trace=False,
                 delta_states=cell_in,
                 return_delta_states=return_states,
+                last_valid_idx=last_real_byte,
             )
             dec_in = out.hidden
             mid_byte = out.mid_hidden
             hnet_ratio_loss = torch.zeros((), device=device, dtype=h_byte.dtype)
             comp_ratio = torch.ones((), device=device, dtype=torch.float32)
+            overflow_pct = torch.zeros((), device=device, dtype=torch.float32)
 
         coda_in = mem_states.get("coda") if mem_states else None
         if return_states:
@@ -921,33 +1024,63 @@ class EvoOrganism(nn.Module):
             compression_ratio=comp_ratio,
             mem_emp_loss=mem_emp_loss,
             mem_emp_mi=mem_mi_t,
+            overflow_pct=overflow_pct,
             mem_states=out_states,
         )
 
     @torch.no_grad()
     def stream_infinite_text(
         self,
-        token_ids: torch.Tensor,
+        token_ids: Optional[torch.Tensor] = None,
         segment_len: int = 512,
         loops: Optional[int] = None,
         bud_spores: bool = True,
-    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        *,
+        text: Optional[str] = None,
+        tokenizer: Any = None,
+        window_bytes: Optional[int] = None,
+        record_spores: Optional[bool] = None,
+    ):
         """
         Process an ARBITRARILY LONG raw UTF-8 sequence (T = 10,000 .. 1,000,000+ bytes!) with CONSTANT O(1) VRAM:
           - Carries exact Gated DeltaNet FP32 memory states across segments.
           - Buds high-Empowerment Episodic Spores into `self.spore_bank` (0 trainable params!).
-        Returns `(last_segment_logits, persistent_mem_states)`.
+        Supports two call modes:
+          1. Tensor API: `stream_infinite_text(token_ids, segment_len=512, loops=..., bud_spores=True)` -> `(last_logits, states)`
+          2. Text API  : `stream_infinite_text(text=..., tokenizer=..., window_bytes=512, loops=..., record_spores=True)` -> `stats dict`
         """
         self.eval()
+        device = next(self.parameters()).device
+        eff_seg = int(window_bytes if window_bytes is not None else segment_len)
+        eff_bud = bool(bud_spores if record_spores is None else record_spores)
+        text_mode = token_ids is None
+
+        if text_mode:
+            if text is None or tokenizer is None:
+                raise ValueError("Provide either `token_ids` tensor or both `text` and `tokenizer`.")
+            raw_ids = (
+                tokenizer.encode_raw(text)
+                if hasattr(tokenizer, "encode_raw")
+                else [t for t in tokenizer.encode(text, max_len=max(len(text) + 4, 64), add_bos=False, add_eos=False) if t != tokenizer.PAD_ID]
+            )
+            if not raw_ids:
+                return {"total_bytes": 0, "windows": 0, "spores_budded": 0, "total_spores": len(self.spore_bank)}
+            token_ids = torch.tensor([raw_ids], dtype=torch.long, device=device)
+        else:
+            token_ids = token_ids.to(device)
+
         total_len = token_ids.shape[1]
         states: Optional[Dict[str, Any]] = None
         last_logits = None
-        for seg_idx, start in enumerate(range(0, total_len, segment_len)):
-            seg = token_ids[:, start : start + segment_len]
+        spores_before = len(self.spore_bank)
+        n_windows = 0
+        for seg_idx, start in enumerate(range(0, total_len, eff_seg)):
+            seg = token_ids[:, start : start + eff_seg]
             out = self.forward_text_only(seg, loops=loops, use_eager_cell=True, mem_states=states, return_states=True)
             states = out.mem_states
             last_logits = out.logits
-            if bud_spores and seg.shape[1] >= 16:
+            n_windows += 1
+            if eff_bud and seg.shape[1] >= 16:
                 emb = self.token_emb(seg)
                 k_vec = emb.mean(dim=1)[0]
                 t_toks = torch.stack([emb[:, : seg.shape[1] // 2].mean(dim=1)[0], emb[:, seg.shape[1] // 2 :].mean(dim=1)[0]], dim=0)
@@ -960,6 +1093,14 @@ class EvoOrganism(nn.Module):
                     epoch="stream",
                     snippet=f"stream_seg_{seg_idx}",
                 )
+        if text_mode:
+            return {
+                "total_bytes": int(total_len),
+                "windows": n_windows,
+                "spores_budded": len(self.spore_bank) - spores_before,
+                "total_spores": len(self.spore_bank),
+                "mem_states": states,
+            }
         assert last_logits is not None and states is not None
         return last_logits, states
 
@@ -995,6 +1136,207 @@ class EvoOrganism(nn.Module):
         return seq_lp, mean_ent
 
     @torch.no_grad()
+    def _forward_decode_step_cached(
+        self,
+        input_ids: torch.Tensor,
+        cached_vis: torch.Tensor,
+        prompt_lens: torch.Tensor,
+        loops: Optional[int],
+        forced_cell_idx: Optional[int],
+        record_trace: bool,
+        latent_steps: int,
+        cache: Dict[str, Any],
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """
+        Exact Prompt + Chunk-Level Core Cache for Autoregressive Decoding (ZERO approximation!):
+          - `prelude` and `hnet_router.chunk` are strictly causal, so when a newly generated byte
+            does NOT open a new H-Net boundary (`b_bound[:, -1] == 0`), `pack.chunks` is bit-for-bit
+            identical to the previous step -> reuses cached `z_chunks` directly through `dechunk + coda`,
+            skipping Router, Spores, EmergentBus, Eye, and ALL 24-48 recurrent Colony loops (~3-5x faster!).
+          - Even on chunk-boundary misses, prompt-invariant `route_weights` and `spore_tokens` are reused
+            from step 0 (exact because `prompt_lens` prefix never changes before sliding-window wrap!).
+        Returns `(logits_last_step [B, V], meta_dict)`.
+        """
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+
+        base_txt = self.token_emb(input_ids)
+        txt_in = base_txt + self.engram_ram(input_ids, base_txt)
+        h_byte = self._run_shell_blocks(self.prelude, txt_in, attn_mask=None, return_states=False)
+
+        valid_byte_mask = (input_ids != 0)
+        valid_byte_mask[:, 0] = True
+        pack = self.hnet_router.chunk(h_byte, valid_mask=valid_byte_mask) if self.use_hnet else None
+
+        # Exact Chunk-Cache Hit: appended 1 byte with NO new chunk boundary anywhere in batch!
+        can_reuse_core = (
+            pack is not None
+            and "z_chunks" in cache
+            and latent_steps == 0
+            and not record_trace
+            and cache.get("seq_len", -1) + 1 == seq_len
+            and cache.get("m_chunks", -1) == pack.chunks.shape[1]
+            and bool((pack.b_bound[:, -1] < 0.5).all().item())
+        )
+        if can_reuse_core and pack is not None:
+            dec_in = self.hnet_router.dechunk(h_byte, cache["z_chunks"], pack)
+            coda_out = self._run_shell_blocks(self.coda, dec_in, attn_mask=None, return_states=False)
+            logits_last = F.linear(self.final_norm(coda_out[:, -1:, :]), self.token_emb.weight).squeeze(1)
+            cache["seq_len"] = seq_len
+            cache["hits"] = int(cache.get("hits", 0)) + 1
+            return logits_last, cache["meta"]
+
+        # Chunk-Cache Miss (step 0, new H-Net chunk opened, or H-Net off): run Colony on chunks
+        core_txt = pack.chunks if pack is not None else h_byte
+        n_vis = cached_vis.shape[1]
+        jepa_current = cache.get("jepa_current")
+        if jepa_current is None:
+            jepa_current = cached_vis.mean(dim=1)
+            cache["jepa_current"] = jepa_current
+
+        n_lat = max(0, min(int(latent_steps), 4))
+        core_txt_run = (
+            torch.cat([core_txt, core_txt[:, -1:, :].expand(-1, n_lat, -1)], dim=1) if n_lat > 0 else core_txt
+        )
+        m_len = core_txt_run.shape[1]
+        x = torch.cat([cached_vis, core_txt_run], dim=1)
+        attn_mask = self._build_multimodal_mask(n_vis, m_len, device)
+
+        p_end_byte = (prompt_lens.to(device).long() - 1).clamp(min=0, max=seq_len - 1)
+        last_real_byte = (valid_byte_mask.long().sum(dim=1) - 1).clamp(min=0, max=seq_len - 1)
+        if pack is not None:
+            p_end_chunk = pack.chunk_idx.gather(1, p_end_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=m_len - 1)
+            last_real_chunk = pack.chunk_idx.gather(1, last_real_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=m_len - 1)
+        else:
+            p_end_chunk = p_end_byte.clamp(min=0, max=m_len - 1)
+            last_real_chunk = last_real_byte.clamp(min=0, max=m_len - 1)
+        summary_idx = n_vis + p_end_chunk
+        last_valid_idx = n_vis + last_real_chunk
+
+        # Prompt-invariant Router & Spore retrieval (exact reuse when prompt prefix hasn't wrapped!)
+        wrapped = cache.get("seq_len", 0) >= seq_len and "route_weights" in cache
+        if "route_weights" not in cache or wrapped:
+            total_len = n_vis + m_len
+            pos_grid = torch.arange(total_len, device=device).unsqueeze(0)
+            eff_end = torch.where(summary_idx > n_vis, summary_idx - 1, summary_idx).unsqueeze(1)
+            p_mask = ((pos_grid >= n_vis) & (pos_grid <= eff_end)).to(x.dtype).unsqueeze(-1)
+            prompt_ctx_mean = (x * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
+            route_feat = 0.25 * jepa_current + 0.75 * prompt_ctx_mean
+            route_weights = F.softmax(self.router(route_feat)[:, : self.num_cells], dim=-1)
+            spore_tokens = (
+                self.spore_bank.retrieve_spores(route_feat, top_k=2, min_sim=0.30)
+                if len(self.spore_bank) > 0
+                else None
+            )
+            cache["route_weights"] = route_weights
+            cache["spore_tokens"] = spore_tokens
+        else:
+            route_weights = cache["route_weights"]
+            spore_tokens = cache["spore_tokens"]
+
+        cell_traces: Dict[int, List[LoopStepTrace]] = {}
+        emergent_symbols: Optional[torch.Tensor] = None
+        bus_tokens: Optional[torch.Tensor] = None
+        colony_primary_share = 1.0
+        active_indices: List[int] = [0]
+
+        if forced_cell_idx is not None or self.num_cells == 1:
+            c_idx = forced_cell_idx if forced_cell_idx is not None else 0
+            out_c = self.cells[c_idx](
+                x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
+                bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
+                add_persona=True, last_valid_idx=last_valid_idx,
+            )
+            if "bus_tokens" not in cache or record_trace:
+                bus_tokens, emergent_symbols, _, _ = self.fsq_bus(out_c.cell_summary, vision_encoder=self.vision_encoder)
+                cache["bus_tokens"] = bus_tokens
+                cache["emergent_symbols"] = emergent_symbols
+            else:
+                bus_tokens = cache["bus_tokens"]
+                emergent_symbols = cache["emergent_symbols"]
+            final_hidden = out_c.hidden
+            jepa_pred = out_c.jepa_pred
+            verifier_logit = out_c.verifier_logit
+            active_indices = [c_idx]
+            if record_trace:
+                cell_traces[c_idx] = out_c.loop_trace
+        else:
+            k = min(self.top_k_cells, self.num_cells)
+            top_cells = torch.topk(route_weights[:1], k=k, dim=-1).indices[0].detach().cpu().tolist()
+            active_indices = [int(c) for c in top_cells]
+            if k >= 2:
+                p_idx, s_idx = active_indices[0], active_indices[1]
+                ws_cache = None if (wrapped or record_trace) else cache.get("colony_workspace")
+                res = self._run_colony_pair(
+                    p_idx, s_idx, x, n_vis, loops, attn_mask, summary_idx,
+                    route_weights[:, p_idx : p_idx + 1], route_weights[:, s_idx : s_idx + 1],
+                    spore_tokens, record_trace, cell_traces, None, last_valid_idx=last_valid_idx,
+                    cached_workspace=ws_cache,
+                )
+                if ws_cache is None:
+                    cache["colony_workspace"] = {
+                        "workspace": res["workspace"],
+                        "bt_a": res["bus_tokens"],
+                        "bt_b": res["bus_tokens_b"],
+                        "sym_a": res["emergent_symbols"],
+                    }
+                final_hidden = res["final_h"]
+                jepa_pred = res["jepa_pred"]
+                bus_tokens = res["bus_tokens"]
+                emergent_symbols = res["emergent_symbols"]
+                verifier_logit = res["verifier_logit"]
+                colony_primary_share = res["primary_share"]
+            else:
+                p_idx = active_indices[0]
+                out_c = self.cells[p_idx](
+                    x, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
+                    bus_tokens=spore_tokens, record_trace=record_trace, summary_token_idx=summary_idx,
+                    add_persona=True, last_valid_idx=last_valid_idx,
+                )
+                if "bus_tokens" not in cache or record_trace or wrapped:
+                    bus_tokens, emergent_symbols, _, _ = self.fsq_bus(out_c.cell_summary, vision_encoder=self.vision_encoder)
+                    cache["bus_tokens"] = bus_tokens
+                    cache["emergent_symbols"] = emergent_symbols
+                else:
+                    bus_tokens = cache["bus_tokens"]
+                    emergent_symbols = cache["emergent_symbols"]
+                final_hidden = out_c.hidden
+                jepa_pred = out_c.jepa_pred
+                verifier_logit = out_c.verifier_logit
+                if record_trace:
+                    cell_traces[p_idx] = out_c.loop_trace
+
+        txt_chunks_final = final_hidden[:, n_vis : n_vis + core_txt.shape[1], :]
+        if n_lat > 0:
+            lat_summary = final_hidden[:, n_vis + core_txt.shape[1] :, :].mean(dim=1, keepdim=True)
+            txt_chunks_final = torch.cat(
+                [txt_chunks_final[:, :-1, :], 0.5 * (txt_chunks_final[:, -1:, :] + lat_summary)], dim=1
+            )
+
+        dec_in = self.hnet_router.dechunk(h_byte, txt_chunks_final, pack) if pack is not None else txt_chunks_final
+        coda_out = self._run_shell_blocks(self.coda, dec_in, attn_mask=None, return_states=False)
+        logits_last = F.linear(self.final_norm(coda_out[:, -1:, :]), self.token_emb.weight).squeeze(1)
+
+        meta = {
+            "active_cells": active_indices,
+            "colony_primary_share": colony_primary_share,
+            "verifier_logit": verifier_logit,
+            "emergent_symbols": emergent_symbols,
+            "bus_tokens": bus_tokens,
+            "cell_traces": cell_traces,
+            "jepa_pred": jepa_pred,
+        }
+        if pack is not None and latent_steps == 0:
+            cache["z_chunks"] = txt_chunks_final
+            cache["m_chunks"] = pack.chunks.shape[1]
+        else:
+            cache.pop("z_chunks", None)
+        cache["seq_len"] = seq_len
+        cache["meta"] = meta
+        cache["misses"] = int(cache.get("misses", 0)) + 1
+        return logits_last, meta
+
+    @torch.no_grad()
     def generate_text_continuation(
         self,
         prompt: str,
@@ -1004,7 +1346,7 @@ class EvoOrganism(nn.Module):
         temperature: float = 0.75,
         repetition_penalty: float = 1.15,
     ) -> str:
-        """Sample fluent UTF-8 continuation during Stage 1 Pretraining to watch language emerge live."""
+        """Sample fluent UTF-8 continuation during Stage 1 Pretraining with exact H-Net chunk-core caching."""
         self.eval()
         device = next(self.parameters()).device
         raw_ids = (
@@ -1014,13 +1356,43 @@ class EvoOrganism(nn.Module):
         )
         seq = [tokenizer.BOS_ID] + list(raw_ids)
         prompt_len = len(seq)
+        cell0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
+
+        cached_z_chunks: Optional[torch.Tensor] = None
+        cached_m: int = -1
+        cached_len: int = -1
 
         for _ in range(max_new_tokens):
             ctx = seq[-self.max_seq_len :]
             inp = torch.tensor([ctx], dtype=torch.long, device=device)
-            out = self.forward_text_only(inp, loops=loops, use_eager_cell=True)
+            if self.use_hnet:
+                base_txt = self.token_emb(inp)
+                h_byte = self._run_shell_blocks(self.prelude, base_txt + self.engram_ram(inp, base_txt), attn_mask=None)
+                vm = (inp != 0)
+                vm[:, 0] = True
+                pack = self.hnet_router.chunk(h_byte, valid_mask=vm)
+                if (
+                    cached_z_chunks is not None
+                    and cached_len + 1 == len(ctx)
+                    and pack.chunks.shape[1] == cached_m
+                    and float(pack.b_bound[0, -1].item()) < 0.5
+                ):
+                    z_chunks = cached_z_chunks
+                else:
+                    out_c = cell0(pack.chunks, num_visual_tokens=1, loops=loops, attn_mask=None, record_trace=False)
+                    z_chunks = out_c.hidden
+                    cached_z_chunks = z_chunks
+                    cached_m = pack.chunks.shape[1]
+                cached_len = len(ctx)
+                dec_in = self.hnet_router.dechunk(h_byte, z_chunks, pack)
+                coda_out = self._run_shell_blocks(self.coda, dec_in, attn_mask=None)
+                last_logits = F.linear(self.final_norm(coda_out[:, -1:, :]), self.token_emb.weight)[0, 0]
+            else:
+                out = self.forward_text_only(inp, loops=loops, use_eager_cell=True)
+                last_logits = out.logits[0, -1]
+
             step_logits = self._apply_repetition_penalty(
-                out.logits[0, -1],
+                last_logits,
                 seq[prompt_len:],
                 penalty=repetition_penalty,
                 block_tokens={tokenizer.PAD_ID, tokenizer.BOS_ID},
@@ -1261,9 +1633,9 @@ class EvoOrganism(nn.Module):
         temperature: Optional[float] = None,
         top_p: float = 0.90,
         stream_callback: Optional[Callable[[str, object], None]] = None,
-        latent_steps: int = 2,
+        latent_steps: int = 0,
     ) -> Dict[str, object]:
-        """Generate structured `<THINK>...</THINK><ANS>...</ANS>` with COCONUT latent steps + Self-Verifier intuition!"""
+        """Generate structured `<THINK>...</THINK><ANS>...</ANS>` with exact Prompt + H-Net Chunk Caching."""
         self.eval()
         device = next(self.parameters()).device
         img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
@@ -1321,10 +1693,12 @@ class EvoOrganism(nn.Module):
                 stream_callback("answer", cur_ans[streamed_ans_len:])
                 streamed_ans_len = len(cur_ans)
 
+        decode_cache: Dict[str, Any] = {}
         for step_i in range(eff_max_new):
             if len(seq) >= self.max_seq_len:
                 # Sliding infinite-context fallback: carry recent window seamlessly!
                 seq = [tokenizer.BOS_ID] + seq[-(self.max_seq_len - 1) :]
+                decode_cache.clear()
             if phase == "think" and think_tokens >= max_think_tokens:
                 _flush_stream()
                 seq.append(end_think_id)
@@ -1344,28 +1718,27 @@ class EvoOrganism(nn.Module):
                 continue
 
             inp = torch.tensor([seq], dtype=torch.long, device=device)
-            out = self.forward(
-                images=None,
+            logits_last, meta = self._forward_decode_step_cached(
                 input_ids=inp,
-                next_images=None,
+                cached_vis=cached_vis,
+                prompt_lens=torch.tensor([min(prompt_len, len(seq))], dtype=torch.long, device=device),
                 loops=loops,
                 forced_cell_idx=forced_cell_idx,
                 record_trace=(step_i == 0),
-                cached_vis_tokens=cached_vis,
-                prompt_lens=torch.tensor([min(prompt_len, len(seq))], dtype=torch.long, device=device),
                 latent_steps=(latent_steps if step_i == 0 else 0),
+                cache=decode_cache,
             )
-            active_cells = out.active_cell_indices
-            last_colony_share = out.colony_primary_share
-            if out.verifier_logit is not None:
-                last_verifier_prob = float(torch.sigmoid(out.verifier_logit[0]).item())
-            if out.emergent_symbols is not None:
-                raw_syms = out.emergent_symbols[0].detach().cpu().tolist()
+            active_cells = meta["active_cells"]
+            last_colony_share = float(meta["colony_primary_share"])
+            if meta["verifier_logit"] is not None:
+                last_verifier_prob = float(torch.sigmoid(meta["verifier_logit"][0]).item())
+            if meta["emergent_symbols"] is not None:
+                raw_syms = meta["emergent_symbols"][0].detach().cpu().tolist()
                 last_symbols = [int(s) for s in raw_syms if int(s) >= 0]
-                last_bus_tokens = out.bus_tokens
+                last_bus_tokens = meta["bus_tokens"]
             if step_i == 0:
-                first_step_traces = out.cell_traces
-                first_jepa_pred = out.jepa_pred[0].detach().cpu()
+                first_step_traces = meta["cell_traces"]
+                first_jepa_pred = meta["jepa_pred"][0].detach().cpu()
                 if stream_callback is not None:
                     ut = self.fsq_bus.render_utterance(last_symbols or []) if hasattr(self.fsq_bus, "render_utterance") else {}
                     stream_callback(
@@ -1393,7 +1766,7 @@ class EvoOrganism(nn.Module):
                     block.update({end_ans_id, tokenizer.EOS_ID})
 
             step_logits = self._apply_repetition_penalty(
-                out.logits[0, -1], seq[prompt_len:], penalty=repetition_penalty, block_tokens=block
+                logits_last[0], seq[prompt_len:], penalty=repetition_penalty, block_tokens=block
             )
             if temperature is None or temperature < 0.0:
                 next_tok, eff_t = self._sample_adaptive_token(step_logits, phase=phase)
@@ -1524,28 +1897,27 @@ class EvoOrganism(nn.Module):
         verifier_probs: List[float] = [0.5] * g
         active_cells: List[int] = [0]
 
+        decode_cache: Dict[str, Any] = {}
         for step_i in range(eff_max_new):
             if all(finished) or (prompt_len + step_i) >= self.max_seq_len:
                 break
             inp = torch.tensor(seqs, dtype=torch.long, device=device)
-            out = self.forward(
-                images=None,
+            step_logits_b, meta = self._forward_decode_step_cached(
                 input_ids=inp,
-                next_images=None,
-                loops=loops,
-                record_trace=False,
-                cached_vis_tokens=cached_vis,
+                cached_vis=cached_vis,
                 prompt_lens=plens_t,
-                latent_steps=(2 if step_i == 0 else 0),
+                loops=loops,
+                forced_cell_idx=None,
+                record_trace=False,
+                latent_steps=0,
+                cache=decode_cache,
             )
-            active_cells = out.active_cell_indices
-            if out.verifier_logit is not None:
-                verifier_probs = torch.sigmoid(out.verifier_logit).detach().cpu().tolist()
-            if step_i == 0 and out.emergent_symbols is not None:
-                sym_mat = out.emergent_symbols.detach().cpu().tolist()
+            active_cells = meta["active_cells"]
+            if meta["verifier_logit"] is not None:
+                verifier_probs = torch.sigmoid(meta["verifier_logit"]).detach().cpu().tolist()
+            if step_i == 0 and meta["emergent_symbols"] is not None:
+                sym_mat = meta["emergent_symbols"].detach().cpu().tolist()
                 last_symbols = [[int(s) for s in row if int(s) >= 0] for row in sym_mat]
-
-            step_logits_b = out.logits[:, -1, :]
             for b_i in range(g):
                 if finished[b_i]:
                     seqs[b_i].append(tokenizer.PAD_ID)

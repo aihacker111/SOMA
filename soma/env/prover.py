@@ -20,6 +20,8 @@ class LeanTheoremTask:
     accepted_tactics: Tuple[str, ...]
     concept_tags: Tuple[str, ...]
     goal_complexity: int
+    source_kind: str = "mini_mathlib"   # "mini_mathlib" (verified toy kernel) vs "minif2f" (requires native Lean 4)
+    full_lean_source: str = ""          # Optional full Lean 4 header/theorem block for native compiler verification
 
 
 MINI_MATHLIB_THEOREMS: List[LeanTheoremTask] = [
@@ -173,31 +175,60 @@ def _normalize_tactic(tactic: str) -> str:
     return " ".join(tactic.strip().lower().split())
 
 
+def check_tactic_class_match(predicted_tactic: str, task: LeanTheoremTask) -> bool:
+    """Heuristic tactic-class string match ONLY (NOT a formal Lean 4 proof check!)."""
+    norm = _normalize_tactic(predicted_tactic)
+    if not norm:
+        return False
+    accepted_norm = {_normalize_tactic(t) for t in task.accepted_tactics}
+    return norm in accepted_norm
+
+
 def verify_lean_tactic(
     predicted_tactic: str,
     task: LeanTheoremTask,
     use_native_lean: bool = False,
 ) -> Tuple[bool, bool, str]:
+    """
+    Verify a predicted Lean 4 tactic:
+      - `mini_mathlib` (12 tiny Nat/Prop axioms): verified by Mini-Mathlib exact tactic table or native Lean 4.
+      - `minif2f` (real Olympiad theorems): NEVER falsely marked `proved=True` via heuristic tactic list!
+        Requires native `lean` compiler verification; otherwise returns `proved=False` with honest note.
+    """
     norm = _normalize_tactic(predicted_tactic)
     if not norm:
         return False, False, "empty tactic"
 
-    known_keywords = ("rfl", "simp", "ring", "omega", "intro", "rintro", "exact", "rw", "induction", "apply", "tauto", "assumption")
+    known_keywords = (
+        "rfl", "simp", "ring", "omega", "intro", "rintro", "exact", "rw",
+        "induction", "apply", "tauto", "assumption", "linarith", "nlinarith", "norm_num",
+    )
     if not any(kw in norm for kw in known_keywords):
         return False, False, "unrecognized Lean 4 tactic syntax"
+
+    if use_native_lean and shutil.which("lean") is not None:
+        if task.full_lean_source.strip():
+            lean_src = f"{task.full_lean_source.rstrip()}\n  {predicted_tactic.strip()}\n"
+        else:
+            lean_src = f"theorem check_thm (a b c : Nat) : {task.statement} := by\n  {predicted_tactic.strip()}\n"
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".lean", delete=True, encoding="utf-8") as tmp:
+                tmp.write(lean_src)
+                tmp.flush()
+                proc = subprocess.run(["lean", tmp.name], capture_output=True, text=True, timeout=8)
+                if proc.returncode == 0:
+                    return True, True, "verified by native Lean 4 compiler"
+                return True, False, f"lean4 error: {proc.stderr.strip()[:80]}"
+        except Exception as exc:
+            return True, False, f"lean4 exec error: {type(exc).__name__}"
+
+    if task.source_kind == "minif2f":
+        if check_tactic_class_match(predicted_tactic, task):
+            return True, False, "tactic-class match only (unverified: native Lean 4 required)"
+        return True, False, "unverified Olympiad goal (native Lean 4 required)"
 
     accepted_norm = {_normalize_tactic(t) for t in task.accepted_tactics}
     if norm in accepted_norm:
         return True, True, "verified by Mini-Mathlib kernel"
-
-    if use_native_lean and shutil.which("lean") is not None:
-        lean_src = f"theorem check_thm (a b c : Nat) : {task.statement} := by\n  {predicted_tactic.strip()}\n"
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".lean", delete=True, encoding="utf-8") as tmp:
-            tmp.write(lean_src)
-            tmp.flush()
-            proc = subprocess.run(["lean", tmp.name], capture_output=True, text=True, timeout=5)
-            if proc.returncode == 0:
-                return True, True, "verified by native Lean 4 compiler"
-            return True, False, f"lean4 error: {proc.stderr.strip()[:80]}"
 
     return True, False, "tactic did not close proof goal"
