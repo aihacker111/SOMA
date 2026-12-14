@@ -49,6 +49,7 @@ from .cell import (
     _build_rope_cache,
     _sinkhorn_knopp_2x2,
 )
+from .genome import describe_temperament
 
 
 def build_local_tissue_graph(num_cells: int, max_degree: int = 4) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -192,8 +193,74 @@ class NCALanguageTissue(nn.Module):
         self.register_buffer("neighbor_mask", nb_mask)
         self.register_buffer("cell_usage_ema", torch.full((k0,), 1.0 / float(k0), dtype=torch.float32))
         self.register_buffer("cell_atp", torch.ones(k0, dtype=torch.float32))
+        # Per-cell 4D Biological Temperament DNA `[curiosity, empowerment, precision, skepticism]` (+0 trainable params!)
+        self.register_buffer("cell_temperament_dna", self._init_temperament_dna(k0))
         self.register_buffer("last_residual_ema", torch.tensor(0.0, dtype=torch.float32))
         self._last_bud_remap: List[Tuple[nn.Parameter, nn.Parameter]] = []
+
+    @staticmethod
+    def _init_temperament_dna(k: int, seed: int = 1337) -> torch.Tensor:
+        """Create distinct evolutionary Temperament DNA `[curiosity, empowerment, precision, skepticism]` per tissue cell."""
+        gen = torch.Generator()
+        gen.manual_seed(seed)
+        dna = torch.full((k, 4), 0.55, dtype=torch.float32)
+        for idx in range(k):
+            if idx == 0:
+                # Mother root starts balanced with slight communication & precision poise
+                dna[0] = torch.tensor([0.55, 0.62, 0.60, 0.48], dtype=torch.float32)
+            else:
+                # Complementary evolutionary cognitive archetypes + stochastic Darwinian variation!
+                bias = torch.zeros(4, dtype=torch.float32)
+                bias[(idx - 1) % 4] = 0.28
+                noise = torch.randn(4, generator=gen, dtype=torch.float32) * 0.12
+                dna[idx] = (0.52 + bias + noise).clamp(0.15, 1.45)
+        return dna
+
+    def cell_cognitive_profile(self, cell_idx: int) -> Tuple[Dict[str, float], str, float, int]:
+        """
+        Return `(temperament_dict, archetype_label, sampling_temp_mult, deliberation_loop_delta)` derived purely
+        from TissueCell `cell_idx`'s biological Temperament DNA (0 hardcoded rules, 0 extra trainable params!).
+        """
+        cid = max(0, min(int(cell_idx), self.num_tissue_cells - 1))
+        dna_row = self.cell_temperament_dna[cid]
+        t_map, arch = describe_temperament(dna_row)
+        curiosity = float(t_map["curiosity"])
+        empowerment = float(t_map["empowerment"])
+        precision = float(t_map["precision"])
+        skepticism = float(t_map["skepticism"])
+        # High curiosity explores wider entropy; high precision sharpens distribution
+        temp_mult = round(max(0.65, min(1.35, 1.0 + 0.35 * (curiosity - precision))), 3)
+        # High skepticism deliberates deeper (+loops); high empowerment speaks more fluidly
+        loop_delta = max(-4, min(8, int(round((skepticism - empowerment) * 6.0))))
+        return t_map, arch, temp_mult, loop_delta
+
+    @torch.no_grad()
+    def step_tissue_metabolism(
+        self,
+        alive_weights: Optional[torch.Tensor],
+        lm_loss: float,
+        lp_val: float,
+        emp_mi: float,
+    ) -> List[float]:
+        """Update per-cell biological ATP energy weighted by each TissueCell's alive contribution & Temperament DNA."""
+        k = self.num_tissue_cells
+        if alive_weights is not None and alive_weights.ndim == 3 and alive_weights.shape[1] == k:
+            shares = alive_weights.detach().float().mean(dim=(0, 2)).to(self.cell_atp.device)
+        else:
+            shares = self.cell_usage_ema.detach().float().to(self.cell_atp.device)
+        fit = math.exp(-min(max(float(lm_loss), 0.0), 8.0))
+        dna = self.cell_temperament_dna.float().to(self.cell_atp.device)
+        # Temperament-modulated reward sensitivity: curiosity values LP, empowerment values MI, precision values fitness
+        cur_w = dna[:, 0]
+        emp_w = dna[:, 1]
+        prec_w = dna[:, 2]
+        gain = (0.04 * prec_w * fit + 0.03 * cur_w * max(0.0, float(lp_val)) + 0.015 * emp_w * min(float(emp_mi), 3.0))
+        # Active leaders earn proportionally more ATP; basal metabolic cost keeps inactive cells hungry!
+        rel_share = (shares * float(k)).clamp(0.25, 2.5)
+        delta = rel_share * gain - 0.025
+        self.cell_atp.add_(delta.to(self.cell_atp.dtype)).clamp_(0.20, 2.50)
+        self.cell_atp[0].clamp_(min=0.50)
+        return [round(float(v), 3) for v in self.cell_atp.detach().cpu().tolist()]
 
     def _init_daughter_tensors(self, n_d: int) -> None:
         self.d_norm_w = nn.Parameter(torch.ones(n_d, self.d_model))
@@ -325,6 +392,11 @@ class NCALanguageTissue(nn.Module):
             [self.cell_usage_ema.to(device), torch.tensor([1.0 / float(new_k)], device=device)], dim=0
         )
         self.cell_atp = torch.cat([self.cell_atp.to(device), torch.tensor([1.0], device=device)], dim=0)
+        # Mutate distinct biological Temperament DNA for the newborn daughter cell (+0 trainable params!)
+        new_t_dna = torch.full((1, 4), 0.52, device=device, dtype=torch.float32)
+        new_t_dna[0, (new_idx - 1) % 4] += 0.28
+        new_t_dna.add_(torch.randn((1, 4), device=device, dtype=torch.float32) * 0.14).clamp_(0.15, 1.45)
+        self.cell_temperament_dna = torch.cat([self.cell_temperament_dna.to(device), new_t_dna], dim=0)
         return new_idx
 
     def _local_perception(self, h_all: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -487,6 +559,7 @@ class NCALanguageTissue(nn.Module):
         init_streams: Optional[torch.Tensor] = None,
         init_noise_std: Optional[float] = None,
         enable_knockout: Optional[bool] = None,
+        forced_tissue_cell: Optional[int] = None,
     ) -> CellOutput:
         """
         Run the Two-Scale Equilibrium NCA Tissue over `x_in: (B, L, D)` and return a unified `CellOutput`.
@@ -666,12 +739,19 @@ class NCALanguageTissue(nn.Module):
                     break
 
         # Decentralized Per-Chunk Alive Consensus Readout (100% strictly causal!)
+        # When `forced_tissue_cell` is specified (e.g. GOD `/talk <0..7>`), grant 100% speech readout authority
+        # directly to that individual TissueCell so the user interacts with its unique brain, lens & personality!
         morph_final = self.morph_proj(h) + self.morphogen_dna.view(1, k, 1, self.morph_dim).to(dtype)
         alive_logits = (
             self.alive_head(torch.cat([h, morph_final], dim=-1)).squeeze(-1)
             + self.alive_bias.view(1, k, 1).to(dtype)
         )  # (B, K, L)
-        alive_w = F.softmax(alive_logits.float(), dim=1).to(dtype)  # (B, K, L)
+        if forced_tissue_cell is not None and 0 <= int(forced_tissue_cell) < k:
+            fc_id = int(forced_tissue_cell)
+            alive_w = torch.zeros((bsz, k, seqlen), device=device, dtype=dtype)
+            alive_w[:, fc_id, :] = 1.0
+        else:
+            alive_w = F.softmax(alive_logits.float(), dim=1).to(dtype)  # (B, K, L)
 
         h_consensus = (alive_w.unsqueeze(-1) * h).sum(dim=1)         # (B, L, D)
         mid_consensus = (alive_w.detach().unsqueeze(-1) * mid_h).sum(dim=1)  # (B, L, D)
@@ -694,9 +774,13 @@ class NCALanguageTissue(nn.Module):
             with torch.no_grad():
                 self.last_residual_ema.mul_(0.95).add_(0.05 * fp_res_chunks.mean().detach())
 
-        # Notch-Delta Lateral Inhibition + Alive Load Balance (prevents symmetric collapse across K cells!)
+        # Notch-Delta Lateral Inhibition + Exact Information-Theoretic Context-Cell Specialization I(X; C)!
+        #   - Lateral Inhibition pushes neighboring cells' representations apart (cos < 0.85).
+        #   - I(X; C) = H(mean_alive) - E[H(alive | x)] simultaneously keeps ALL K cells alive across the
+        #     population AND sharpens per-context leadership (Winner-Take-More trophic niche specialization ->
+        #     each cell organically evolves a distinct specialty & personality without any hardcoded rules!).
         tissue_div_loss = torch.zeros((), device=device, dtype=dtype)
-        if k > 1:
+        if k > 1 and forced_tissue_cell is None:
             txt_start = min(max(0, num_visual_tokens), seqlen - 1)
             h_txt = h[:, :, txt_start:, :].float()  # (B, K, L_t, D)
             nb_idx = self.neighbor_idx.to(device)
@@ -706,10 +790,16 @@ class NCALanguageTissue(nn.Module):
             # Push neighboring cells below 0.85 cosine similarity on text tokens
             lat_pen = F.relu(cos_nb - 0.85).pow(2) * nb_mask.float().view(1, k, -1, 1)
             lat_loss = lat_pen.sum() / (nb_mask.float().sum().clamp(min=1.0) * max(h_txt.shape[0] * h_txt.shape[2], 1))
-            # Gentle alive load balance so every budded cell stays metabolically active
-            mean_alive = alive_w[:, :, txt_start:].float().mean(dim=(0, 2))  # (K,)
+            # Population Alive Balance + Exact Context-Cell Mutual Information I(X; C) = H(p_bar) - E[H(p|x)]
+            p_txt = alive_w[:, :, txt_start:].float().clamp(min=1e-6)  # (B, K, L_t)
+            mean_alive = p_txt.mean(dim=(0, 2))                        # (K,)
             lb_tissue = (float(k) * mean_alive.pow(2).sum() - 1.0).clamp(min=0.0)
-            tissue_div_loss = (lat_loss + 0.25 * lb_tissue).to(dtype)
+            cond_ent = -(p_txt * p_txt.log()).sum(dim=1).mean()
+            marg_ent = -(mean_alive * mean_alive.clamp(min=1e-6).log()).sum()
+            max_ent = math.log(float(k))
+            # Normalized specialization deficit `1 - I(X; C) / log(K)` in [0, 1] (0 = perfect specialist separation!)
+            spec_deficit = (1.0 - (marg_ent - cond_ent) / max(max_ent, 1e-4)).clamp(0.0, 1.0)
+            tissue_div_loss = (lat_loss + 0.30 * lb_tissue + 0.15 * spec_deficit).to(dtype)
             with torch.no_grad():
                 self.cell_usage_ema.mul_(0.95).add_(0.05 * mean_alive.detach())
 
@@ -775,6 +865,7 @@ class NCALanguageTissue(nn.Module):
         eq_breadth: int = 4,
         noise_std: float = 0.18,
         prune_cos_thresh: float = 0.96,
+        forced_tissue_cell: Optional[int] = None,
     ) -> CellOutput:
         """
         Test-Time EqR Breadth Scaling (arXiv:2605.21488) + NCA Niche-Capped Diversity Pruning (arXiv:2609.36126):
@@ -794,6 +885,7 @@ class NCALanguageTissue(nn.Module):
                 summary_token_idx=summary_token_idx,
                 add_persona=add_persona,
                 last_valid_idx=last_valid_idx,
+                forced_tissue_cell=forced_tissue_cell,
             )
 
         device, dtype = x_in.device, x_in.dtype
@@ -831,6 +923,7 @@ class NCALanguageTissue(nn.Module):
             init_streams=init_st,
             init_noise_std=0.0,
             enable_knockout=False,
+            forced_tissue_cell=forced_tissue_cell,
         )
 
         # NCA Niche-Capped Diversity Pruning: drop near-duplicate trajectories before Phase 2!
@@ -865,6 +958,7 @@ class NCALanguageTissue(nn.Module):
             init_streams=out1.streams_out.index_select(0, keep_t) if out1.streams_out is not None else None,
             init_noise_std=0.0,
             enable_knockout=False,
+            forced_tissue_cell=forced_tissue_cell,
         )
 
         # Select winning attractor with lowest fixed-point residual (ZERO external verifier needed!)

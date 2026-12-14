@@ -342,6 +342,8 @@ class LanguagePretrainer:
         primary_texts: list[str] = []
         empathy_texts: list[str] = []
 
+        lat_prefix = "<LATENT>" * max(0, min(int(getattr(self.organism, "train_latent_steps", 0)), 4))
+
         def _read_pairs(path: Path) -> list[str]:
             out_l: list[str] = []
             if not path.exists():
@@ -361,11 +363,11 @@ class LanguagePretrainer:
                 prev_u = " ".join(str(r.get("prev_user", "")).split()).strip()
                 prev_a = " ".join(str(r.get("prev_assistant", "")).split()).strip()
                 if mem_c:
-                    out_l.append(f"<MEM>ROM:{mem_c[:140]}</MEM><LANG>{u[:150]}|<ANS>{a[:240]}</ANS>")
+                    out_l.append(f"<MEM>ROM:{mem_c[:140]}</MEM><LANG>{u[:150]}|{lat_prefix}<ANS>{a[:240]}</ANS>")
                 elif prev_u and prev_a:
-                    out_l.append(f"<MEM>Prev: U:{prev_u[:56]} | A:{prev_a[:72]}</MEM><LANG>{u[:155]}|<ANS>{a[:280]}</ANS>")
+                    out_l.append(f"<MEM>Prev: U:{prev_u[:56]} | A:{prev_a[:72]}</MEM><LANG>{u[:155]}|{lat_prefix}<ANS>{a[:280]}</ANS>")
                 else:
-                    out_l.append(f"<LANG>{u[:160]}|<ANS>{a[:280]}</ANS>")
+                    out_l.append(f"<LANG>{u[:160]}|{lat_prefix}<ANS>{a[:280]}</ANS>")
             return out_l
 
         for fname in primary_files:

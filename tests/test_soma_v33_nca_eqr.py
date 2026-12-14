@@ -798,3 +798,123 @@ def test_homeostatic_spores_stratified_ecology_and_pbwm_gate(tmp_path: Path) -> 
     )
     assert mind._pbwm_working_memory_relevant("tell me more about quantum gravity", "what is quantum gravity", "quantum gravity unifies relativity")
     assert not mind._pbwm_working_memory_relevant("zzzz qqqq xxxx", "hello good morning", "hi there nice day")
+
+
+def test_nca_cell_temperament_dna_talk_telemetry_and_audit_fixes(tmp_path: Path) -> None:
+    """Verify per-cell NCA personality, direct `/talk <0..7>`, I(X;C) specialization, and all 7 audit fixes:
+      1. 8 NCA cells hold distinct 4D `cell_temperament_dna` (+0 trainable params!), distinct cognitive profiles,
+         and `step_tissue_metabolism` tracks all 8 cells' ATP vitality.
+      2. `forced_cell_idx=3` routes through `nca_tissue` (never bypasses it!) giving TissueCell 3 100% readout,
+         producing genuinely distinct outputs vs TissueCell 0 (`diff > 1e-2`).
+      3. `/talk 3`, `/reward`, `/status`, `/talk all` work natively on 8-cell NCA Tissue.
+      4. `SolarStageTelemetry` publishes all 8 TissueCells on `LANGUAGE_SOLAR_PLANETS`, and `MonsterSlot.to_public_dict`
+         respects `LANGUAGE_SOLAR_PLANETS`.
+      5. `LanguagePretrainer._build_chat_token_buffer` inserts `<LATENT><LATENT>` matching `train_latent_steps=2`.
+      6. Strict checkpoint loading gracefully populates `cell_temperament_dna` when loading an earlier v3.3 NCA checkpoint.
+    """
+    import json
+    from soma.interface.chat_session import InteractiveTerminalMind
+    from soma.interface.live_telemetry import SolarStageTelemetry
+    from soma.training.ecosystem import LANGUAGE_SOLAR_PLANETS, MonsterSlot
+    from soma.training.pretrain_lang import LanguagePretrainer
+
+    set_seed(305)
+    tok = RawByteCodec()
+    org = _tiny_org(equilibrium_mode=True, use_nca_tissue=True, nca_tissue_cells=1, max_tissue_cells=8, deltanet_loop_mode="none")
+    niches = ("casual_dialogue", "empathy_tone", "instruction_follow", "deep_explanation", "science_knowledge", "mem_grounding", "raft_immunity")
+    for sp in niches:
+        org.bud_nca_cell(specialty=sp)
+    assert org.nca_tissue is not None and org.nca_tissue.num_tissue_cells == 8
+
+    # 1. Distinct Temperament DNA across all 8 cells covering complementary cognitive archetypes (+0 trainable params!)
+    archetypes = set()
+    temp_mults = set()
+    for cid in range(8):
+        t_map, arch, tm, _ = org.nca_tissue.cell_cognitive_profile(cid)
+        assert len(t_map) == 4
+        archetypes.add(arch)
+        temp_mults.add(tm)
+    assert len(archetypes) >= 3, f"Expected diverse biological archetypes across 8 cells, got {archetypes}"
+    assert len(temp_mults) >= 3, f"Expected distinct temperament temp_mults, got {temp_mults}"
+
+    # Activate distinct daughter specialization cores & verify TissueCell 0 vs TissueCell 3 produce distinct outputs!
+    with torch.no_grad():
+        org.nca_tissue.d_out_gate.normal_(0.0, 0.35)
+        org.nca_tissue.d_persona.normal_(0.0, 0.25)
+        org.nca_tissue.d_in_up.normal_(0.0, 0.20)
+    org.eval()
+
+    dark = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    inp = torch.randint(35, 110, (1, 22), dtype=torch.long)
+    plens = torch.tensor([8], dtype=torch.long)
+    with torch.no_grad():
+        o_all = org(dark, inp, loops=6, prompt_lens=plens)
+        o_c0 = org(dark, inp, loops=6, forced_cell_idx=0, prompt_lens=plens)
+        o_c3 = org(dark, inp, loops=6, forced_cell_idx=3, prompt_lens=plens)
+    assert o_all.active_cell_indices == list(range(8))
+    assert o_c0.active_cell_indices == [0] and o_c3.active_cell_indices == [3]
+    assert float((o_c0.logits - o_c3.logits).abs().max().item()) > 1e-2, "TissueCell 0 and TissueCell 3 must express distinct voices!"
+    assert o_all.tissue_div_loss is not None and float(o_all.tissue_div_loss.item()) >= 0.0
+
+    # Tissue ATP metabolism updates all 8 cells
+    atps = org.nca_tissue.step_tissue_metabolism(o_all.tissue_alive_weights, lm_loss=0.9, lp_val=0.05, emp_mi=2.5)
+    assert len(atps) == 8
+
+    # 2. `/talk 3`, `/reward`, `/status`, `/talk all` on 8-cell NCA Tissue
+    mind = InteractiveTerminalMind(
+        organism=org,
+        tokenizer=tok,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "chat_nca_talk",
+        loops=6,
+    )
+    assert mind.handle_command("/talk 3") is True and mind.forced_talk_cell == 3
+    atp3_before = float(org.nca_tissue.cell_atp[3].item())
+    assert mind.handle_command("/reward 0.25") is True
+    assert float(org.nca_tissue.cell_atp[3].item()) > atp3_before
+    assert mind.handle_command("/status") is True
+    assert mind.handle_command("/talk all") is True and mind.forced_talk_cell is None
+
+    # 3. `SolarStageTelemetry` publishes all 8 TissueCells on `LANGUAGE_SOLAR_PLANETS` + `MonsterSlot.to_public_dict`
+    tel = SolarStageTelemetry(tmp_path / "tel_nca", stage="evolve", min_interval_s=0.0)
+    tel.publish(org, step=10, lm_loss=0.95, epoch="language", force=True)
+    snap = json.loads((tmp_path / "tel_nca" / "ecosystem_state.json").read_text(encoding="utf-8"))
+    assert len(snap["slots"]) == 8
+    assert snap["planets"][0]["domain_id"] == "casual_dialogue"
+    assert snap["slots"][1]["specialty"] == "casual_dialogue"
+
+    dummy_slot = MonsterSlot(
+        slot_id=1, monster_id=2, generation=1, planet_idx=1, specialty="empathy_tone",
+        parents=[1], cell_state_cpu={}, temperament_dna=[0.5, 0.8, 0.5, 0.5], archetype="Communicator",
+    )
+    pub_lang = dummy_slot.to_public_dict(LANGUAGE_SOLAR_PLANETS)
+    assert pub_lang["domain_id"] == "empathy_tone" and pub_lang["planet_name"] == "Venus"
+
+    # 4. Pretrain `--chat-mix` inserts `<LATENT><LATENT>` matching `train_latent_steps=2`
+    c_dir = tmp_path / "pre_lat_corpus"
+    d_dir = tmp_path / "pre_lat_data"
+    c_dir.mkdir()
+    d_dir.mkdir()
+    tok.save(c_dir / "byte_codec.json")
+    arr_base = tok.encode_batch_flat_np(["The ocean currents carry thermal energy across continents. "] * 40)
+    arr_base.tofile(c_dir / "train.bin")
+    arr_base[:512].tofile(c_dir / "val.bin")
+    (d_dir / "daily_dialog_chat.jsonl").write_text(
+        json.dumps({"user": "Hi!", "assistant": "Hello there, how can I help you today?"}) + "\n",
+        encoding="utf-8",
+    )
+    pre_tr = LanguagePretrainer(
+        organism=org, tokenizer=tok, corpus_dir=c_dir, runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "pre_lat_run", seq_len=32, chat_dir=d_dir, chat_mix=0.25, seed=305,
+    )
+    assert pre_tr.chat_data is not None and int((pre_tr.chat_data == tok.latent_id).sum()) >= 2
+
+    # 5. Backward-compatible strict load when older v3.3 NCA checkpoint lacks `cell_temperament_dna`
+    ckpt_dir = tmp_path / "legacy_v33_ckpt"
+    save_organism_checkpoint(org, ckpt_dir, tokenizer=tok, backup=False)
+    raw_ckpt = torch.load(ckpt_dir / "organism.pt", map_location="cpu", weights_only=True)
+    raw_ckpt["state_dict"].pop("nca_tissue.cell_temperament_dna", None)
+    torch.save(raw_ckpt, ckpt_dir / "organism.pt")
+    reloaded, specs, _ = load_organism_checkpoint(ckpt_dir, torch.device("cpu"), allow_migrate=False)
+    assert reloaded.nca_tissue is not None and reloaded.nca_tissue.cell_temperament_dna.shape == (8, 4)
+    assert specs[1] == "casual_dialogue"

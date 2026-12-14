@@ -851,9 +851,14 @@ class EvoOrganism(nn.Module):
         tissue_streams_out: Optional[torch.Tensor] = None
         tissue_alive_weights: Optional[torch.Tensor] = None
 
-        if self.nca_tissue is not None and forced_cell_idx is None:
+        if self.nca_tissue is not None:
             raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
             eff_b = int(eq_breadth) if eq_breadth is not None else int(getattr(self, "eq_breadth", 1))
+            ftc = (
+                int(forced_cell_idx)
+                if (forced_cell_idx is not None and 0 <= int(forced_cell_idx) < self.nca_tissue.num_tissue_cells)
+                else None
+            )
             if (not self.training) and eff_b > 1 and bsz == 1 and init_tissue_streams is None:
                 out = self.nca_tissue.forward_with_breadth(
                     mother_cell=raw_m0,
@@ -866,6 +871,7 @@ class EvoOrganism(nn.Module):
                     add_persona=True,
                     last_valid_idx=last_valid_idx,
                     eq_breadth=eff_b,
+                    forced_tissue_cell=ftc,
                 )
             else:
                 out = self.nca_tissue(
@@ -880,6 +886,7 @@ class EvoOrganism(nn.Module):
                     add_persona=True,
                     last_valid_idx=last_valid_idx,
                     init_streams=init_tissue_streams,
+                    forced_tissue_cell=ftc,
                 )
             bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
@@ -887,7 +894,7 @@ class EvoOrganism(nn.Module):
             halt_kl = out.halt_kl_loss
             verifier_logit = out.verifier_logit
             eff_loops = float(out.effective_loops.item()) if isinstance(out.effective_loops, torch.Tensor) else float(out.effective_loops)
-            active_indices = list(range(self.nca_tissue.num_tissue_cells))
+            active_indices = [ftc] if ftc is not None else list(range(self.nca_tissue.num_tissue_cells))
             if out.eq_residual_loss is not None:
                 eq_residual_loss = out.eq_residual_loss
             if out.fixed_point_residual is not None:
@@ -1553,9 +1560,14 @@ class EvoOrganism(nn.Module):
         fp_residual_per_sample: Optional[List[float]] = None
         tissue_alive_shares: Optional[List[float]] = None
 
-        if self.nca_tissue is not None and forced_cell_idx is None:
+        if self.nca_tissue is not None:
             raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
             eff_b = int(eq_breadth) if eq_breadth is not None else int(getattr(self, "eq_breadth", 1))
+            ftc = (
+                int(forced_cell_idx)
+                if (forced_cell_idx is not None and 0 <= int(forced_cell_idx) < self.nca_tissue.num_tissue_cells)
+                else None
+            )
             if eff_b > 1 and bsz == 1:
                 out_c = self.nca_tissue.forward_with_breadth(
                     mother_cell=raw_m0,
@@ -1568,6 +1580,7 @@ class EvoOrganism(nn.Module):
                     add_persona=True,
                     last_valid_idx=last_valid_idx,
                     eq_breadth=eff_b,
+                    forced_tissue_cell=ftc,
                 )
             else:
                 out_c = self.nca_tissue(
@@ -1581,6 +1594,7 @@ class EvoOrganism(nn.Module):
                     summary_token_idx=summary_idx,
                     add_persona=True,
                     last_valid_idx=last_valid_idx,
+                    forced_tissue_cell=ftc,
                 )
             if "bus_tokens" not in cache or record_trace:
                 bus_tokens, emergent_symbols, _, _ = self.fsq_bus(out_c.cell_summary, vision_encoder=self.vision_encoder)
@@ -1592,7 +1606,7 @@ class EvoOrganism(nn.Module):
             final_hidden = out_c.hidden
             jepa_pred = out_c.jepa_pred
             verifier_logit = out_c.verifier_logit
-            active_indices = list(range(self.nca_tissue.num_tissue_cells))
+            active_indices = [ftc] if ftc is not None else list(range(self.nca_tissue.num_tissue_cells))
             if out_c.fixed_point_residual is not None:
                 fp_residual_val = float(out_c.fixed_point_residual.mean().item())
                 fp_residual_per_sample = [round(float(v), 4) for v in out_c.fixed_point_residual.mean(dim=-1).cpu().tolist()]
@@ -2059,14 +2073,14 @@ class EvoOrganism(nn.Module):
         return tokenizer.decode(seq[prompt_len:], skip_special=True)
 
     @staticmethod
-    def _sample_adaptive_token(logits_1d: torch.Tensor, phase: str = "ans") -> Tuple[int, float]:
+    def _sample_adaptive_token(logits_1d: torch.Tensor, phase: str = "ans", temp_mult: float = 1.0) -> Tuple[int, float]:
         raw_probs = F.softmax(logits_1d, dim=-1)
         p_max = float(raw_probs.max().item())
         safe_log = torch.where(raw_probs > 1e-9, raw_probs.clamp_min(1e-9).log(), torch.zeros_like(raw_probs))
         entropy = float(-(raw_probs * safe_log).sum().item())
         h_sqrt = math.sqrt(max(entropy, 0.0))
 
-        t_eff = max(0.05, min(0.75, p_max * h_sqrt * (0.45 if phase == "think" else 0.90)))
+        t_eff = max(0.05, min(0.85, p_max * h_sqrt * (0.45 if phase == "think" else 0.90) * float(temp_mult)))
         if t_eff <= 0.10 or p_max >= 0.92:
             return int(logits_1d.argmax(dim=-1).item()), t_eff
 
@@ -2110,6 +2124,7 @@ class EvoOrganism(nn.Module):
         latent_steps: Optional[int] = None,
         inhibited_token_ids: Optional[set[int]] = None,
         eq_breadth: Optional[int] = None,
+        temp_mult: float = 1.0,
     ) -> Dict[str, object]:
         """Generate structured `<THINK>...</THINK><ANS>...</ANS>` with exact Prompt+Chunk Cache & causal COCONUT."""
         self.eval()
@@ -2265,11 +2280,11 @@ class EvoOrganism(nn.Module):
                     if 0 <= itok < step_logits.shape[0]:
                         step_logits[itok] = step_logits[itok] - 1.5
             if temperature is None or temperature < 0.0:
-                next_tok, eff_t = self._sample_adaptive_token(step_logits, phase=phase)
+                next_tok, eff_t = self._sample_adaptive_token(step_logits, phase=phase, temp_mult=temp_mult)
                 adaptive_temps.append(eff_t)
             else:
                 step_temp = (temperature * 0.40) if (phase == "think" and temperature > 0.0) else temperature
-                next_tok = self._sample_next_token(step_logits, temperature=step_temp, top_p=top_p)
+                next_tok = self._sample_next_token(step_logits, temperature=step_temp * float(temp_mult) if step_temp > 0.0 else 0.0, top_p=top_p)
             if next_tok == tokenizer.EOS_ID:
                 break
             seq.append(next_tok)

@@ -240,6 +240,9 @@ class CellularEvolutionEngine:
         self.surgeon_optimizer = torch.optim.AdamW(self.organism.meta_surgeon.parameters(), lr=3e-3, weight_decay=1e-4)
 
     def _cell_specialties(self) -> Dict[int, str]:
+        tissue = getattr(self.organism, "nca_tissue", None)
+        if tissue is not None:
+            return {i: sp for i, sp in enumerate(tissue.cell_specialties)}
         return {i: c.specialty for i, c in enumerate(self.organism.cells)}
 
     def _active_protected_cells(self) -> set[int]:
@@ -675,16 +678,25 @@ class CellularEvolutionEngine:
                 print(f"  >>> [Lexical Mitosis] Cells {birth_ev}!", flush=True)
                 self.organism.fsq_bus.last_invented_event = None
 
-        # Biological ATP Energy Metabolism step (drives natural-selection Mitosis & Apoptosis!)
-        valid_cell_acts = [idx for idx in out.active_cell_indices if 0 <= idx < len(self.organism.cells)] or [0]
-        atp_levels = self.metabolism.step_metabolism(
-            cells=self.organism.cells,
-            active_indices=valid_cell_acts,
-            lm_loss=float(losses["lm"].item()),
-            lp_val=lp_val,
-            emp_mi=emp_mi_val,
-            eff_loops=out.effective_loops,
-        )
+        # Biological ATP Energy Metabolism step (drives natural-selection Mitosis & per-cell NCA vitality!)
+        if tissue is not None:
+            atp_levels = tissue.step_tissue_metabolism(
+                alive_weights=getattr(out, "tissue_alive_weights", None),
+                lm_loss=cur_lm_val,
+                lp_val=lp_val,
+                emp_mi=emp_mi_val,
+            )
+            self.organism.cells[0].atp_energy.fill_(float(atp_levels[0]))
+        else:
+            valid_cell_acts = [idx for idx in out.active_cell_indices if 0 <= idx < len(self.organism.cells)] or [0]
+            atp_levels = self.metabolism.step_metabolism(
+                cells=self.organism.cells,
+                active_indices=valid_cell_acts,
+                lm_loss=cur_lm_val,
+                lp_val=lp_val,
+                emp_mi=emp_mi_val,
+                eff_loops=out.effective_loops,
+            )
 
         # Log periodic Diachronic Language Chronicle + Counterfactual Causal Bus KL
         causal_kl_val = 0.0
@@ -776,8 +788,8 @@ class CellularEvolutionEngine:
             input_ids = batch["input_ids"].to(self.runtime.device)
             target_ids = batch["target_ids"].to(self.runtime.device)
 
-            # Rotate replay across cells to transfer verified thoughts horizontally
-            target_cell = completed % self.organism.num_cells
+            # Rotate replay across legacy cells, or run full NCA Tissue consensus (never bypass nca_tissue!)
+            target_cell = None if getattr(self.organism, "nca_tissue", None) is not None else (completed % self.organism.num_cells)
             self.optimizer.zero_grad(set_to_none=True)
             with autocast_context(self.runtime):
                 out = self.organism(images, input_ids, next_images=next_images, loops=loops, forced_cell_idx=target_cell)

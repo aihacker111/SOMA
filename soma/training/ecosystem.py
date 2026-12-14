@@ -214,8 +214,8 @@ class MonsterSlot:
     plasticity_dna: Dict[str, float] = field(default_factory=lambda: PlasticityGenome().to_dict())
     innate_state_cpu: Optional[Dict[str, torch.Tensor]] = None
 
-    def to_public_dict(self) -> Dict[str, Any]:
-        p = SOLAR_PLANETS[self.planet_idx]
+    def to_public_dict(self, planets: Sequence[PlanetSpec] = SOLAR_PLANETS) -> Dict[str, Any]:
+        p = planets[self.planet_idx % len(planets)]
         pg = PlasticityGenome.from_dict(self.plasticity_dna)
         return {
             "slot_id": self.slot_id,
@@ -278,8 +278,19 @@ def crossover_cell_states(
         if not torch.is_floating_point(b_t):
             child[k] = ta.clone()
             continue
-        if k in ("temperament_dna", "atp_energy", "swiglu_plasticity_mask", "mem_mix_bias", "fitness_ema", "usage_ema"):
-            # Evolutionary genome buffers handled separately via mutate_cell_genome
+        if k in (
+            "temperament_dna",
+            "atp_energy",
+            "swiglu_plasticity_mask",
+            "mem_mix_bias",
+            "fitness_ema",
+            "usage_ema",
+            "cell_temperament_dna",
+            "cell_atp",
+            "cell_usage_ema",
+            "last_residual_ema",
+        ):
+            # Evolutionary genome/vitality buffers blended cleanly without 2D weight-matrix noise!
             child[k] = (alpha * ta + (1.0 - alpha) * tb).clone()
             continue
         da = ta.float() - b_t.float()
@@ -1081,7 +1092,7 @@ class ProofGuidedEcosystem:
                 "living_utterance": self.slots[0].living_utterance if self.slots else "",
             },
             "planets": [self.planet_stats[i] for i in range(len(self.planets))],
-            "slots": [s.to_public_dict() for s in self.slots],
+            "slots": [s.to_public_dict(self.planets) for s in self.slots],
             "fitness_history": self.fitness_history[-80:],
             "recent_events": self.recent_events[-40:],
         }
@@ -1298,10 +1309,17 @@ class ProofGuidedEcosystem:
 
         # Mutate offspring's 4D Temperament DNA & morphology cleanly
         if self._tissue_mode:
-            child_dna = [
-                round(max(0.10, min(0.98, 0.58 * a + 0.42 * b + self.rng.gauss(0.0, 0.06))), 3)
-                for a, b in zip(parent_a.temperament_dna, parent_b.temperament_dna)
-            ]
+            if "cell_temperament_dna" in child_state:
+                t_dna = child_state["cell_temperament_dna"].float().clone()
+                if t_dna.shape[0] > 1:
+                    t_dna[1:].add_(torch.randn_like(t_dna[1:]) * 0.08).clamp_(0.15, 1.45)
+                child_state["cell_temperament_dna"] = t_dna
+                child_dna = [round(float(v), 3) for v in t_dna.mean(dim=0).tolist()]
+            else:
+                child_dna = [
+                    round(max(0.15, min(1.45, 0.58 * a + 0.42 * b + self.rng.gauss(0.0, 0.06))), 3)
+                    for a, b in zip(parent_a.temperament_dna, parent_b.temperament_dna)
+                ]
             _, child_arch = describe_temperament(child_dna)
         else:
             tmp_cell = copy.deepcopy(self.organism.cells[self._worker_idx]).cpu()

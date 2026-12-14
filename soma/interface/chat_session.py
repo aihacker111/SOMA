@@ -186,6 +186,9 @@ class InteractiveTerminalMind:
         self.metabolism = CellMetabolism()
 
     def _cell_specialties(self) -> Dict[int, str]:
+        tissue = getattr(self.organism, "nca_tissue", None)
+        if tissue is not None:
+            return {i: sp for i, sp in enumerate(tissue.cell_specialties)}
         return {i: c.specialty for i, c in enumerate(self.organism.cells)}
 
     def _print_banner(self) -> None:
@@ -308,7 +311,7 @@ class InteractiveTerminalMind:
                 nxts = batch["next_images"].to(self.runtime.device)
                 inps = batch["input_ids"].to(self.runtime.device)
                 tgts = batch["target_ids"].to(self.runtime.device)
-                target_cell = s_i % self.organism.num_cells
+                target_cell = None if getattr(self.organism, "nca_tissue", None) is not None else (s_i % self.organism.num_cells)
                 self.optimizer.zero_grad(set_to_none=True)
                 with autocast_context(self.runtime):
                     out = self.organism(imgs, inps, next_images=nxts, loops=self.loops, forced_cell_idx=target_cell)
@@ -431,7 +434,14 @@ class InteractiveTerminalMind:
 
         # Live animated thinking spinner + real-time token streaming!
         specs = self._cell_specialties()
-        spinner = _ThinkingSpinner(f"SOMA thinking ({self.loops} loops across {self.organism.num_cells} cell(s))...")
+        tissue = getattr(self.organism, "nca_tissue", None)
+        turn_loops = self.loops
+        turn_temp_mult = 1.0
+        if self.forced_talk_cell is not None and tissue is not None and 0 <= self.forced_talk_cell < tissue.num_tissue_cells:
+            _, _, turn_temp_mult, loop_delta = tissue.cell_cognitive_profile(self.forced_talk_cell)
+            turn_loops = max(4, min(self.organism.max_loops, self.loops + loop_delta))
+        n_living = tissue.num_tissue_cells if tissue is not None else self.organism.num_cells
+        spinner = _ThinkingSpinner(f"SOMA thinking ({turn_loops} loops across {n_living} cell(s))...")
         spinner.start()
 
         stream_state = {"header_shown": False, "in_think": False, "in_ans": False, "think_chars": 0, "ans_chars": 0}
@@ -444,13 +454,22 @@ class InteractiveTerminalMind:
                 f"\n{_ANSI_CYAN}┌─ [SOMA | Feeling: {self.state.feeling_label()} | "
                 f"Energy={self.state.energy:.2f}, Curiosity={self.state.curiosity:.2f}, Comfort={self.state.comfort:.2f}]{_ANSI_RESET}"
             )
-            if self.forced_talk_cell is not None and self.forced_talk_cell < self.organism.num_cells:
-                fc = self.organism.cells[self.forced_talk_cell]
-                f_arch = describe_temperament(fc.temperament_dna)[1] if hasattr(fc, "temperament_dna") else "balanced"
-                print(
-                    f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_YELLOW}GOD Direct Talk     : Cell {self.forced_talk_cell} "
-                    f"({fc.specialty}, ATP={float(fc.atp_energy.item()):.2f}, soul='{f_arch}'){_ANSI_RESET}"
-                )
+            if self.forced_talk_cell is not None:
+                if tissue is not None and 0 <= self.forced_talk_cell < tissue.num_tissue_cells:
+                    _, f_arch, f_tm, _ = tissue.cell_cognitive_profile(self.forced_talk_cell)
+                    f_spec = tissue.cell_specialties[self.forced_talk_cell]
+                    f_atp = float(tissue.cell_atp[self.forced_talk_cell].item())
+                    print(
+                        f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_YELLOW}GOD Direct Talk     : TissueCell {self.forced_talk_cell} "
+                        f"({f_spec}, ATP={f_atp:.2f}, soul='{f_arch}', temp_x={f_tm:.2f}, loops={turn_loops}){_ANSI_RESET}"
+                    )
+                elif self.forced_talk_cell < self.organism.num_cells:
+                    fc = self.organism.cells[self.forced_talk_cell]
+                    f_arch = describe_temperament(fc.temperament_dna)[1] if hasattr(fc, "temperament_dna") else "balanced"
+                    print(
+                        f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_YELLOW}GOD Direct Talk     : Cell {self.forced_talk_cell} "
+                        f"({fc.specialty}, ATP={float(fc.atp_energy.item()):.2f}, soul='{f_arch}'){_ANSI_RESET}"
+                    )
             print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Vision Input        : {self.current_image_desc}")
             if hebbian_hits:
                 print(f"{_ANSI_CYAN}│{_ANSI_RESET}  Hebbian Recall      : {', '.join(hebbian_hits)} (earned from experience)")
@@ -555,13 +574,14 @@ class InteractiveTerminalMind:
             image=img,
             prompt=full_prompt,
             tokenizer=self.tokenizer,
-            loops=self.loops,
+            loops=turn_loops,
             forced_cell_idx=self.forced_talk_cell,
             include_broca=(self.organism.nca_tissue is None),
             temperature=self.temperature,
             top_p=self.top_p,
             stream_callback=_live_cb if use_live_stream else None,
             eq_breadth=self.eq_breadth,
+            temp_mult=turn_temp_mult,
         )
         # Biological ACC System-1 -> System-2 Escalation (ZERO hardcoded string/length/symbol rules!):
         # Wake 4-branch Hippocampal Preplay ONLY when SOMA's OWN brain signals uncertainty (`verifier_prob` low,
@@ -616,9 +636,13 @@ class InteractiveTerminalMind:
                         image=img_2,
                         prompt=prompt_2,
                         tokenizer=self.tokenizer,
-                        loops=self.loops,
+                        loops=turn_loops,
+                        forced_cell_idx=self.forced_talk_cell,
+                        include_broca=(self.organism.nca_tissue is None),
                         temperature=self.temperature,
                         top_p=self.top_p,
+                        eq_breadth=self.eq_breadth,
+                        temp_mult=turn_temp_mult,
                     )
                     self.lexicon.observe_pair(user_text, neural_fix, reward=1.0)
                     self.lexicon.save()
@@ -851,24 +875,44 @@ class InteractiveTerminalMind:
             tissue = getattr(self.organism, "nca_tissue", None)
             if tissue is not None:
                 usages = tissue.cell_usage_ema.detach().cpu().tolist()
+                atps = tissue.cell_atp.detach().cpu().tolist()
                 print(
                     f"  [NCA Language Tissue ({tissue.num_tissue_cells}/{tissue.max_tissue_cells} cells | "
                     f"params={tissue.count_parameters():,} | fp_res_ema={float(tissue.last_residual_ema.item()):.4f})]"
                 )
                 for idx_t, sp_t in enumerate(tissue.cell_specialties):
                     u_t = usages[idx_t] if idx_t < len(usages) else 0.0
-                    print(f"    TissueCell {idx_t}: specialty={sp_t:<18} alive_share={u_t*100:5.1f}%")
+                    a_t = atps[idx_t] if idx_t < len(atps) else 1.0
+                    t_map, t_arch, t_tm, t_ld = tissue.cell_cognitive_profile(idx_t)
+                    dna_s = f"C={t_map['curiosity']:.2f}/E={t_map['empowerment']:.2f}/P={t_map['precision']:.2f}/S={t_map['skepticism']:.2f}"
+                    print(
+                        f"    TissueCell {idx_t}: specialty={sp_t:<18} alive={u_t*100:5.1f}% "
+                        f"ATP={a_t:.2f} soul='{t_arch}' [{dna_s}] (temp_x={t_tm:.2f}, dLoop={t_ld:+d})"
+                    )
             print()
             return True
 
         if cmd == "/talk":
             if not arg or arg.lower() in {"all", "colony", "reset", "none"}:
                 self.forced_talk_cell = None
-                print("  [GOD Talk] Switched back to full Colony routing (all cells collaborate).")
+                print("  [GOD Talk] Switched back to full Colony / Tissue consensus (all cells collaborate).")
                 return True
             try:
                 cid = int(arg)
-                if 0 <= cid < self.organism.num_cells:
+                tissue = getattr(self.organism, "nca_tissue", None)
+                if tissue is not None:
+                    if 0 <= cid < tissue.num_tissue_cells:
+                        self.forced_talk_cell = cid
+                        t_map, t_arch, t_tm, t_ld = tissue.cell_cognitive_profile(cid)
+                        sp_t = tissue.cell_specialties[cid]
+                        a_t = float(tissue.cell_atp[cid].item())
+                        print(
+                            f"  [GOD Talk] Direct link to TissueCell {cid} ({sp_t} | ATP={a_t:.2f} | soul='{t_arch}' | "
+                            f"temp_x={t_tm:.2f}, dLoop={t_ld:+d}). Type '/talk all' to return to full tissue."
+                        )
+                    else:
+                        print(f"  [GOD Talk] Invalid TissueCell id {cid} (available: 0..{tissue.num_tissue_cells - 1}).")
+                elif 0 <= cid < self.organism.num_cells:
                     self.forced_talk_cell = cid
                     c = self.organism.cells[cid]
                     arch = describe_temperament(c.temperament_dna)[1] if hasattr(c, "temperament_dna") else "balanced"
@@ -900,14 +944,28 @@ class InteractiveTerminalMind:
             except ValueError:
                 amt = 0.25
             active = list(self.last_gen.get("active_cells", [0])) if self.last_gen else [0]  # type: ignore[arg-type]
-            updated = self.metabolism.apply_god_feedback(self.organism.cells, active, delta_atp=sign * amt)
+            tissue = getattr(self.organism, "nca_tissue", None)
+            if tissue is not None:
+                targets = [self.forced_talk_cell] if (self.forced_talk_cell is not None and 0 <= self.forced_talk_cell < tissue.num_tissue_cells) else [c for c in active if 0 <= c < tissue.num_tissue_cells]
+                if not targets:
+                    targets = [0]
+                updated_t: List[float] = []
+                with torch.no_grad():
+                    for cid in targets:
+                        floor = 0.50 if cid == 0 else 0.10
+                        val = max(floor, min(2.50, float(tissue.cell_atp[cid].item()) + sign * amt))
+                        tissue.cell_atp[cid] = val
+                        updated_t.append(val)
+                atp_str = ", ".join(f"TissueCell {k}: ATP={v:.2f}" for k, v in zip(targets, updated_t))
+            else:
+                updated = self.metabolism.apply_god_feedback(self.organism.cells, active, delta_atp=sign * amt)
+                atp_str = ", ".join(f"Cell {k}: ATP={v:.2f}" for k, v in zip(active, updated))
             if sign > 0 and hasattr(self.organism.fsq_bus, "set_god_contact"):
                 cur_g = float(self.organism.fsq_bus.god_contact_level.item())
                 self.organism.fsq_bus.set_god_contact(min(1.0, cur_g + 0.05))
                 self.state.comfort = round(min(1.0, self.state.comfort + 0.08), 2)
             else:
                 self.state.comfort = round(max(0.1, self.state.comfort - 0.08), 2)
-            atp_str = ", ".join(f"Cell {k}: ATP={v:.2f}" for k, v in zip(active, updated))
             print(
                 f"  [GOD Selection] Applied {sign*amt:+.2f} ATP -> {atp_str} | "
                 f"Language Stage={getattr(self.organism.fsq_bus, 'language_stage', 'proto').upper()}"

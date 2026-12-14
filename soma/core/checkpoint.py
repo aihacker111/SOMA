@@ -232,6 +232,15 @@ def load_organism_checkpoint(
             )
         )
 
+    # Graceful backward compatibility for non-trainable v3.3.1 evolutionary buffer `cell_temperament_dna`
+    # when loading an earlier v3.3 NCA checkpoint strictly (still enforces strict=True on ALL trainable params!).
+    if (
+        organism.nca_tissue is not None
+        and "nca_tissue.cell_temperament_dna" not in clean_sd
+        and any(k.startswith("nca_tissue.") for k in clean_sd)
+    ):
+        clean_sd["nca_tissue.cell_temperament_dna"] = organism.nca_tissue.cell_temperament_dna.detach().clone()
+
     try:
         organism.load_state_dict(clean_sd, strict=True)
     except RuntimeError as exc:
@@ -261,7 +270,10 @@ def load_organism_checkpoint(
     if (run_dir / "episodic_spores.pt").exists():
         organism.spore_bank = EpisodicSporeBank.load(run_dir / "episodic_spores.pt", d_model=organism.d_model)
     organism.to(device)
-    specs = {i: cell.specialty for i, cell in enumerate(organism.cells)}
+    if organism.nca_tissue is not None:
+        specs = {i: sp for i, sp in enumerate(organism.nca_tissue.cell_specialties)}
+    else:
+        specs = {i: cell.specialty for i, cell in enumerate(organism.cells)}
 
     tok_file = c.get("tokenizer_file")
     if tok_file and (run_dir / tok_file).exists():
