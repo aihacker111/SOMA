@@ -1277,3 +1277,102 @@ def test_v334_context_understanding_hnet_rlpr_wsd_and_audit_fixes(tmp_path: Path
     eco.harvest_colony_organism()
     grafted_val = float(org.nca_tissue.d_w_gate.data[1].mean().item())
     assert grafted_val > 1.5, f"Per-Planet Daughter Grafting failed for Planet 2 -> daughter slice 1: got {grafted_val}"
+
+
+def test_v335_arcuate_fasciculus_inner_speech_and_bus_lr_unlock(tmp_path: Path) -> None:
+    """Verify SOMA v3.3.5 Arcuate Fasciculus Inner-Speech & Bio-Linguistic Upgrades (+0 trainable params!):
+      1. Arcuate Fasciculus (`run_arcuate_coda`) propagates rich finite gradients into `bus_tokens` & `fsq_bus.spell_*`
+         while guaranteeing EXACT 0.0 gradient corruption on `coda`, `final_norm`, and `token_emb`!
+      2. Expanded bus Shannon bandwidth: `min_msg_len=4` emits >=4 glyphs on `max_msg_len=8`.
+      3. Unbiased contiguous salient-clause extractor emits real contiguous substrings (not fragment salads!),
+         produces complementary Speaker vs Responder clauses on rich prompts, and has ZERO answer leak.
+      4. Mother Cell 0's `bus_cross_attn` & `bus_out_proj` unlock to 1.0x LR while English trunk stays at 0.15x LR.
+      5. Full awake `train_step` with `god_contact=0.80` trains Speaker + Responder through Arcuate Fasciculus cleanly!
+    """
+    from soma.env import ScientificSample
+
+    set_seed(335)
+    tok = RawByteCodec()
+    org = _tiny_org(equilibrium_mode=True, use_nca_tissue=True, nca_tissue_cells=4, deltanet_loop_mode="none")
+
+    # 1. Expanded Shannon bandwidth (`min_msg_len=4` on default `max_msg_len=8`)
+    assert org.fsq_bus.max_msg_len == 8 and org.fsq_bus.min_msg_len == 4
+    bt_raw, _, _, lens_raw = org.fsq_bus(torch.randn(2, 64), vision_encoder=None)
+    assert int(lens_raw.min().item()) >= 4, f"Expected >=4 glyphs for 48-96 bit capacity, got {lens_raw}"
+
+    # 2. Exact Read-Only Isolation Theorem for Arcuate Fasciculus (`coda`, `final_norm`, `token_emb` get ZERO grad!)
+    org.train()
+    org.zero_grad(set_to_none=True)
+    bt_leaf = bt_raw.detach().clone().requires_grad_(True)
+    tgt_ids = torch.tensor(
+        [
+            tok.encode("common types of pizzas", max_len=32, add_bos=True, add_eos=True),
+            tok.encode("viscosity in fluid flow", max_len=32, add_bos=True, add_eos=True),
+        ],
+        dtype=torch.long,
+    )
+    arc_loss, arc_intel = org.fsq_bus.compute_god_alignment_loss(
+        bt_leaf, tgt_ids, org.token_emb.weight.detach(), coda_fn=org.run_arcuate_coda
+    )
+    assert torch.isfinite(arc_loss) and 0.0 <= arc_intel <= 1.0
+    arc_loss.backward()
+
+    assert bt_leaf.grad is not None and float(bt_leaf.grad.abs().sum().item()) > 0.0, "Arcuate grad did not reach bus_tokens!"
+    assert org.fsq_bus.spell_in.weight.grad is not None and float(org.fsq_bus.spell_in.weight.grad.abs().sum().item()) > 0.0
+    for p in org.coda.parameters():
+        assert p.grad is None, "Arcuate Fasciculus leaked gradient into pretrained `coda`!"
+    for p in org.final_norm.parameters():
+        assert p.grad is None, "Arcuate Fasciculus leaked gradient into `final_norm`!"
+    assert org.token_emb.weight.grad is None, "Arcuate Fasciculus leaked gradient into `token_emb`!"
+
+    # Arcuate decoding runs cleanly without 3-char stutter
+    org.eval()
+    utt_arc = org.fsq_bus.decode_living_utterance(
+        bt_raw[:1].detach(), org.token_emb.weight, tok, max_bytes=28, coda_fn=org.run_arcuate_coda
+    )
+    assert isinstance(utt_arc, str)
+    for ci in range(len(utt_arc) - 2):
+        assert not (utt_arc[ci] == utt_arc[ci + 1] == utt_arc[ci + 2]), f"Stutter in arcuate utterance: {utt_arc!r}"
+
+    # 3. Unbiased Contiguous Salient Clauses (primary + complementary) with ZERO answer leak!
+    uni = ScientificUniverse(image_size=32, data_mode="synthetic")
+    base_dir = tmp_path / "base_v335"
+    save_organism_checkpoint(org, base_dir, tokenizer=tok, backup=False)
+    eng = CellularEvolutionEngine(
+        organism=org,
+        tokenizer=tok,
+        universe=uni,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "evo_v335",
+        resume_dir=base_dir,
+        mother_lr_scale=0.15,
+        shell_lr_scale=0.25,
+        enable_self_surgery=False,
+        seed=335,
+    )
+
+    # 4. Mother Cell 0 bus_cross_attn & bus_out_proj unlocked to 1.0x LR while English backbone stays at 0.15x!
+    lr_scales = eng._compute_group_lr_scales()
+    assert lr_scales[id(org.cells[0].bus_cross_attn.gate)] == 1.0
+    assert lr_scales[id(org.cells[0].bus_out_proj.weight)] == 1.0
+    assert lr_scales[id(org.cells[0].out_gate)] == 0.15
+
+    # Check contiguous + complementary clauses
+    dark1 = torch.zeros((1, 3, 32, 32))
+    p_long = "<LANG>What are the most common types of traditional pizzas in southern Italy?|"
+    clean_p = "What are the most common types of traditional pizzas in southern Italy?"
+    p_toks = [t for t in tok.encode(p_long, max_len=96, add_bos=True, add_eos=False) if t != tok.PAD_ID]
+    inp_p = torch.tensor([tok.encode(p_long + "<ANS>Margherita and Marinara.</ANS>", max_len=96, add_bos=True, add_eos=True)], dtype=torch.long)
+    pl_p = torch.tensor([len(p_toks)], dtype=torch.long)
+    samp_p = [ScientificSample(epoch="language", prompt=p_long, thinking_trace="", target_expr="", image=dark1[0], next_image=dark1[0], ood_x=[], ood_y=[], concept_tags=("language",))]
+    with torch.no_grad():
+        out_p = org(dark1, inp_p, loops=4, prompt_lens=pl_p)
+    prim = eng._extract_surprisal_salient_targets(samp_p, out_p.logits, inp_p, pl_p, stage="pidgin", complementary=False)[0]
+    comp = eng._extract_surprisal_salient_targets(samp_p, out_p.logits, inp_p, pl_p, stage="pidgin", complementary=True)[0]
+    assert prim in clean_p and comp in clean_p, f"Non-contiguous clause produced: prim={prim!r}, comp={comp!r}"
+    assert prim != comp, f"Expected complementary Responder clause on long prompt, got identical: {prim!r}"
+
+    # 5. Full awake train_step with god_contact=0.80 trains Speaker & Responder through Arcuate Fasciculus!
+    org.fsq_bus.set_god_contact(0.80)
+    m_arc = eng.train_step("language", batch_size=4, loops=4)
+    assert float(m_arc["total_loss"]) > 0.0 and float(m_arc["god_intelligibility"]) >= 0.0

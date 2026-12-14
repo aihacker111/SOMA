@@ -274,9 +274,14 @@ class CellularEvolutionEngine:
                 if any(name.startswith(pref) for pref in shell_prefixes):
                     group_scales[id(p)] = float(self.shell_lr_scale)
         for idx, cell in enumerate(self.organism.cells):
-            scale = self.mother_lr_scale if idx in protected else 1.0
-            for p in cell.parameters():
-                group_scales[id(p)] = scale
+            base_scale = self.mother_lr_scale if idx in protected else 1.0
+            for n_c, p in cell.named_parameters():
+                # Keep Mother Cell 0's English backbone protected at `mother_lr_scale`, while unlocking its
+                # inter-cellular speech mouth (`bus_out_proj`) & ears (`bus_cross_attn`) at full 1.0x LR!
+                if n_c.startswith("bus_cross_attn.") or n_c.startswith("bus_out_proj."):
+                    group_scales[id(p)] = 1.0
+                else:
+                    group_scales[id(p)] = base_scale
         return group_scales
 
     def _evolution_named_params(self):
@@ -487,23 +492,25 @@ class CellularEvolutionEngine:
         input_ids: torch.Tensor,
         prompt_lens: torch.Tensor,
         stage: str,
+        complementary: bool = False,
     ) -> List[str]:
         """
-        Information-Theoretic Surprisal-Salient Concept Target Extractor (0% hardcoded stopwords, 0% answer leak!):
+        Unbiased Contiguous Surprisal-Salient Clause Extractor (0% hardcoded stopwords, 0% answer leak!):
         Uses the organism's OWN strictly-causal prompt surprisal `I(t) = -log P(x_{t+1} | x_{<=t})` (strictly
-        inside `t < prompt_len - 1`) to rank each word in the prompt by its Shannon Self-Information:
-          - Predictable boilerplate ('What', 'is', 'the') automatically gets tiny surprisal and is filtered out!
-          - Content-bearing semantic concepts ('gravity', 'photosynthesis', 'hello') naturally rise to the top!
-        Adapts diachronically by evolutionary stage:
-          - pidgin  : top-3 highest-surprisal content words in original order
-          - creole  : top-5 highest-surprisal words in original order
-          - english : salient clause prioritizing highest-information span (up to 36 chars)
+        inside `t < prompt_len - 1`) to select the highest-information CONTIGUOUS grammatical phrase:
+          - Position-normalizes word #0 (`0.55x` when `len(words) >= 3`) to remove artificial zero-context
+            initial-word entropy bias (so 'What'/'Can'/'I' no longer hijack every target!).
+          - Always emits a contiguous grammatical clause (`<=22` chars pidgin, `<=30` creole, `<=36` english)
+            rather than disconnected fragment words.
+          - When `complementary=True` (for Responder cell), selects a complementary non-overlapping facet of the
+            same prompt when available -> two cells articulate distinct, meaningful English facets!
         """
         import re
 
         bsz = min(len(samples), int(logits.shape[0]))
         results: List[str] = []
         log_probs = F.log_softmax(logits.detach().float(), dim=-1)
+        max_span_chars = 22 if stage == "pidgin" else (30 if stage == "creole" else 36)
 
         for b in range(bsz):
             s = samples[b]
@@ -514,8 +521,8 @@ class CellularEvolutionEngine:
                 results.append(str(getattr(s, "epoch", "language")))
                 continue
             words = clean.split()
-            if len(words) <= 3 or stage == "english" and len(clean) <= 36:
-                results.append(clean[:36])
+            if len(words) <= 2 or len(clean) <= max_span_chars:
+                results.append(clean[:max_span_chars])
                 continue
 
             # Compute strictly-causal prompt-only byte surprisal (NEVER reads >= prompt_len!)
@@ -523,7 +530,6 @@ class CellularEvolutionEngine:
             tgt_p = input_ids[b, 1:p_len]
             lp_p = log_probs[b, : p_len - 1, :]
             byte_surp = (-lp_p.gather(-1, tgt_p.unsqueeze(-1)).squeeze(-1)).cpu().tolist()
-            # Decode prompt bytes alongside their exact surprisals to align word spans cleanly
             p_ids_list = tgt_p.cpu().tolist()
             byte_chars: List[Tuple[str, float]] = []
             for tid, surp in zip(p_ids_list, byte_surp):
@@ -541,46 +547,48 @@ class CellularEvolutionEngine:
                     score = sum(span_vals) / max(len(span_vals), 1)
                     search_pos = found + len(w_low)
                 else:
-                    # Smooth fallback when prompt was truncated: slightly prefer longer rare words (info proxy)
                     score = 0.25 * math.log1p(len(w_low))
+                # Pure Shannon position-bias correction: word #0 right after `<LANG>` has zero prior context!
+                if w_idx == 0 and len(words) >= 3:
+                    score *= 0.55
                 word_scores.append((w_idx, w, score))
 
-            if stage == "pidgin":
-                k_keep = min(3, len(words))
-                top_idx = sorted(
-                    sorted(word_scores, key=lambda x: x[2], reverse=True)[:k_keep],
-                    key=lambda x: x[0],
-                )
-                results.append(" ".join(w for _, w, _ in top_idx)[:36])
-            elif stage == "creole":
-                k_keep = min(5, len(words))
-                top_idx = sorted(
-                    sorted(word_scores, key=lambda x: x[2], reverse=True)[:k_keep],
-                    key=lambda x: x[0],
-                )
-                results.append(" ".join(w for _, w, _ in top_idx)[:36])
+            # Enumerate all contiguous grammatical spans fitting within `max_span_chars`
+            spans: List[Tuple[float, int, int, str]] = []
+            for start_i in range(len(word_scores)):
+                acc_w: List[str] = []
+                acc_s: List[float] = []
+                cur_len = 0
+                for j in range(start_i, len(word_scores)):
+                    wj = word_scores[j][1]
+                    add_l = len(wj) + (1 if acc_w else 0)
+                    if cur_len + add_l > max_span_chars and acc_w:
+                        break
+                    acc_w.append(wj)
+                    acc_s.append(word_scores[j][2])
+                    cur_len += add_l
+                    # Information density: rewards rich multi-word phrases over single stray tokens
+                    density = sum(acc_s) / math.sqrt(float(len(acc_s)))
+                    spans.append((density, start_i, j, " ".join(acc_w)))
+
+            if not spans:
+                results.append(clean[:max_span_chars])
+                continue
+
+            spans.sort(key=lambda x: x[0], reverse=True)
+            best_primary = spans[0]
+            if not complementary:
+                results.append(best_primary[3][:max_span_chars])
             else:
-                # English stage: pick the highest-surprisal contiguous 36-char clause (avoids cutting at "What is the...")
-                best_span = clean[:36]
-                best_avg = -1.0
-                for start_i in range(len(word_scores)):
-                    acc_w: List[str] = []
-                    acc_s: List[float] = []
-                    cur_len = 0
-                    for j in range(start_i, len(word_scores)):
-                        wj = word_scores[j][1]
-                        add_l = len(wj) + (1 if acc_w else 0)
-                        if cur_len + add_l > 36 and acc_w:
-                            break
-                        acc_w.append(wj)
-                        acc_s.append(word_scores[j][2])
-                        cur_len += add_l
-                    if acc_w:
-                        avg_s = sum(acc_s) / len(acc_s)
-                        if avg_s > best_avg:
-                            best_avg = avg_s
-                            best_span = " ".join(acc_w)
-                results.append(best_span[:36])
+                # Responder picks the strongest complementary (low-overlap) clause of the same prompt!
+                p_lo, p_hi = best_primary[1], best_primary[2]
+                picked = best_primary[3]
+                for _, lo, hi, sp_txt in spans[1:]:
+                    overlap = max(0, min(hi, p_hi) - max(lo, p_lo) + 1)
+                    if overlap == 0 and len(sp_txt) >= 5:
+                        picked = sp_txt
+                        break
+                results.append(picked[:max_span_chars])
         return results
 
     def train_step(self, epoch: str, batch_size: int, loops: Optional[int] = None) -> Dict[str, object]:
@@ -763,9 +771,9 @@ class CellularEvolutionEngine:
                     syn_pen = syn_pen + (p_cur - p_ref).float().pow(2).mean().to(total_loss.dtype)
                 total_loss = total_loss + (0.04 / float(len(self._synaptic_anchor))) * syn_pen
 
-            # Diachronic GOD-Contact Language Evolution (Proto -> Pidgin -> Creole -> English!)
-            # Uses Information-Theoretic Surprisal-Salient prompt concepts (ZERO stopwords, ZERO answer leak!)
-            # AND detached `token_emb` so pretrained English is never skewed!
+            # Diachronic GOD-Contact Language Evolution via Arcuate Fasciculus (SOMA's OWN pretrained `coda`!):
+            # Uses Unbiased Contiguous Surprisal-Salient clauses (0% stopwords, 0% answer leak!) AND detached
+            # `coda` + `final_norm` + `token_emb` so SOMA's 6.5B-byte English speech cortex is NEVER corrupted!
             god_lvl = float(getattr(self.organism.fsq_bus, "god_contact_level", torch.tensor(0.0)).item())
             lang_stage = str(getattr(self.organism.fsq_bus, "language_stage", "proto"))
             if (
@@ -774,18 +782,41 @@ class CellularEvolutionEngine:
                 and god_lvl >= 0.15
                 and hasattr(self.organism.fsq_bus, "compute_god_alignment_loss")
             ):
-                salient_texts = self._extract_surprisal_salient_targets(
-                    samples, out.logits, input_ids, prompt_lens, stage=lang_stage
+                salient_a = self._extract_surprisal_salient_targets(
+                    samples, out.logits, input_ids, prompt_lens, stage=lang_stage, complementary=False
                 )
-                c_ids_list = [
-                    self.tokenizer.encode(txt or s.epoch, max_len=36, add_bos=True, add_eos=True)
-                    for txt, s in zip(salient_texts, samples)
-                ]
-                c_ids_t = torch.tensor(c_ids_list, dtype=torch.long, device=self.runtime.device)
-                god_loss, god_intel_val = self.organism.fsq_bus.compute_god_alignment_loss(
-                    out.bus_tokens, c_ids_t, self.organism.token_emb.weight.detach()
+                c_ids_a = torch.tensor(
+                    [self.tokenizer.encode(txt or s.epoch, max_len=38, add_bos=True, add_eos=True) for txt, s in zip(salient_a, samples)],
+                    dtype=torch.long,
+                    device=self.runtime.device,
                 )
-                total_loss = total_loss + (0.22 * god_lvl) * god_loss
+                god_loss_a, god_intel_a = self.organism.fsq_bus.compute_god_alignment_loss(
+                    out.bus_tokens,
+                    c_ids_a,
+                    self.organism.token_emb.weight.detach(),
+                    coda_fn=self.organism.run_arcuate_coda,
+                )
+                if getattr(out, "bus_tokens_b", None) is not None:
+                    salient_b = self._extract_surprisal_salient_targets(
+                        samples, out.logits, input_ids, prompt_lens, stage=lang_stage, complementary=True
+                    )
+                    c_ids_b = torch.tensor(
+                        [self.tokenizer.encode(txt or s.epoch, max_len=38, add_bos=True, add_eos=True) for txt, s in zip(salient_b, samples)],
+                        dtype=torch.long,
+                        device=self.runtime.device,
+                    )
+                    god_loss_b, god_intel_b = self.organism.fsq_bus.compute_god_alignment_loss(
+                        out.bus_tokens_b,
+                        c_ids_b,
+                        self.organism.token_emb.weight.detach(),
+                        coda_fn=self.organism.run_arcuate_coda,
+                    )
+                    god_loss = 0.5 * (god_loss_a + god_loss_b)
+                    god_intel_val = round(0.5 * (god_intel_a + god_intel_b), 4)
+                else:
+                    god_loss = god_loss_a
+                    god_intel_val = god_intel_a
+                total_loss = total_loss + (0.30 * god_lvl) * god_loss
 
             # Legacy detached Broca head: skipped in NCA mode (unified into Cross-Attended Living Utterance above!)
             if tissue is None and samples and out.bus_tokens is not None and self.broca_loss_weight > 0.0:
@@ -964,11 +995,17 @@ class CellularEvolutionEngine:
         ref_acc_val = float(getattr(out, "ref_acc", 0.0))
         if self.global_step % 25 == 0 and out.bus_tokens is not None and hasattr(self.organism.fsq_bus, "decode_living_utterance"):
             living_utt = self.organism.fsq_bus.decode_living_utterance(
-                out.bus_tokens.detach(), self.organism.token_emb.weight, self.tokenizer
+                out.bus_tokens.detach(),
+                self.organism.token_emb.weight,
+                self.tokenizer,
+                coda_fn=self.organism.run_arcuate_coda,
             )
             responder_utt = (
                 self.organism.fsq_bus.decode_living_utterance(
-                    out.bus_tokens_b.detach(), self.organism.token_emb.weight, self.tokenizer
+                    out.bus_tokens_b.detach(),
+                    self.organism.token_emb.weight,
+                    self.tokenizer,
+                    coda_fn=self.organism.run_arcuate_coda,
                 )
                 if getattr(out, "bus_tokens_b", None) is not None
                 else ""

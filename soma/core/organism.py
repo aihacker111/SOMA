@@ -398,6 +398,35 @@ class EvoOrganism(nn.Module):
                 x = blk(x, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=1.0, delta_state=st_in, return_state=False)
         return (x, next_states) if return_states else x
 
+    def run_arcuate_coda(self, seq_x: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Biological Arcuate Fasciculus Motor Speech Bridge (+0 trainable params!):
+        Routes `[arcuate_bus_tokens ; byte_embeddings]` through SOMA's OWN pretrained Motor Language Cortex
+        (`coda` + `final_norm`) with READ-ONLY detached weights (`torch.func.functional_call`) so gradients flow
+        cleanly into `bus_tokens` & `fsq_bus` while guaranteeing EXACT 0.0 gradient corruption on `coda`/`final_norm`!
+        """
+        x = seq_x
+        if len(self.coda) > 0:
+            cos, sin = _build_rope_cache(x.shape[1], self.head_dim, x.device, x.dtype)
+            for blk in self.coda:
+                raw_blk = getattr(blk, "_orig_mod", blk)
+                if torch.is_grad_enabled():
+                    det_state = {k: v.detach() for k, v in raw_blk.named_parameters()}
+                    det_state.update({k: v.detach() for k, v in raw_blk.named_buffers()})
+                    x = torch.func.functional_call(
+                        raw_blk,
+                        det_state,
+                        (x,),
+                        {"cos": cos, "sin": sin, "attn_mask": attn_mask, "residual_scale": 1.0, "delta_state": None, "return_state": False},
+                    )
+                else:
+                    x = raw_blk(x, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=1.0, delta_state=None, return_state=False)
+        if torch.is_grad_enabled():
+            fn_state = {k: v.detach() for k, v in self.final_norm.named_parameters()}
+            fn_state.update({k: v.detach() for k, v in self.final_norm.named_buffers()})
+            return torch.func.functional_call(self.final_norm, fn_state, (x,))
+        return self.final_norm(x)
+
     def _compute_mtp_logits(self, h_coda: torch.Tensor) -> torch.Tensor:
         """Multi-Token Prediction 2-step lookahead head (`x_{t+2}`): forces structural planning!"""
         delta = self.mtp_up(F.gelu(self.mtp_down(self.mtp_norm(h_coda))))
@@ -2432,7 +2461,9 @@ class EvoOrganism(nn.Module):
                 if stream_callback is not None:
                     ut = self.fsq_bus.render_utterance(last_symbols or []) if hasattr(self.fsq_bus, "render_utterance") else {}
                     liv_0 = (
-                        self.fsq_bus.decode_living_utterance(last_bus_tokens, self.token_emb.weight, tokenizer)
+                        self.fsq_bus.decode_living_utterance(
+                            last_bus_tokens, self.token_emb.weight, tokenizer, coda_fn=self.run_arcuate_coda
+                        )
                         if (last_bus_tokens is not None and hasattr(self.fsq_bus, "decode_living_utterance"))
                         else ""
                     )
@@ -2526,12 +2557,16 @@ class EvoOrganism(nn.Module):
         )
 
         living_utt_a = (
-            self.fsq_bus.decode_living_utterance(last_bus_tokens, self.token_emb.weight, tokenizer)
+            self.fsq_bus.decode_living_utterance(
+                last_bus_tokens, self.token_emb.weight, tokenizer, coda_fn=self.run_arcuate_coda
+            )
             if (last_bus_tokens is not None and hasattr(self.fsq_bus, "decode_living_utterance"))
             else ""
         )
         living_utt_b = (
-            self.fsq_bus.decode_living_utterance(last_bus_tokens_b, self.token_emb.weight, tokenizer)
+            self.fsq_bus.decode_living_utterance(
+                last_bus_tokens_b, self.token_emb.weight, tokenizer, coda_fn=self.run_arcuate_coda
+            )
             if (last_bus_tokens_b is not None and hasattr(self.fsq_bus, "decode_living_utterance"))
             else ""
         )
