@@ -1376,3 +1376,16 @@ def test_v335_arcuate_fasciculus_inner_speech_and_bus_lr_unlock(tmp_path: Path) 
     org.fsq_bus.set_god_contact(0.80)
     m_arc = eng.train_step("language", batch_size=4, loops=4)
     assert float(m_arc["total_loss"]) > 0.0 and float(m_arc["god_intelligibility"]) >= 0.0
+
+    # 6. Breadth-scaled decode (`eq_breadth=3`) preserves full stitched LoopStepTrace (no blank Loop line in chat!)
+    gen_b = org.generate_with_reasoning(
+        image=dark1[0],
+        prompt="<LANG>Hello!|",
+        tokenizer=tok,
+        max_new_tokens=8,
+        loops=6,
+        eq_breadth=3,
+    )
+    traces_b = gen_b["loop_traces"]
+    assert 0 in traces_b and len(traces_b[0]) == 6, f"Expected 6 stitched loop traces under eq_breadth=3, got {traces_b}"
+    assert [t.loop_idx for t in traces_b[0]] == [1, 2, 3, 4, 5, 6]

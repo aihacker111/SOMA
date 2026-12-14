@@ -1029,6 +1029,7 @@ class NCALanguageTissue(nn.Module):
         forced_tissue_cell: Optional[int] = None,
         fsq_bus: Optional[nn.Module] = None,
         vision_encoder: Optional[nn.Module] = None,
+        record_trace: bool = False,
     ) -> CellOutput:
         """
         Test-Time EqR Breadth Scaling (arXiv:2605.21488) + NCA Niche-Capped Diversity Pruning (arXiv:2609.36126):
@@ -1045,6 +1046,7 @@ class NCALanguageTissue(nn.Module):
                 loops=loops,
                 attn_mask=attn_mask,
                 bus_tokens=bus_tokens,
+                record_trace=record_trace,
                 summary_token_idx=summary_token_idx,
                 add_persona=add_persona,
                 last_valid_idx=last_valid_idx,
@@ -1082,6 +1084,7 @@ class NCALanguageTissue(nn.Module):
             loops=half_l,
             attn_mask=am_rep,
             bus_tokens=bus_rep,
+            record_trace=record_trace,
             summary_token_idx=sum_rep,
             add_persona=add_persona,
             last_valid_idx=lvi_rep,
@@ -1119,6 +1122,7 @@ class NCALanguageTissue(nn.Module):
             loops=rem_l,
             attn_mask=am_keep,
             bus_tokens=bus_rep.index_select(0, keep_t) if bus_rep is not None else None,
+            record_trace=record_trace,
             summary_token_idx=sum_rep.index_select(0, keep_t) if sum_rep is not None else None,
             add_persona=add_persona,
             last_valid_idx=lvi_rep.index_select(0, keep_t) if lvi_rep is not None else None,
@@ -1137,6 +1141,17 @@ class NCALanguageTissue(nn.Module):
         else:
             best_i = 0
 
+        combined_trace: List[LoopStepTrace] = []
+        if record_trace:
+            combined_trace = list(out1.loop_trace) + [
+                LoopStepTrace(
+                    loop_idx=half_l + t.loop_idx,
+                    halt_prob=t.halt_prob,
+                    state_delta=t.state_delta,
+                )
+                for t in out2.loop_trace
+            ]
+
         sl = slice(best_i, best_i + 1)
         return CellOutput(
             hidden=out2.hidden[sl],
@@ -1146,7 +1161,7 @@ class NCALanguageTissue(nn.Module):
             halt_kl_loss=out2.halt_kl_loss,
             effective_loops=torch.tensor(float(half_l) + float(out2.effective_loops.item()), device=device),
             cell_summary=out2.cell_summary[sl],
-            loop_trace=out2.loop_trace,
+            loop_trace=combined_trace if record_trace else out2.loop_trace,
             confidence_logits=out2.confidence_logits[sl] if out2.confidence_logits is not None else None,
             verifier_logit=out2.verifier_logit[sl] if out2.verifier_logit is not None else None,
             streams_out=out2.streams_out[sl] if out2.streams_out is not None else None,

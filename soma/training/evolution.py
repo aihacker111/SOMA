@@ -1827,12 +1827,19 @@ class CellularEvolutionEngine:
             tissue_g.async_fire_prob = 1.0
             tissue_g.knockout_prob = 0.0
         saved_cell_stoch = [
-            (float(getattr(c, "eq_noise_std", 0.0)), float(getattr(c, "async_fire_prob", 1.0)))
+            (
+                float(getattr(c, "eq_noise_std", 0.0)),
+                float(getattr(c, "async_fire_prob", 1.0)),
+                float(getattr(c, "early_exit_tol", 0.0)),
+            )
             for c in self.organism.cells
         ]
         for c in self.organism.cells:
             c.eq_noise_std = 0.0
             c.async_fire_prob = 1.0
+            c.early_exit_tol = 0.0
+        for rc in ref_org.cells:
+            rc.early_exit_tol = 0.0
 
         try:
             if has_nca_spec:
@@ -2161,9 +2168,10 @@ class CellularEvolutionEngine:
         finally:
             if tissue_g is not None and saved_tissue_stoch is not None:
                 tissue_g.eq_noise_std, tissue_g.async_fire_prob, tissue_g.knockout_prob = saved_tissue_stoch
-            for c, (en_s, af_s) in zip(self.organism.cells, saved_cell_stoch):
+            for c, (en_s, af_s, ee_s) in zip(self.organism.cells, saved_cell_stoch):
                 c.eq_noise_std = en_s
                 c.async_fire_prob = af_s
+                c.early_exit_tol = ee_s
             del ref_org
             if self.runtime.mode == "cuda":
                 torch.cuda.empty_cache()

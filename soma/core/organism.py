@@ -1732,6 +1732,7 @@ class EvoOrganism(nn.Module):
                     forced_tissue_cell=ftc,
                     fsq_bus=self.fsq_bus,
                     vision_encoder=eff_bus_eye_dec,
+                    record_trace=record_trace,
                 )
             else:
                 out_c = self.nca_tissue(
