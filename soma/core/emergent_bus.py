@@ -1,16 +1,13 @@
-"""Open-Ended Compositional Visual Self-Reading Emergent Language Bus (SOMA v2.0 — Unbounded Script!):
+"""Open-Ended Bio-Linguistic Emergent Language Bus (SOMA v3.3.3):
 
-Breaks the flat 256-symbol ceiling with Product-Quantized Compositional Radicals (PQ):
-  - 4 independent radical channels x up to 32 evolved radicals each (only 768 params — smaller than flat 256!):
-      * Starts at 4^4 = 256 compositional characters on Day 0
-      * Organically grows via Radical Mitosis up to 32^4 = 1,048,576 distinct self-drawn glyphs!
-      * Chained in open-ended variable-length GRU utterances -> TRUE UNBOUNDED EMERGENT CELLULAR LANGUAGE!
-  - ZERO predefined glyph table! Every compositional character `(r0, r1, r2, r3)` concatenates its 4 radical
-    vectors -> Neural Stroke Drawer paints 3 calligraphic strokes onto a 32x32 visual writing tablet ->
-    SOMA's OWN Eye (`TinyVisionEncoder`) reads the tablet back!
-  - Factored Lewis Visual Signaling Game: Eye classifies all 4 radicals independently (`4 x CE_32`),
-    scaling cleanly to 1,048,576 glyphs with zero softmax bottleneck!
-  - Renders self-drawn strokes directly onto terminal via 4x4 Braille (65,536 shapes) + Rosetta Stone SVG!
+Scientifically grounded evolutionary cellular communication engine (0% hardcoded language rules!):
+  - Product-Quantized Compositional Radicals (4 channels x up to 32 radicals -> up to 1,048,576 glyphs)
+  - Compositional Slot-Role Queries (each utterance slot attends to a distinct semantic facet -> kills ping-pong!)
+  - Asymmetric Lewis Referential Signaling Game (order-sensitive Conv1d+Attn Listener InfoNCE -> forces real semantics!)
+  - Cultural Iterated Learning Bottleneck (Kirby et al. 2014 -> periodic generational listener renewal forces compositionality!)
+  - Multi-Head Cross-Attended Living Utterance Decoder (attends directly over ordered glyphs `bus_tokens (B, L, D)`!)
+  - Gold-standard Evolutionary Linguistics diagnostics: Referential Accuracy (`RefAcc`) & Topographic Similarity (`TopSim`)!
+  - Thalamic Visual Gating: only invokes `vision_encoder` on visual tablets when eyes are open (`vision_encoder is not None`).
 """
 
 from __future__ import annotations
@@ -111,7 +108,17 @@ class EmergentLanguageBus(nn.Module):
         self.stop_head = nn.Linear(code_dim, 1)
         nn.init.constant_(self.stop_head.bias, -0.35)
 
-        # Product-Quantized Compositional Radicals: (4, 32, 6) = only 768 params -> 1,048,576 symbols!
+        # Compositional Slot-Role Queries (max_msg_len x code_dim = ~192 params):
+        # Orthogonalized role vectors so slot 0, 1, 2... probe distinct semantic facets (eliminates 2-glyph ping-pong!).
+        slot_init = torch.randn(max_msg_len, code_dim)
+        if max_msg_len <= code_dim:
+            q_mat, _ = torch.linalg.qr(slot_init.t())
+            slot_init = q_mat.t()[:max_msg_len] * 0.45
+        else:
+            slot_init = F.normalize(slot_init, dim=-1) * 0.45
+        self.slot_roles = nn.Parameter(slot_init)
+
+        # Product-Quantized Compositional Radicals: (4, max_radicals, 6) -> up to 1,048,576 symbols!
         self.radicals = nn.Parameter(torch.randn(num_factors, self.max_radicals, self.factor_dim) * 0.45)
         self.to_dmodel = nn.Linear(code_dim, d_model, bias=False)
         self.out_norm = nn.LayerNorm(d_model)
@@ -127,19 +134,37 @@ class EmergentLanguageBus(nn.Module):
         nn.init.normal_(self.stroke_head[2].weight, mean=0.0, std=0.85)
         nn.init.zeros_(self.stroke_head[2].bias)
 
-        # Level-2 Visual Self-Reading Head (Eye -> 24D factored radical space!)
+        # Level-2 Visual Self-Reading Head (Eye -> 24D factored radical space, gated off when eyes closed!)
         self.vis_read_head = nn.Linear(d_model, code_dim, bias=False)
         self.vis_bus_gate = nn.Parameter(torch.full((d_model,), -0.85))
 
-        # SOMA v3.0 Living Diachronic Byte-Utterance Head (~32.5K shared params, tied with token_emb!):
-        # Evolves the organism's OWN communication channel across generations:
-        #   Proto-Language (god_contact=0) -> Pidgin -> Creole -> Individualized English readable by GOD!
-        spell_h = 48
+        # SOMA v3.3.3 Order-Sensitive Lewis Referential Listener (~28K params at d=192):
+        # Receives ONLY discrete quantized `bus_tokens` and must identify the Speaker's concept among batch distractors!
+        listen_h = min(64, max(32, (d_model // 3) - ((d_model // 3) % 4)))
+        self.listen_h = listen_h
+        self.listen_norm = nn.LayerNorm(d_model)
+        self.listen_down = nn.Linear(d_model, listen_h, bias=False)
+        self.listen_conv = nn.Conv1d(listen_h, listen_h, kernel_size=3, padding=1, groups=4)
+        self.listen_attn = nn.Linear(listen_h, 1)
+        self.listen_out = nn.Linear(listen_h, d_model, bias=False)
+        self.listen_log_temp = nn.Parameter(torch.tensor(math.log(0.12), dtype=torch.float32))
+
+        # SOMA v3.3.3 Multi-Head Cross-Attended Living Diachronic Utterance Decoder (~120K params at d=192, tied with token_emb!):
+        # Attends directly over the ordered sequence of emergent glyphs `bus_tokens (B, L, D)` instead of mean-pooling!
+        spell_h = min(96, max(48, (d_model // 2) - ((d_model // 2) % 4)))
+        self.spell_h = spell_h
+        self.spell_heads = 4
         self.spell_in = nn.Linear(d_model, spell_h, bias=False)
+        self.spell_kv = nn.Linear(spell_h, 2 * spell_h, bias=False)
+        self.spell_q = nn.Linear(spell_h, spell_h, bias=False)
+        self.spell_ctx_gate = nn.Parameter(torch.zeros(spell_h))
         self.spell_gru = nn.GRUCell(spell_h, spell_h)
         self.spell_out = nn.Linear(spell_h, d_model, bias=False)
         self.spell_norm = nn.LayerNorm(d_model)
         self.register_buffer("god_contact_level", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("cultural_generation", torch.tensor(0, dtype=torch.long))
+        self.register_buffer("ref_acc_ema", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("top_sim_ema", torch.tensor(0.0, dtype=torch.float32))
 
         # Evolutionary radical state buffers (saved & restored inside organism.pt!)
         self.register_buffer(
@@ -181,35 +206,225 @@ class EmergentLanguageBus(nn.Module):
         with torch.no_grad():
             self.god_contact_level.fill_(max(0.0, min(1.0, float(level))))
 
+    def _valid_bus_mask(self, bus_tokens: torch.Tensor, bus_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Identify active non-halted glyph slots `(B, L)` (always keeps slot 0 active)."""
+        if bus_mask is not None:
+            valid = bus_mask.bool()
+        else:
+            valid = bus_tokens.detach().abs().sum(dim=-1) > 1e-6
+        valid = valid.clone()
+        valid[:, 0] = True
+        return valid
+
+    def _cross_attend_bus(
+        self,
+        h_q: torch.Tensor,          # (B, spell_h)
+        bus_k: torch.Tensor,        # (B, n_heads, L, head_d)
+        bus_v: torch.Tensor,        # (B, n_heads, L, head_d)
+        bus_valid: torch.Tensor,    # (B, L) bool
+    ) -> torch.Tensor:
+        """Multi-head Cross-Attention from decoder byte state onto ordered emergent glyph tokens."""
+        bsz = h_q.shape[0]
+        nh = self.spell_heads
+        hd = self.spell_h // nh
+        q = self.spell_q(h_q).view(bsz, nh, 1, hd)
+        scores = torch.matmul(q.float(), bus_k.float().transpose(-2, -1)) / math.sqrt(float(hd))
+        scores = scores.masked_fill(~bus_valid.view(bsz, 1, 1, -1), -1e4)
+        attn = F.softmax(scores, dim=-1).to(bus_v.dtype)
+        ctx = torch.matmul(attn, bus_v).squeeze(2).reshape(bsz, self.spell_h)
+        return ctx
+
+    def compute_referential_loss(
+        self,
+        bus_tokens: torch.Tensor,
+        concept_targets: torch.Tensor,
+        bus_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, float]:
+        """
+        Asymmetric Lewis Referential Signaling Game (Lewis 1969; Lazaridou & Baroni 2020):
+          - Order-sensitive Listener receives ONLY the Speaker's discrete quantized `bus_tokens (B, L, D)`
+            and must identify the matching concept vector among all `B` batch distractors via symmetric InfoNCE!
+          - Forces distinct concepts to evolve distinct, order-preserving compositional utterances (kills collapse!).
+        Returns `(ref_loss, ref_accuracy in [0..1])`.
+        """
+        bsz, seq_l, _ = bus_tokens.shape
+        device = bus_tokens.device
+        if bsz < 2 or concept_targets.shape[0] != bsz:
+            return torch.zeros((), device=device, dtype=bus_tokens.dtype), 0.0
+
+        valid = self._valid_bus_mask(bus_tokens, bus_mask)  # (B, L)
+        x = self.listen_down(self.listen_norm(bus_tokens))  # (B, L, listen_h)
+        x = x + _sinusoidal_pos(seq_l, self.listen_h, device, x.dtype)
+        # Order-sensitive compositional Conv1d (distinguishes [A, B] vs [B, A]!)
+        conv_out = self.listen_conv(x.transpose(1, 2)).transpose(1, 2)
+        x = (x + F.gelu(conv_out)) * valid.to(x.dtype).unsqueeze(-1)
+        attn_logits = self.listen_attn(x).squeeze(-1).float().masked_fill(~valid, -1e4)
+        attn_w = F.softmax(attn_logits, dim=-1).to(x.dtype)
+        pooled = (attn_w.unsqueeze(-1) * x).sum(dim=1)  # (B, listen_h)
+        z_listen = self.listen_out(pooled)              # (B, D)
+
+        z_l = F.normalize(z_listen.float(), dim=-1)
+        z_c = F.normalize(concept_targets.detach().float(), dim=-1)
+        temp = self.listen_log_temp.float().clamp(min=math.log(0.05), max=math.log(0.50)).exp()
+        logits = (z_l @ z_c.t()) / temp
+        labels = torch.arange(bsz, device=device, dtype=torch.long)
+        loss = 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.t(), labels))
+
+        with torch.no_grad():
+            acc = float((logits.argmax(dim=-1) == labels).float().mean().item())
+            self.ref_acc_ema.mul_(0.92).add_(0.08 * acc)
+            # Feed real Listener confusion back into Radical Mitosis communication-need signal!
+            ref_err = 1.0 - acc
+            for k in range(self.num_factors):
+                self._listener_err_ema[k] = 0.90 * self._listener_err_ema[k] + 0.10 * ref_err
+
+        return loss.to(bus_tokens.dtype), round(acc, 4)
+
+    @torch.no_grad()
+    def apply_iterated_learning_bottleneck(self, reset_frac: float = 0.55) -> int:
+        """
+        Cultural Iterated Learning Bottleneck (Kirby, Tamariz, Cornish & Smith 2014):
+          - Periodically spawns a partially fresh Listener generation (`w <- (1 - alpha) w + alpha w_fresh`),
+            forcing the colony's emergent language to pass through a learnability bottleneck across generations.
+          - Holistic random codes fail to transmit cleanly; compositional structured syntax survives & dominates!
+        Returns the new cultural generation index.
+        """
+        alpha = max(0.10, min(0.90, float(reset_frac)))
+        for mod in (self.listen_down, self.listen_conv, self.listen_attn, self.listen_out):
+            if hasattr(mod, "weight") and mod.weight is not None:
+                fresh = torch.empty_like(mod.weight)
+                nn.init.kaiming_uniform_(fresh, a=math.sqrt(5))
+                mod.weight.data.mul_(1.0 - alpha).add_(alpha * fresh)
+            if hasattr(mod, "bias") and mod.bias is not None:
+                mod.bias.data.mul_(1.0 - alpha)
+        self.cultural_generation.add_(1)
+        return int(self.cultural_generation.item())
+
+    @torch.no_grad()
+    def compute_topographic_similarity(
+        self,
+        concept_vecs: torch.Tensor,   # (B, D)
+        symbol_ids: torch.Tensor,     # (B, L)
+    ) -> float:
+        """
+        Gold-standard Topographic Similarity (`TopSim`, Brighton & Kirby 2006):
+        Spearman rank correlation between pairwise semantic cosine distances of input concepts and
+        pairwise normalized compositional radical Levenshtein distances of emitted glyph sequences!
+          - `TopSim ~= 0.0` -> chaotic/collapsed utterances
+          - `TopSim > 0.25..0.60+` -> mathematical proof of genuine compositional emergent grammar!
+        """
+        bsz = min(int(concept_vecs.shape[0]), int(symbol_ids.shape[0]), 24)
+        if bsz < 3:
+            return 0.0
+
+        z = F.normalize(concept_vecs[:bsz].detach().float().cpu(), dim=-1)
+        sim_mat = (z @ z.t()).clamp(-1.0, 1.0)
+        raw_ids = symbol_ids[:bsz].detach().cpu().tolist()
+
+        # Unpack each utterance into its ordered sequence of compositional radical tuples
+        seqs: List[List[Tuple[int, ...]]] = []
+        for row in raw_ids:
+            seq_r = [tuple(self.unpack_radicals(int(s))) for s in row if int(s) >= 0]
+            seqs.append(seq_r if seq_r else [(0,) * self.num_factors])
+
+        def _radical_levenshtein(a: List[Tuple[int, ...]], b: List[Tuple[int, ...]]) -> float:
+            na, nb = len(a), len(b)
+            if na == 0 and nb == 0:
+                return 0.0
+            dp = [float(j) for j in range(nb + 1)]
+            nf = float(max(self.num_factors, 1))
+            for i in range(1, na + 1):
+                prev = dp[0]
+                dp[0] = float(i)
+                ai = a[i - 1]
+                for j in range(1, nb + 1):
+                    cur = dp[j]
+                    bj = b[j - 1]
+                    # Fractional compositional substitution cost: sharing 3/4 radicals costs only 0.25!
+                    sub_cost = sum(1 for x, y in zip(ai, bj) if x != y) / nf
+                    dp[j] = min(dp[j] + 1.0, dp[j - 1] + 1.0, prev + sub_cost)
+                    prev = cur
+            return dp[nb] / float(max(na, nb, 1))
+
+        d_sem: List[float] = []
+        d_msg: List[float] = []
+        for i in range(bsz):
+            for j in range(i + 1, bsz):
+                d_sem.append(1.0 - float(sim_mat[i, j].item()))
+                d_msg.append(_radical_levenshtein(seqs[i], seqs[j]))
+
+        n_pairs = len(d_sem)
+        if n_pairs < 3:
+            return 0.0
+
+        def _rank(vals: List[float]) -> torch.Tensor:
+            order = sorted(range(len(vals)), key=lambda idx: vals[idx])
+            ranks = [0.0] * len(vals)
+            i = 0
+            while i < len(vals):
+                j = i
+                while j + 1 < len(vals) and abs(vals[order[j + 1]] - vals[order[i]]) < 1e-9:
+                    j += 1
+                avg_r = 0.5 * (i + j)
+                for k in range(i, j + 1):
+                    ranks[order[k]] = avg_r
+                i = j + 1
+            return torch.tensor(ranks, dtype=torch.float32)
+
+        r_sem = _rank(d_sem)
+        r_msg = _rank(d_msg)
+        r_sem = r_sem - r_sem.mean()
+        r_msg = r_msg - r_msg.mean()
+        denom = float(r_sem.norm().item() * r_msg.norm().item())
+        if denom < 1e-8:
+            return 0.0
+        rho = max(-1.0, min(1.0, float((r_sem * r_msg).sum().item()) / denom))
+        self.top_sim_ema.mul_(0.90).add_(0.10 * rho)
+        return round(rho, 4)
+
     def compute_god_alignment_loss(
         self,
         bus_tokens: torch.Tensor,
         target_byte_ids: torch.Tensor,
         token_emb_weight: torch.Tensor,
+        bus_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, float]:
         """
-        Diachronic GOD-Contact Selection Loss (ZERO future-answer leak: `target_byte_ids` MUST be prompt/concept bytes!):
-          - Teaches the Living Utterance Head to spell the cell's internal `bus_tokens` into UTF-8 bytes
-            with intensity proportional to `god_contact_level` (0.0 = pure proto-language -> 1.0 = fluent English!).
-          - Returns `(raw_ce_loss, round_trip_intelligibility in [0..1])`.
+        Diachronic GOD-Contact Selection Loss with Multi-Head Glyph Cross-Attention
+        (ZERO future-answer leak: `target_byte_ids` MUST be prompt/salient-concept bytes!):
+          - Attends step-by-step across the ordered glyph sequence `bus_tokens (B, L, D)` instead of
+            crushing everything into a mean-pooled bottleneck!
+          - Returns `(raw_ce_loss, honest_intelligibility in [0..1])` with repetition-collapse damping.
         """
         bsz, t_len = target_byte_ids.shape
         device = bus_tokens.device
         if t_len <= 1:
             return torch.zeros((), device=device, dtype=bus_tokens.dtype), 0.0
 
-        # Context vector pooled across the emergent visual-symbolic utterance
-        ctx = torch.tanh(self.spell_in(bus_tokens.mean(dim=1)))  # (B, spell_h)
-        h = ctx
+        valid_bus = self._valid_bus_mask(bus_tokens, bus_mask)  # (B, L)
+        bus_proj = self.spell_in(bus_tokens)                    # (B, L, spell_h)
+        bus_kv = self.spell_kv(bus_proj)                        # (B, L, 2*spell_h)
+        nh = self.spell_heads
+        hd = self.spell_h // nh
+        bus_k, bus_v = bus_kv.chunk(2, dim=-1)
+        bus_k = bus_k.view(bsz, bus_tokens.shape[1], nh, hd).transpose(1, 2)  # (B, nh, L, hd)
+        bus_v = bus_v.view(bsz, bus_tokens.shape[1], nh, hd).transpose(1, 2)  # (B, nh, L, hd)
+
+        # Masked initial state over active glyphs only
+        v_f = valid_bus.to(bus_proj.dtype).unsqueeze(-1)
+        h = torch.tanh((bus_proj * v_f).sum(dim=1) / v_f.sum(dim=1).clamp(min=1.0))  # (B, spell_h)
+        ctx_gate = torch.sigmoid(self.spell_ctx_gate).view(1, self.spell_h).to(bus_proj.dtype)
+
         inp_ids = target_byte_ids[:, :-1]
         tgt_ids = target_byte_ids[:, 1:]
 
         step_embs = F.embedding(inp_ids.clamp(min=0), token_emb_weight)  # (B, T-1, D)
-        step_ins = self.spell_in(step_embs)  # (B, T-1, spell_h)
+        step_ins = self.spell_in(step_embs)                              # (B, T-1, spell_h)
 
         outs: List[torch.Tensor] = []
         for t in range(t_len - 1):
-            h = self.spell_gru(step_ins[:, t, :] + 0.35 * ctx, h)
+            ctx_t = self._cross_attend_bus(h, bus_k, bus_v, valid_bus)
+            h = self.spell_gru(step_ins[:, t, :] + ctx_gate * ctx_t, h)
             outs.append(h)
         h_seq = torch.stack(outs, dim=1)  # (B, T-1, spell_h)
         logits = F.linear(self.spell_norm(self.spell_out(h_seq)), token_emb_weight)  # (B, T-1, V)
@@ -222,11 +437,20 @@ class EmergentLanguageBus(nn.Module):
             if int(valid.sum().item()) > 0:
                 preds = logits.argmax(dim=-1)
                 tok_acc = float((preds[valid] == masked_tgt[valid]).float().mean().item())
-                # Semantic embedding cosine (gives smooth credit during pidgin/creole stage before exact spelling!)
                 p_emb = F.normalize(F.embedding(preds[valid], token_emb_weight).float(), dim=-1)
                 t_emb = F.normalize(F.embedding(masked_tgt[valid], token_emb_weight).float(), dim=-1)
                 sem_cos = float(((p_emb * t_emb).sum(dim=-1).clamp(min=0.0)).mean().item())
-                intel = round(0.60 * tok_acc + 0.40 * sem_cos, 4)
+                # Honest anti-repetition diversity factor (prevents `"the the the"` from faking high intelligibility!)
+                uniq_ratios: List[float] = []
+                for b_i in range(bsz):
+                    p_row = preds[b_i][valid[b_i]].tolist()
+                    if len(p_row) >= 3:
+                        bgs = [(p_row[k], p_row[k + 1]) for k in range(len(p_row) - 1)]
+                        uniq_ratios.append(len(set(bgs)) / float(len(bgs)))
+                    else:
+                        uniq_ratios.append(1.0)
+                div_factor = 0.35 + 0.65 * (sum(uniq_ratios) / max(len(uniq_ratios), 1))
+                intel = round((0.65 * tok_acc + 0.35 * sem_cos) * div_factor, 4)
             else:
                 intel = 0.0
         return loss, intel
@@ -237,44 +461,79 @@ class EmergentLanguageBus(nn.Module):
         bus_tokens: torch.Tensor,
         token_emb_weight: torch.Tensor,
         tokenizer,
-        max_bytes: int = 32,
+        max_bytes: int = 36,
+        repetition_penalty: float = 1.30,
+        bus_mask: Optional[torch.Tensor] = None,
     ) -> str:
         """
-        Decode the organism's ACTUAL living UTF-8 utterance directly from its internal `bus_tokens`:
-          - At Gen 0 (`proto`): emits raw primordial proto-bytes (0 hardcoded syllable tables!).
+        Decode the organism's ACTUAL living UTF-8 utterance directly from its ordered `bus_tokens` via
+        Multi-Head Glyph Cross-Attention + Biological Refractory Inhibition (zero hardcoded phrases!):
+          - At Gen 0 (`proto`): emits raw primordial proto-bytes.
           - Across generations under GOD contact: visibly evolves Proto -> Pidgin -> Creole -> English!
         """
         device = bus_tokens.device
         bt = bus_tokens[:1].to(device)
-        ctx = torch.tanh(self.spell_in(bt.mean(dim=1)))  # (1, spell_h)
-        h = ctx
+        vm = bus_mask[:1].to(device) if bus_mask is not None else None
+        valid_bus = self._valid_bus_mask(bt, vm)
+        bus_proj = self.spell_in(bt)  # (1, L, spell_h)
+        bus_kv = self.spell_kv(bus_proj)
+        nh = self.spell_heads
+        hd = self.spell_h // nh
+        bus_k, bus_v = bus_kv.chunk(2, dim=-1)
+        bus_k = bus_k.view(1, bt.shape[1], nh, hd).transpose(1, 2)
+        bus_v = bus_v.view(1, bt.shape[1], nh, hd).transpose(1, 2)
+
+        v_f = valid_bus.to(bus_proj.dtype).unsqueeze(-1)
+        h = torch.tanh((bus_proj * v_f).sum(dim=1) / v_f.sum(dim=1).clamp(min=1.0))
+        ctx_gate = torch.sigmoid(self.spell_ctx_gate).view(1, self.spell_h).to(bus_proj.dtype)
+
         cur_id = torch.tensor([tokenizer.BOS_ID], dtype=torch.long, device=device)
         out_ids: List[int] = []
         eos_id = tokenizer.EOS_ID
         pad_id = tokenizer.PAD_ID
         bos_id = tokenizer.BOS_ID
+        space_id = 24 + 32  # RawByteCodec space byte (never penalize normal word spacing!)
 
         for step_i in range(max_bytes):
             emb = F.embedding(cur_id, token_emb_weight)
-            h = self.spell_gru(self.spell_in(emb) + 0.35 * ctx, h)
-            logits = F.linear(self.spell_norm(self.spell_out(h)), token_emb_weight)[0]
+            ctx_t = self._cross_attend_bus(h, bus_k, bus_v, valid_bus)
+            h = self.spell_gru(self.spell_in(emb) + ctx_gate * ctx_t, h)
+            logits = F.linear(self.spell_norm(self.spell_out(h)), token_emb_weight)[0].float()
             logits[pad_id] = float("-inf")
             logits[bos_id] = float("-inf")
             if step_i < 3:
                 logits[eos_id] = float("-inf")
             # Restrict primordial noise to printable UTF-8 byte range + EOS so terminal output stays clean
             if logits.shape[0] >= 280:
-                # Allow EOS (2) and printable ASCII bytes 32..126 mapped at offset 24 -> [56..150]
                 mask = torch.full_like(logits, float("-inf"))
                 mask[eos_id] = logits[eos_id]
                 mask[24 + 32 : 24 + 127] = logits[24 + 32 : 24 + 127]
                 logits = mask
+
+            # Biological Refractory Inhibition: damp recently-emitted non-space bytes & block exact 4-byte loop!
+            if repetition_penalty > 1.0 and out_ids:
+                recent = set(out_ids[-10:])
+                recent.discard(space_id)
+                for tid in recent:
+                    if 0 <= tid < logits.shape[0] and torch.isfinite(logits[tid]):
+                        logits[tid] = logits[tid] / repetition_penalty if logits[tid] > 0 else logits[tid] * repetition_penalty
+            if len(out_ids) >= 3:
+                tri = (out_ids[-3], out_ids[-2], out_ids[-1])
+                for pos_i in range(len(out_ids) - 3):
+                    if (out_ids[pos_i], out_ids[pos_i + 1], out_ids[pos_i + 2]) == tri:
+                        banned = out_ids[pos_i + 3]
+                        if 0 <= banned < logits.shape[0]:
+                            logits[banned] = float("-inf")
+            # Prevent 3 identical consecutive characters (e.g. "tttttt")
+            if len(out_ids) >= 2 and out_ids[-1] == out_ids[-2]:
+                logits[out_ids[-1]] = float("-inf")
+
             nxt = int(logits.argmax(dim=-1).item())
             if nxt == eos_id:
                 break
             out_ids.append(nxt)
             cur_id = torch.tensor([nxt], dtype=torch.long, device=device)
-        return tokenizer.decode(out_ids, skip_special=True)
+        return tokenizer.decode(out_ids, skip_special=True).strip()
 
     @property
     def active_radicals_list(self) -> List[int]:
@@ -400,11 +659,11 @@ class EmergentLanguageBus(nn.Module):
             dists = (2.0 - 2.0 * (zk @ cbk.t())).clamp(min=0.0)             # (B, A_k)
             sel = dists
             if used_r_counts is not None and n_act >= 3:
-                sel = sel + 0.85 * used_r_counts[:, k, :n_act]
-            if prev_r is not None and n_act >= 2:
-                # Discourage identical radical stutter across consecutive glyphs
+                # Gentle cumulative damping (prevents degenerate 1-symbol collapse WITHOUT causing 2-symbol ping-pong!)
+                sel = sel + 0.45 * used_r_counts[:, k, :n_act]
+            if prev_r is not None and n_act >= 3:
                 p_prev = prev_r[:, k].clamp(min=0, max=n_act - 1)
-                sel = sel + 1.5 * F.one_hot(p_prev, num_classes=n_act).to(dists.dtype)
+                sel = sel + 0.25 * F.one_hot(p_prev, num_classes=n_act).to(dists.dtype)
             rk = sel.argmin(dim=-1)                                         # (B,)
             dk = dists.gather(-1, rk.unsqueeze(-1)).squeeze(-1)             # (B,)
             q_hard = F.embedding(rk, cbk)
@@ -509,9 +768,13 @@ class EmergentLanguageBus(nn.Module):
         cell_summary: torch.Tensor,
         vision_encoder: Optional[nn.Module] = None,
         max_len_override: Optional[int] = None,
+        context_seq: Optional[torch.Tensor] = None,
+        context_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Emit an open-ended compositional visual-symbolic utterance!
+        Emit an open-ended compositional utterance via Slot-Role Context Attention & Product-Quantized Radicals!
+        When `context_seq: (B, T, D)` (strictly prompt-masked!) is supplied, each utterance slot `t`
+        dynamically attends to a distinct semantic facet of the prompt (eliminating 2-glyph ping-pong!).
         Returns `(msg_tokens, symbol_ids, commit_loss, lengths)`.
         """
         bsz = cell_summary.shape[0]
@@ -520,6 +783,20 @@ class EmergentLanguageBus(nn.Module):
 
         h0 = torch.tanh(self.init_proj(self.in_norm(cell_summary)))  # (B, code_dim)
         h = h0
+
+        # Pre-project strictly-causal prompt context sequence once for per-slot compositional attention
+        ctx_keys: Optional[torch.Tensor] = None
+        ctx_valid: Optional[torch.Tensor] = None
+        if context_seq is not None and context_seq.ndim == 3 and context_seq.shape[1] >= 1:
+            ctx_keys = torch.tanh(self.init_proj(self.in_norm(context_seq)))  # (B, T, code_dim)
+            if context_mask is not None:
+                ctx_valid = context_mask.bool().clone()
+                # Guarantee every row has at least one valid token to prevent NaN softmax
+                empty_rows = ~ctx_valid.any(dim=1)
+                if bool(empty_rows.any().item()):
+                    ctx_valid[empty_rows, 0] = True
+            else:
+                ctx_valid = torch.ones((bsz, context_seq.shape[1]), dtype=torch.bool, device=device)
 
         div_loss = torch.zeros((), device=device, dtype=h.dtype)
         if self.training and bsz >= 2:
@@ -534,6 +811,7 @@ class EmergentLanguageBus(nn.Module):
         z_steps: List[torch.Tensor] = []
         d_steps: List[torch.Tensor] = []
         alive_masks: List[torch.Tensor] = []
+        slot_vecs: List[torch.Tensor] = []
 
         alive = torch.ones(bsz, device=device, dtype=h.dtype)
         commit_acc = torch.zeros((), device=device, dtype=h.dtype)
@@ -542,7 +820,19 @@ class EmergentLanguageBus(nn.Module):
         used_r_counts = torch.zeros(bsz, self.num_factors, self.max_radicals, device=device, dtype=h.dtype)
 
         for t in range(run_len):
-            q_t, r_t, sid_t, dist_f = self._quantize_step(h, prev_r=prev_r, used_r_counts=used_r_counts)
+            role_idx = min(t, self.slot_roles.shape[0] - 1)
+            role_q = self.slot_roles[role_idx].to(h.dtype)  # (code_dim,)
+            if ctx_keys is not None and ctx_valid is not None:
+                att_sc = torch.einsum("btd,d->bt", ctx_keys.float(), role_q.float()) / math.sqrt(float(self.code_dim))
+                att_sc = att_sc.masked_fill(~ctx_valid, -1e4)
+                att_w = F.softmax(att_sc, dim=-1).to(h.dtype)
+                slot_ctx = (att_w.unsqueeze(-1) * ctx_keys).sum(dim=1)  # (B, code_dim)
+                h_slot = torch.tanh(0.55 * h + 0.45 * slot_ctx + 0.20 * role_q.unsqueeze(0))
+            else:
+                h_slot = torch.tanh(h + 0.30 * role_q.unsqueeze(0))
+            slot_vecs.append(h_slot)
+
+            q_t, r_t, sid_t, dist_f = self._quantize_step(h_slot, prev_r=prev_r, used_r_counts=used_r_counts)
             prev_r = r_t
             for k in range(self.num_factors):
                 used_r_counts[:, k, :] = used_r_counts[:, k, :] + F.one_hot(
@@ -552,11 +842,11 @@ class EmergentLanguageBus(nn.Module):
             q_steps.append(q_t)
             r_steps.append(r_t)
             sid_steps.append(sid_t)
-            z_steps.append(h.detach())
+            z_steps.append(h_slot.detach())
             d_steps.append(dist_f.detach())
             alive_masks.append(alive)
 
-            h_hat = F.normalize(h.view(bsz, self.num_factors, self.factor_dim), dim=-1).view(bsz, self.code_dim)
+            h_hat = F.normalize(h_slot.view(bsz, self.num_factors, self.factor_dim), dim=-1).view(bsz, self.code_dim)
             residual = h_hat - q_t
             res_norm = residual.norm(dim=-1)
             commit_acc = commit_acc + (dist_f.mean(dim=-1) * alive).mean()
@@ -569,7 +859,15 @@ class EmergentLanguageBus(nn.Module):
                 cont_st = (1.0 - p_stop) + (hard_cont - (1.0 - p_stop)).detach()
                 alive = alive * cont_st
 
-            h = torch.tanh(self.step_rnn(residual, h) + 0.55 * residual + 0.30 * h0)
+            h = torch.tanh(self.step_rnn(residual, h) + 0.50 * residual + 0.25 * h0)
+
+        # Intra-utterance compositional slot diversity: discourage identical consecutive slot representations!
+        slot_div_loss = torch.zeros((), device=device, dtype=h.dtype)
+        if self.training and len(slot_vecs) >= 2:
+            sv_stack = F.normalize(torch.stack(slot_vecs, dim=1).float(), dim=-1)  # (B, L, code_dim)
+            s_gram = torch.bmm(sv_stack, sv_stack.transpose(1, 2))                  # (B, L, L)
+            eye_l = torch.eye(len(slot_vecs), device=device, dtype=torch.float32).unsqueeze(0)
+            slot_div_loss = F.relu(s_gram - eye_l - 0.65).pow(2).mean().to(h.dtype)
 
         q_seq = torch.stack(q_steps, dim=1)          # (B, L, code_dim)
         r_seq = torch.stack(r_steps, dim=1)          # (B, L, F)
@@ -633,7 +931,13 @@ class EmergentLanguageBus(nn.Module):
                 vis_signal_loss = (0.50 * stroke_reg).to(h.dtype)
 
         msg_tokens = self.out_norm(base_msg) * mask_seq.unsqueeze(-1)
-        commit_loss = 0.10 * (commit_acc / run_len) + 0.05 * stop_reg + 0.25 * div_loss + 0.15 * vis_signal_loss
+        commit_loss = (
+            0.10 * (commit_acc / run_len)
+            + 0.05 * stop_reg
+            + 0.25 * div_loss
+            + 0.15 * slot_div_loss
+            + 0.15 * vis_signal_loss
+        )
 
         if self.training:
             self._maybe_evolve_radicals(

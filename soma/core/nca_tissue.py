@@ -173,6 +173,10 @@ class NCALanguageTissue(nn.Module):
         nn.init.normal_(self.alive_head.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.alive_head.bias)
 
+        # ZERO-INITIALIZED Inter-Cellular Emergent Bus Coupling Gate (Exact Zero-Disruption Budding!):
+        # Broadcasts mid-loop Speaker/Responder discrete messages into Round-2 NCA loops via shared `bus_cross_attn`.
+        self.bus_broadcast_gate = nn.Parameter(torch.zeros(self.d_model))
+
         # Initialize tissue population (1 = Mother only; >1 = Mother + K-1 specialized daughters)
         k0 = max(1, min(int(num_cells), self.max_tissue_cells))
         self.num_tissue_cells: int = k0
@@ -298,6 +302,7 @@ class NCALanguageTissue(nn.Module):
             + self.perc_proj.weight.numel()
             + self.alive_head.weight.numel()
             + self.alive_head.bias.numel()
+            + self.bus_broadcast_gate.numel()
         )
         tc = max(1, int(target_cells))
         per_cell_meta = self.morph_dim + 1  # morphogen_dna + alive_bias
@@ -434,7 +439,11 @@ class NCALanguageTissue(nn.Module):
         laplacian = (diff_mean - h_all) * has_nb                                           # (B, K, L, D)
         diff_mean = diff_mean * has_nb
 
-        perc_in = torch.cat([self.perc_norm(diff_mean), self.perc_norm(laplacian)], dim=-1)  # (B, K, L, 2D)
+        # Bounded-gain RMS stabilization on Laplacian (eps=1e-2): prevents 1000x FP32 rounding/gradient blowup
+        # right after zero-disruption budding when `diff_mean - h_all ~= 0`, while matching unit RMSNorm at maturity!
+        lap_rms = laplacian.pow(2).mean(dim=-1, keepdim=True).add(1e-2).rsqrt()
+        lap_norm = laplacian * lap_rms * self.perc_norm.weight.to(laplacian.dtype)
+        perc_in = torch.cat([self.perc_norm(diff_mean), lap_norm], dim=-1)  # (B, K, L, 2D)
         comm = self.perc_proj(perc_in)
         return comm, morph
 
@@ -454,6 +463,7 @@ class NCALanguageTissue(nn.Module):
         p_mix: Optional[torch.Tensor] = None,
         r_w: Optional[torch.Tensor] = None,
         w_w: Optional[torch.Tensor] = None,
+        mid_bus_bk: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Execute ONE vectorized NCA Tissue recurrent step across ALL K cells in parallel!"""
         bsz, k, _, seqlen, dim = streams.shape
@@ -490,6 +500,11 @@ class NCALanguageTissue(nn.Module):
         )
         if bus_tokens_bk is not None:
             h_flat = mother_cell.bus_cross_attn(h_flat, bus_tokens_bk)
+        bus_gate_active = self.training or bool(self.bus_broadcast_gate.detach().abs().max().item() > 1e-6)
+        if mid_bus_bk is not None and bus_gate_active:
+            # Zero-Disruption Causal Mid-Loop Broadcast: tanh(0) == 0 at birth, live gradients from Step 1!
+            bus_delta = mother_cell.bus_cross_attn(h_flat, mid_bus_bk) - h_flat
+            h_flat = h_flat + torch.tanh(self.bus_broadcast_gate).view(1, 1, dim).to(dtype) * bus_delta
         for blk in mother_cell.blocks:
             h_flat = blk(
                 h_flat,
@@ -560,6 +575,10 @@ class NCALanguageTissue(nn.Module):
         init_noise_std: Optional[float] = None,
         enable_knockout: Optional[bool] = None,
         forced_tissue_cell: Optional[int] = None,
+        fsq_bus: Optional[nn.Module] = None,
+        vision_encoder: Optional[nn.Module] = None,
+        asymmetric_tissue: bool = False,
+        override_mid_bus: Optional[torch.Tensor] = None,
     ) -> CellOutput:
         """
         Run the Two-Scale Equilibrium NCA Tissue over `x_in: (B, L, D)` and return a unified `CellOutput`.
@@ -578,6 +597,29 @@ class NCALanguageTissue(nn.Module):
 
         # Per-cell sensory input (Mother uses `cell_persona`; daughters add zero-init private lens + persona!)
         x_all = self._build_cell_inputs(mother_cell, x_in, add_persona=add_persona)  # (B, K, L, D)
+
+        # Strictly-causal Asymmetric Tissue Information Ecology (Lewis Signaling Pressure!):
+        # During training with K >= 2 and active `fsq_bus`, odd-indexed Listener daughters see a ~33% masked view
+        # strictly INSIDE the prompt prefix (NEVER touches Mother Cell 0 or future tokens > summary_token_idx!)
+        # so Listener cells genuinely benefit from decoding Speaker's mid-loop discrete broadcast in Round 2!
+        vis_n_eff = max(1, min(int(num_visual_tokens), seqlen))
+        if (
+            self.training
+            and asymmetric_tissue
+            and fsq_bus is not None
+            and k >= 2
+            and summary_token_idx is not None
+            and seqlen > vis_n_eff + 2
+        ):
+            pos_a = torch.arange(seqlen, device=device).unsqueeze(0)
+            end_a = summary_token_idx.long().clamp(min=vis_n_eff, max=seqlen - 1).unsqueeze(1)
+            eff_end_a = torch.where(end_a > vis_n_eff, end_a - 1, end_a)
+            in_p_a = (pos_a > vis_n_eff) & (pos_a <= eff_end_a)
+            hide_a = in_p_a & (((pos_a - vis_n_eff) % 3) == 1)
+            keep_d = (~hide_a).to(dtype).view(bsz, 1, seqlen, 1)
+            odd_m = torch.zeros((1, k, 1, 1), device=device, dtype=dtype)
+            odd_m[:, 1::2, :, :] = 1.0
+            x_all = x_all * (1.0 - odd_m * (1.0 - keep_d))
 
         anchors = mother_cell.inject_norm(mother_cell.input_inject(x_all))  # (B, K, L, D)
         a_gate = torch.sigmoid(mother_cell.anchor_gate).view(1, 1, 1, dim)
@@ -658,6 +700,92 @@ class NCALanguageTissue(nn.Module):
         r_w_g = F.softmax(mother_cell.mhc_read.float(), dim=0).to(dtype)
         w_w_g = torch.sigmoid(mother_cell.mhc_write.float()).to(dtype)
 
+        # Strictly-causal prompt mask for mid-loop Bio-Linguistic Speaker -> Listener signaling
+        if summary_token_idx is not None:
+            pos_p = torch.arange(seqlen, device=device).unsqueeze(0)
+            end_p = summary_token_idx.long().clamp(min=vis_n_eff, max=seqlen - 1).unsqueeze(1)
+            eff_end_p = torch.where(end_p > vis_n_eff, end_p - 1, end_p)
+            prompt_mask_bool = (pos_p >= vis_n_eff) & (pos_p <= eff_end_p)  # (B, L)
+        else:
+            pos_p = torch.arange(seqlen, device=device).unsqueeze(0)
+            prompt_mask_bool = (pos_p >= vis_n_eff) if seqlen > vis_n_eff else torch.ones((bsz, seqlen), dtype=torch.bool, device=device)
+        prompt_mask_f = prompt_mask_bool.to(dtype)  # (B, L)
+
+        mid_bus_bk: Optional[torch.Tensor] = None
+        mid_bt_a: Optional[torch.Tensor] = None
+        mid_bt_b: Optional[torch.Tensor] = None
+        mid_sym_a: Optional[torch.Tensor] = None
+        mid_bc_loss: Optional[torch.Tensor] = None
+        mid_ref_loss: Optional[torch.Tensor] = None
+        mid_ref_acc: float = 0.0
+        mid_concept_tgt: Optional[torch.Tensor] = None
+        spk_id_0: int = int(forced_tissue_cell) if (forced_tissue_cell is not None and 0 <= int(forced_tissue_cell) < k) else 0
+        rsp_id_0: int = 1 if k >= 2 else 0
+
+        def _run_mid_loop_signaling(h_cur: torch.Tensor) -> None:
+            nonlocal mid_bus_bk, mid_bt_a, mid_bt_b, mid_sym_a, mid_bc_loss, mid_ref_loss, mid_ref_acc, mid_concept_tgt, spk_id_0, rsp_id_0
+            if k < 2:
+                return
+            # Fast Exact Cache / Counterfactual Path: when `override_mid_bus` is supplied (cached autoregressive decode
+            # or counterfactual causal KL), inject directly without redundantly re-running `fsq_bus`!
+            if override_mid_bus is not None:
+                ws = override_mid_bus.to(device=device, dtype=dtype)
+                mid_bus_bk = ws.unsqueeze(1).expand(bsz, k, ws.shape[1], dim).reshape(bsz * k, ws.shape[1], dim)
+                return
+            if fsq_bus is None:
+                return
+            pm_k = prompt_mask_f.view(bsz, 1, seqlen, 1)
+            denom_p = pm_k.sum(dim=2).clamp(min=1.0)
+            h_cell_p = (h_cur * pm_k).sum(dim=2) / denom_p  # (B, K, D) strictly causal prompt summary per cell!
+
+            # Identify Speaker (dominant alive cell on prompt) & Responder (2nd most active distinct cell)
+            m_mid = self.morph_proj(h_cell_p) + self.morphogen_dna.view(1, k, self.morph_dim).to(dtype)
+            al_mid = self.alive_head(torch.cat([h_cell_p, m_mid], dim=-1)).squeeze(-1) + self.alive_bias.view(1, k).to(dtype)  # (B, K)
+            if forced_tissue_cell is not None and 0 <= int(forced_tissue_cell) < k:
+                spk_idx = torch.full((bsz,), int(forced_tissue_cell), dtype=torch.long, device=device)
+            else:
+                spk_idx = al_mid.detach().argmax(dim=-1)  # (B,)
+            al_rsp = al_mid.detach().clone()
+            b_ar = torch.arange(bsz, device=device)
+            al_rsp[b_ar, spk_idx] = -1e4
+            rsp_idx = al_rsp.argmax(dim=-1)  # (B,)
+            spk_id_0 = int(spk_idx[0].item())
+            rsp_id_0 = int(rsp_idx[0].item())
+
+            sum_spk = mother_cell.bus_out_proj(h_cell_p[b_ar, spk_idx])  # (B, D)
+            sum_rsp = mother_cell.bus_out_proj(h_cell_p[b_ar, rsp_idx])  # (B, D)
+            seq_spk = h_cur[b_ar, spk_idx]                                # (B, L, D)
+            seq_rsp = h_cur[b_ar, rsp_idx]                                # (B, L, D)
+
+            bt_a, sym_a, bc_a, _ = fsq_bus(
+                sum_spk,
+                vision_encoder=vision_encoder,
+                context_seq=seq_spk,
+                context_mask=prompt_mask_bool,
+            )
+            bt_b, _, bc_b, _ = fsq_bus(
+                sum_rsp,
+                vision_encoder=vision_encoder,
+                context_seq=seq_rsp,
+                context_mask=prompt_mask_bool,
+            )
+
+            # Grounding concept vector: Mother Cell 0's unmasked strictly-causal prompt representation!
+            concept_tgt = h_cell_p[:, 0, :].detach()  # (B, D)
+            mid_concept_tgt = concept_tgt
+            if hasattr(fsq_bus, "compute_referential_loss") and bsz >= 2:
+                rl_a, acc_a = fsq_bus.compute_referential_loss(bt_a, concept_tgt)
+                rl_b, acc_b = fsq_bus.compute_referential_loss(bt_b, concept_tgt)
+                mid_ref_loss = 0.5 * (rl_a + rl_b)
+                mid_ref_acc = 0.5 * (acc_a + acc_b)
+
+            mid_bt_a = bt_a
+            mid_bt_b = bt_b
+            mid_sym_a = sym_a
+            mid_bc_loss = 0.5 * (bc_a + bc_b)
+            ws = torch.cat([bt_a, bt_b], dim=1)
+            mid_bus_bk = ws.unsqueeze(1).expand(bsz, k, ws.shape[1], dim).reshape(bsz * k, ws.shape[1], dim)
+
         # Early no-grad warmup loops (Truncated Loop BPTT)
         if grad_start > 0:
             anc_ng = anchors.detach()
@@ -693,7 +821,7 @@ class NCALanguageTissue(nn.Module):
             is_last = step == (total_loops - 1)
             new_s, new_h = self._tissue_step(
                 mother_cell, streams, anchors, a_gate, step, cos, sin, attn_mask, bus_tokens_bk, res_scale, _use_delta_at(step),
-                p_mix=p_mix_g, r_w=r_w_g, w_w=w_w_g,
+                p_mix=p_mix_g, r_w=r_w_g, w_w=w_w_g, mid_bus_bk=mid_bus_bk,
             )
             step_res = (new_h - h_prev).float().pow(2).mean(dim=-1).add(1e-8).sqrt()  # (B, K, L)
 
@@ -717,6 +845,7 @@ class NCALanguageTissue(nn.Module):
             if step == mid_idx:
                 mid_h = h
                 mid_res = step_res
+                _run_mid_loop_signaling(h)
             if is_last:
                 last_res = step_res
 
@@ -730,7 +859,8 @@ class NCALanguageTissue(nn.Module):
                         )
                     )
 
-            if (not self.training) and ee_tol > 0.0 and steps_executed >= 4 and is_autonomous:
+            can_exit_after_bus = (fsq_bus is None) or (k < 2) or (step > mid_idx)
+            if (not self.training) and ee_tol > 0.0 and steps_executed >= 4 and is_autonomous and can_exit_after_bus:
                 # Causality-Preserving Global Early Exit Theorem:
                 # Breaking ONLY when every (b, k, l) site is already idled (`step_res < 0.5 * ee_tol`)
                 # is bit-identical to continuing with zero updates, guaranteeing 100% strict causality!
@@ -848,6 +978,15 @@ class NCALanguageTissue(nn.Module):
             eq_residual_loss=eq_res_loss,
             tissue_div_loss=tissue_div_loss,
             tissue_alive_weights=alive_w.detach(),
+            mid_bus_tokens=mid_bt_a,
+            mid_bus_tokens_b=mid_bt_b,
+            mid_emergent_symbols=mid_sym_a,
+            mid_bus_commit_loss=mid_bc_loss,
+            mid_ref_loss=mid_ref_loss,
+            mid_ref_acc=mid_ref_acc,
+            mid_concept_target=mid_concept_tgt,
+            speaker_cell_idx=spk_id_0,
+            responder_cell_idx=rsp_id_0,
         )
 
     @torch.no_grad()
@@ -866,6 +1005,8 @@ class NCALanguageTissue(nn.Module):
         noise_std: float = 0.18,
         prune_cos_thresh: float = 0.96,
         forced_tissue_cell: Optional[int] = None,
+        fsq_bus: Optional[nn.Module] = None,
+        vision_encoder: Optional[nn.Module] = None,
     ) -> CellOutput:
         """
         Test-Time EqR Breadth Scaling (arXiv:2605.21488) + NCA Niche-Capped Diversity Pruning (arXiv:2609.36126):
@@ -886,6 +1027,8 @@ class NCALanguageTissue(nn.Module):
                 add_persona=add_persona,
                 last_valid_idx=last_valid_idx,
                 forced_tissue_cell=forced_tissue_cell,
+                fsq_bus=fsq_bus,
+                vision_encoder=vision_encoder,
             )
 
         device, dtype = x_in.device, x_in.dtype
@@ -924,6 +1067,8 @@ class NCALanguageTissue(nn.Module):
             init_noise_std=0.0,
             enable_knockout=False,
             forced_tissue_cell=forced_tissue_cell,
+            fsq_bus=fsq_bus,
+            vision_encoder=vision_encoder,
         )
 
         # NCA Niche-Capped Diversity Pruning: drop near-duplicate trajectories before Phase 2!
@@ -959,6 +1104,8 @@ class NCALanguageTissue(nn.Module):
             init_noise_std=0.0,
             enable_knockout=False,
             forced_tissue_cell=forced_tissue_cell,
+            fsq_bus=fsq_bus,
+            vision_encoder=vision_encoder,
         )
 
         # Select winning attractor with lowest fixed-point residual (ZERO external verifier needed!)
@@ -987,6 +1134,15 @@ class NCALanguageTissue(nn.Module):
             eq_residual_loss=out2.eq_residual_loss,
             tissue_div_loss=out2.tissue_div_loss,
             tissue_alive_weights=out2.tissue_alive_weights[sl] if out2.tissue_alive_weights is not None else None,
+            mid_bus_tokens=out2.mid_bus_tokens[sl] if out2.mid_bus_tokens is not None else None,
+            mid_bus_tokens_b=out2.mid_bus_tokens_b[sl] if out2.mid_bus_tokens_b is not None else None,
+            mid_emergent_symbols=out2.mid_emergent_symbols[sl] if out2.mid_emergent_symbols is not None else None,
+            mid_bus_commit_loss=out2.mid_bus_commit_loss,
+            mid_ref_loss=out2.mid_ref_loss,
+            mid_ref_acc=out2.mid_ref_acc,
+            mid_concept_target=out2.mid_concept_target[sl] if out2.mid_concept_target is not None else None,
+            speaker_cell_idx=out2.speaker_cell_idx,
+            responder_cell_idx=out2.responder_cell_idx,
         )
 
 

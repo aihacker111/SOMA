@@ -103,6 +103,12 @@ class OrganismForwardOutput:
     tissue_streams_out: Optional[torch.Tensor] = None
     tissue_alive_weights: Optional[torch.Tensor] = None
     has_vision_mask: Optional[torch.Tensor] = None        # (B,) bool Thalamic sensory-gating mask (True = eyes open)
+    # SOMA v3.3.3 Bio-Linguistic Emergent Communication telemetry
+    ref_loss: Optional[torch.Tensor] = None               # Lewis Referential Signaling Game InfoNCE loss
+    ref_acc: float = 0.0                                  # Lewis Referential Communication Accuracy [0..1]
+    concept_target: Optional[torch.Tensor] = None         # (B, D) Prompt concept target for TopSim
+    speaker_cell_idx: int = 0
+    responder_cell_idx: int = 0
 
 
 class EvoOrganism(nn.Module):
@@ -559,6 +565,7 @@ class EvoOrganism(nn.Module):
         last_valid_idx: Optional[torch.Tensor] = None,
         cached_workspace: Optional[Dict[str, Any]] = None,
         asymmetric_colony: bool = False,
+        bus_eye: Optional[nn.Module] = None,
     ) -> Dict[str, Any]:
         """
         Colony Global Workspace (Multicellular Parallel Debate + Bidirectional Visual Bus + Per-Token Quorum):
@@ -611,11 +618,29 @@ class EvoOrganism(nn.Module):
             bc_a = torch.zeros((), device=x_g.device, dtype=x_g.dtype)
             bc_b = bc_a
             niche_div = bc_a
+            ref_loss = bc_a
+            ref_acc = 0.0
+            concept_tgt = out_a1.cell_summary.detach()
         else:
             cos_ab = F.cosine_similarity(out_a1.cell_summary.float(), out_b1.cell_summary.float(), dim=-1)
             niche_div = F.relu(cos_ab - 0.88).pow(2).mean().to(x_g.dtype)
-            bt_a, sym_a, bc_a, _ = self.fsq_bus(out_a1.cell_summary, vision_encoder=self.vision_encoder)
-            bt_b, sym_b, bc_b, _ = self.fsq_bus(out_b1.cell_summary, vision_encoder=self.vision_encoder)
+            pos_c = torch.arange(x_g.shape[1], device=x_g.device).unsqueeze(0)
+            p_c_mask = (pos_c >= n_vis) & (pos_c <= summary_idx.long().clamp(min=n_vis, max=x_g.shape[1] - 1).unsqueeze(1))
+            bt_a, sym_a, bc_a, _ = self.fsq_bus(
+                out_a1.cell_summary, vision_encoder=bus_eye, context_seq=out_a1.hidden, context_mask=p_c_mask
+            )
+            bt_b, sym_b, bc_b, _ = self.fsq_bus(
+                out_b1.cell_summary, vision_encoder=bus_eye, context_seq=out_b1.hidden, context_mask=p_c_mask
+            )
+            concept_tgt = out_a1.cell_summary.detach()
+            if hasattr(self.fsq_bus, "compute_referential_loss") and x_g.shape[0] >= 2:
+                rl_a, acc_a = self.fsq_bus.compute_referential_loss(bt_a, concept_tgt)
+                rl_b, acc_b = self.fsq_bus.compute_referential_loss(bt_b, concept_tgt)
+                ref_loss = 0.5 * (rl_a + rl_b)
+                ref_acc = 0.5 * (acc_a + acc_b)
+            else:
+                ref_loss = torch.zeros((), device=x_g.device, dtype=x_g.dtype)
+                ref_acc = 0.0
             ws_parts = [bt_a, bt_b]
             if spore_tokens is not None:
                 ws_parts.append(spore_tokens)
@@ -713,6 +738,9 @@ class EvoOrganism(nn.Module):
             "verifier_logit": verifier_logit,
             "primary_share": primary_share,
             "cell_states": next_cell_states,
+            "ref_loss": ref_loss,
+            "ref_acc": ref_acc,
+            "concept_target": concept_tgt,
         }
 
     def forward(
@@ -850,6 +878,15 @@ class EvoOrganism(nn.Module):
         tissue_div_loss = torch.zeros((), device=device, dtype=x.dtype)
         tissue_streams_out: Optional[torch.Tensor] = None
         tissue_alive_weights: Optional[torch.Tensor] = None
+        ref_loss = torch.zeros((), device=device, dtype=x.dtype)
+        ref_acc: float = 0.0
+        concept_target: Optional[torch.Tensor] = None
+        speaker_cell_idx: int = 0
+        responder_cell_idx: int = 0
+        # Thalamic Visual Gating for Emergent Bus: keep visual tablet Eye OFF when retinas are dark!
+        eff_bus_eye = self.vision_encoder if bool(has_vision.any().item()) else None
+        pos_c_all = torch.arange(x.shape[1], device=device).unsqueeze(0)
+        p_chunk_mask = (pos_c_all >= n_vis) & (pos_c_all <= summary_idx.long().clamp(min=n_vis, max=x.shape[1] - 1).unsqueeze(1))
 
         if self.nca_tissue is not None:
             raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
@@ -872,6 +909,8 @@ class EvoOrganism(nn.Module):
                     last_valid_idx=last_valid_idx,
                     eq_breadth=eff_b,
                     forced_tissue_cell=ftc,
+                    fsq_bus=self.fsq_bus,
+                    vision_encoder=eff_bus_eye,
                 )
             else:
                 out = self.nca_tissue(
@@ -887,8 +926,31 @@ class EvoOrganism(nn.Module):
                     last_valid_idx=last_valid_idx,
                     init_streams=init_tissue_streams,
                     forced_tissue_cell=ftc,
+                    fsq_bus=self.fsq_bus,
+                    vision_encoder=eff_bus_eye,
+                    asymmetric_tissue=asymmetric_colony,
                 )
-            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
+            if out.mid_bus_tokens is not None:
+                bus_tokens = out.mid_bus_tokens
+                bus_tokens_b = out.mid_bus_tokens_b
+                emergent_symbols = out.mid_emergent_symbols
+                if out.mid_bus_commit_loss is not None:
+                    bus_commit_loss = out.mid_bus_commit_loss
+                if out.mid_ref_loss is not None:
+                    ref_loss = out.mid_ref_loss
+                    ref_acc = float(out.mid_ref_acc)
+                concept_target = out.mid_concept_target
+                speaker_cell_idx = int(out.speaker_cell_idx)
+                responder_cell_idx = int(out.responder_cell_idx)
+            else:
+                bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(
+                    out.cell_summary, vision_encoder=eff_bus_eye, context_seq=out.hidden, context_mask=p_chunk_mask
+                )
+                concept_target = out.cell_summary.detach()
+                if hasattr(self.fsq_bus, "compute_referential_loss") and bsz >= 2:
+                    ref_loss, ref_acc = self.fsq_bus.compute_referential_loss(bus_tokens, concept_target)
+                speaker_cell_idx = ftc if ftc is not None else 0
+                responder_cell_idx = speaker_cell_idx
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
@@ -920,7 +982,14 @@ class EvoOrganism(nn.Module):
                 add_persona=True, delta_states=st_in, return_delta_states=return_states,
                 last_valid_idx=last_valid_idx,
             )
-            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out.cell_summary, vision_encoder=self.vision_encoder)
+            bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(
+                out.cell_summary, vision_encoder=eff_bus_eye, context_seq=out.hidden, context_mask=p_chunk_mask
+            )
+            concept_target = out.cell_summary.detach()
+            if hasattr(self.fsq_bus, "compute_referential_loss") and bsz >= 2:
+                ref_loss, ref_acc = self.fsq_bus.compute_referential_loss(bus_tokens, concept_target)
+            speaker_cell_idx = c_idx
+            responder_cell_idx = c_idx
             final_hidden, mid_hidden = out.hidden, out.mid_hidden
             jepa_pred = out.jepa_pred
             halt_kl = out.halt_kl_loss
@@ -965,12 +1034,18 @@ class EvoOrganism(nn.Module):
                         delta_states_pair=in_cell_states, return_states=return_states,
                         last_valid_idx=last_valid_idx,
                         asymmetric_colony=asymmetric_colony,
+                        bus_eye=eff_bus_eye,
                     )
                     final_hidden, mid_hidden = res["final_h"], res["mid_h"]
                     jepa_pred = res["jepa_pred"]
                     bus_tokens, emergent_symbols = res["bus_tokens"], res["emergent_symbols"]
                     bus_tokens_b = res.get("bus_tokens_b")
                     bus_commit_loss = res["bus_commit"]
+                    ref_loss = res.get("ref_loss", ref_loss)
+                    ref_acc = float(res.get("ref_acc", 0.0))
+                    concept_target = res.get("concept_target")
+                    speaker_cell_idx = int(primary_idx)
+                    responder_cell_idx = int(secondary_idx)
                     halt_kl, eff_loops = res["halt_kl"], res["eff_loops"]
                     niche_div_loss = res["niche_div"]
                     social_emp_loss, social_emp_mi = res["social_emp_loss"], res["social_emp_mi"]
@@ -987,7 +1062,14 @@ class EvoOrganism(nn.Module):
                         add_persona=True, delta_states=st_in, return_delta_states=return_states,
                         last_valid_idx=last_valid_idx,
                     )
-                    bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(out_a.cell_summary, vision_encoder=self.vision_encoder)
+                    bus_tokens, emergent_symbols, bus_commit_loss, _ = self.fsq_bus(
+                        out_a.cell_summary, vision_encoder=eff_bus_eye, context_seq=out_a.hidden, context_mask=p_chunk_mask
+                    )
+                    concept_target = out_a.cell_summary.detach()
+                    if hasattr(self.fsq_bus, "compute_referential_loss") and bsz >= 2:
+                        ref_loss, ref_acc = self.fsq_bus.compute_referential_loss(bus_tokens, concept_target)
+                    speaker_cell_idx = int(primary_idx)
+                    responder_cell_idx = int(primary_idx)
                     final_hidden, mid_hidden, jepa_pred = out_a.hidden, out_a.mid_hidden, out_a.jepa_pred
                     halt_kl, eff_loops, verifier_logit = out_a.halt_kl_loss, float(out_a.effective_loops.item()), out_a.verifier_logit
                     if jepa_target is not None and out_a.jepa_logvar is not None and out_a.vis_summary is not None:
@@ -1031,6 +1113,7 @@ class EvoOrganism(nn.Module):
                             rw_g[:, pair[0] : pair[0] + 1], rw_g[:, pair[1] : pair[1] + 1],
                             sp_g, rec_g, cell_traces, jt_g, last_valid_idx=lvi_g,
                             asymmetric_colony=asymmetric_colony,
+                            bus_eye=eff_bus_eye,
                         )
                     else:
                         # Clean single-cell dispatch when top_k_cells == 1 (never indexes pair[1]!)
@@ -1040,7 +1123,10 @@ class EvoOrganism(nn.Module):
                             bus_tokens=sp_g, record_trace=rec_g, summary_token_idx=sum_g,
                             add_persona=True, last_valid_idx=lvi_g,
                         )
-                        bt_g, sym_g, bc_g, _ = self.fsq_bus(out_g.cell_summary, vision_encoder=self.vision_encoder)
+                        bt_g, sym_g, bc_g, _ = self.fsq_bus(
+                            out_g.cell_summary, vision_encoder=eff_bus_eye, context_seq=out_g.hidden,
+                            context_mask=p_chunk_mask.index_select(0, idx_t),
+                        )
                         if rec_g:
                             cell_traces[c0] = out_g.loop_trace
                         surp_g, lp_g = None, None
@@ -1208,6 +1294,11 @@ class EvoOrganism(nn.Module):
             tissue_streams_out=tissue_streams_out,
             tissue_alive_weights=tissue_alive_weights,
             has_vision_mask=has_vision,
+            ref_loss=ref_loss,
+            ref_acc=ref_acc,
+            concept_target=concept_target,
+            speaker_cell_idx=speaker_cell_idx,
+            responder_cell_idx=responder_cell_idx,
         )
 
     def forward_text_only(
@@ -1559,6 +1650,11 @@ class EvoOrganism(nn.Module):
         fp_residual_val = 0.0
         fp_residual_per_sample: Optional[List[float]] = None
         tissue_alive_shares: Optional[List[float]] = None
+        speaker_cell_idx: int = 0
+        responder_cell_idx: int = 0
+        eff_bus_eye_dec = self.vision_encoder if bool(has_vis_dec.any().item()) else None
+        pos_dec_all = torch.arange(x.shape[1], device=device).unsqueeze(0)
+        p_dec_mask = (pos_dec_all >= n_vis) & (pos_dec_all <= summary_idx.long().clamp(min=n_vis, max=x.shape[1] - 1).unsqueeze(1))
 
         if self.nca_tissue is not None:
             raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
@@ -1568,6 +1664,7 @@ class EvoOrganism(nn.Module):
                 if (forced_cell_idx is not None and 0 <= int(forced_cell_idx) < self.nca_tissue.num_tissue_cells)
                 else None
             )
+            cached_mid_ws = None if (wrapped or record_trace) else cache.get("tissue_mid_ws")
             if eff_b > 1 and bsz == 1:
                 out_c = self.nca_tissue.forward_with_breadth(
                     mother_cell=raw_m0,
@@ -1581,6 +1678,8 @@ class EvoOrganism(nn.Module):
                     last_valid_idx=last_valid_idx,
                     eq_breadth=eff_b,
                     forced_tissue_cell=ftc,
+                    fsq_bus=self.fsq_bus,
+                    vision_encoder=eff_bus_eye_dec,
                 )
             else:
                 out_c = self.nca_tissue(
@@ -1595,14 +1694,36 @@ class EvoOrganism(nn.Module):
                     add_persona=True,
                     last_valid_idx=last_valid_idx,
                     forced_tissue_cell=ftc,
+                    fsq_bus=self.fsq_bus if cached_mid_ws is None else None,
+                    vision_encoder=eff_bus_eye_dec,
+                    override_mid_bus=cached_mid_ws,
                 )
-            if "bus_tokens" not in cache or record_trace:
-                bus_tokens, emergent_symbols, _, _ = self.fsq_bus(out_c.cell_summary, vision_encoder=self.vision_encoder)
+            if out_c.mid_bus_tokens is not None:
+                bus_tokens = out_c.mid_bus_tokens
+                bus_tokens_b = out_c.mid_bus_tokens_b
+                emergent_symbols = out_c.mid_emergent_symbols
+                speaker_cell_idx = int(out_c.speaker_cell_idx)
+                responder_cell_idx = int(out_c.responder_cell_idx)
+                cache["bus_tokens"] = bus_tokens
+                cache["bus_tokens_b"] = bus_tokens_b
+                cache["emergent_symbols"] = emergent_symbols
+                cache["speaker_cell_idx"] = speaker_cell_idx
+                cache["responder_cell_idx"] = responder_cell_idx
+                cache["tissue_mid_ws"] = (
+                    torch.cat([bus_tokens, bus_tokens_b], dim=1) if bus_tokens_b is not None else bus_tokens
+                )
+            elif "bus_tokens" not in cache or record_trace:
+                bus_tokens, emergent_symbols, _, _ = self.fsq_bus(
+                    out_c.cell_summary, vision_encoder=eff_bus_eye_dec, context_seq=out_c.hidden, context_mask=p_dec_mask
+                )
                 cache["bus_tokens"] = bus_tokens
                 cache["emergent_symbols"] = emergent_symbols
             else:
                 bus_tokens = cache["bus_tokens"]
+                bus_tokens_b = cache.get("bus_tokens_b")
                 emergent_symbols = cache["emergent_symbols"]
+                speaker_cell_idx = int(cache.get("speaker_cell_idx", 0))
+                responder_cell_idx = int(cache.get("responder_cell_idx", 0))
             final_hidden = out_c.hidden
             jepa_pred = out_c.jepa_pred
             verifier_logit = out_c.verifier_logit
@@ -1625,12 +1746,16 @@ class EvoOrganism(nn.Module):
                 add_persona=True, last_valid_idx=last_valid_idx,
             )
             if "bus_tokens" not in cache or record_trace:
-                bus_tokens, emergent_symbols, _, _ = self.fsq_bus(out_c.cell_summary, vision_encoder=self.vision_encoder)
+                bus_tokens, emergent_symbols, _, _ = self.fsq_bus(
+                    out_c.cell_summary, vision_encoder=eff_bus_eye_dec, context_seq=out_c.hidden, context_mask=p_dec_mask
+                )
                 cache["bus_tokens"] = bus_tokens
                 cache["emergent_symbols"] = emergent_symbols
             else:
                 bus_tokens = cache["bus_tokens"]
                 emergent_symbols = cache["emergent_symbols"]
+            speaker_cell_idx = c_idx
+            responder_cell_idx = c_idx
             final_hidden = out_c.hidden
             jepa_pred = out_c.jepa_pred
             verifier_logit = out_c.verifier_logit
@@ -1652,7 +1777,10 @@ class EvoOrganism(nn.Module):
                     route_weights[:, p_idx : p_idx + 1], route_weights[:, s_idx : s_idx + 1],
                     spore_tokens, record_trace, cell_traces, None, last_valid_idx=last_valid_idx,
                     cached_workspace=ws_cache,
+                    bus_eye=eff_bus_eye_dec,
                 )
+                speaker_cell_idx = int(p_idx)
+                responder_cell_idx = int(s_idx)
                 if ws_cache is None:
                     cache["colony_workspace"] = {
                         "workspace": res["workspace"],
@@ -1707,6 +1835,8 @@ class EvoOrganism(nn.Module):
             "fixed_point_residual": fp_residual_val,
             "fixed_point_residual_per_sample": fp_residual_per_sample,
             "tissue_alive_shares": tissue_alive_shares,
+            "speaker_cell_idx": speaker_cell_idx,
+            "responder_cell_idx": responder_cell_idx,
         }
         if pack is not None:
             cache["z_chunks"] = txt_chunks_final
@@ -1729,11 +1859,12 @@ class EvoOrganism(nn.Module):
     ) -> float:
         """
         Confound-free Counterfactual Causal Bus KL Diagnostic (nats):
-        Measures how much Cell B's Round-2 output distribution actually changes when Cell A's emergent bus
-        message `bt_a` is replaced by a zeroed/shuffled counterfactual message!
-        (0.0 = Cell B completely ignores the bus; > 0.05 = genuine causal inter-cellular listening!)
+        Measures how much Listener cells' Round-2 output distribution actually changes when Speaker's emergent bus
+        message is replaced by a rolled/zeroed counterfactual message! Works on BOTH 8-cell NCA Tissue & Colony!
+        (0.0 = listeners ignore the bus; > 0.02 = genuine causal inter-cellular listening!)
         """
-        if self.num_cells < 2:
+        has_nca_multi = (self.nca_tissue is not None) and (self.nca_tissue.num_tissue_cells >= 2)
+        if (not has_nca_multi) and (self.num_cells < 2):
             return 0.0
         was_training = self.training
         self.eval()
@@ -1742,6 +1873,7 @@ class EvoOrganism(nn.Module):
             bsz, seq_len = input_ids.shape
             vis_tokens, has_vis = self._encode_retinal_tokens(images)
             n_vis = vis_tokens.shape[1]
+            eff_eye = self.vision_encoder if bool(has_vis.any().item()) else None
             base_txt = self.token_emb(input_ids)
             h_byte = self._run_shell_blocks(self.prelude, base_txt + self.engram_ram(input_ids, base_txt), attn_mask=None)
             vm = (input_ids != 0)
@@ -1755,6 +1887,32 @@ class EvoOrganism(nn.Module):
             p_end_byte = (prompt_lens.to(device).long() - 1).clamp(min=0, max=seq_len - 1) if prompt_lens is not None else torch.full((bsz,), seq_len - 1, dtype=torch.long, device=device)
             p_end_chunk = pack.chunk_idx.gather(1, p_end_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=m_len - 1) if pack is not None else p_end_byte.clamp(min=0, max=m_len - 1)
             summary_idx = n_vis + p_end_chunk
+            total_l = loops if loops is not None else self.default_loops
+
+            if has_nca_multi and self.nca_tissue is not None:
+                raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
+                out_real = self.nca_tissue(
+                    mother_cell=raw_m0, x_in=x, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
+                    summary_token_idx=summary_idx, add_persona=True, fsq_bus=self.fsq_bus, vision_encoder=eff_eye,
+                )
+                if out_real.mid_bus_tokens is None:
+                    return 0.0
+                ws_real = (
+                    torch.cat([out_real.mid_bus_tokens, out_real.mid_bus_tokens_b], dim=1)
+                    if out_real.mid_bus_tokens_b is not None
+                    else out_real.mid_bus_tokens
+                )
+                ws_cf = ws_real.roll(shifts=1, dims=0) if bsz >= 2 else torch.zeros_like(ws_real)
+                out_cf = self.nca_tissue(
+                    mother_cell=raw_m0, x_in=x, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask,
+                    summary_token_idx=summary_idx, add_persona=True, fsq_bus=self.fsq_bus, vision_encoder=eff_eye,
+                    override_mid_bus=ws_cf,
+                )
+                l_real = F.linear(self.final_norm(out_real.hidden[:, n_vis:, :]), self.token_emb.weight).float()
+                l_cf = F.linear(self.final_norm(out_cf.hidden[:, n_vis:, :]), self.token_emb.weight).float()
+                p_real = F.softmax(l_real, dim=-1)
+                kl = (p_real * (F.log_softmax(l_real, dim=-1) - F.log_softmax(l_cf, dim=-1))).sum(dim=-1).mean()
+                return round(float(kl.clamp(min=0.0).item()), 6)
 
             x_b = x
             if asymmetric_colony and x.shape[1] > n_vis + 2:
@@ -1763,12 +1921,11 @@ class EvoOrganism(nn.Module):
                 hide_odd = ((pos - n_vis) % 2) == 1
                 x_b = x * (~(in_prompt & hide_odd)).to(x.dtype).unsqueeze(-1)
 
-            total_l = loops if loops is not None else self.default_loops
             mid_l = max(1, total_l // 2)
             out_a1 = self.cells[0](x, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask, summary_token_idx=summary_idx, start_loop=0, end_loop=mid_l, add_persona=True)
             out_b1 = self.cells[1](x_b, num_visual_tokens=n_vis, loops=total_l, attn_mask=attn_mask, summary_token_idx=summary_idx, start_loop=0, end_loop=mid_l, add_persona=True)
-            bt_a, _, _, _ = self.fsq_bus(out_a1.cell_summary, vision_encoder=self.vision_encoder)
-            bt_b, _, _, _ = self.fsq_bus(out_b1.cell_summary, vision_encoder=self.vision_encoder)
+            bt_a, _, _, _ = self.fsq_bus(out_a1.cell_summary, vision_encoder=eff_eye)
+            bt_b, _, _, _ = self.fsq_bus(out_b1.cell_summary, vision_encoder=eff_eye)
 
             ws_real = torch.cat([bt_a, bt_b], dim=1)
             bt_a_cf = bt_a.roll(shifts=1, dims=0) if bsz >= 2 else torch.zeros_like(bt_a)
@@ -2168,6 +2325,8 @@ class EvoOrganism(nn.Module):
         last_colony_share: float = 1.0
         last_fp_residual: float = 0.0
         last_tissue_shares: Optional[List[float]] = None
+        last_speaker_idx: int = 0
+        last_responder_idx: int = 0
         active_cells: List[int] = [0]
 
         phase = "pre"
@@ -2240,11 +2399,18 @@ class EvoOrganism(nn.Module):
                 last_symbols = [int(s) for s in raw_syms if int(s) >= 0]
                 last_bus_tokens = meta["bus_tokens"]
                 last_bus_tokens_b = meta.get("bus_tokens_b")
+                last_speaker_idx = int(meta.get("speaker_cell_idx", active_cells[0] if active_cells else 0))
+                last_responder_idx = int(meta.get("responder_cell_idx", active_cells[1] if len(active_cells) >= 2 else last_speaker_idx))
             if step_i == 0:
                 first_step_traces = meta["cell_traces"]
                 first_jepa_pred = meta["jepa_pred"][0].detach().cpu()
                 if stream_callback is not None:
                     ut = self.fsq_bus.render_utterance(last_symbols or []) if hasattr(self.fsq_bus, "render_utterance") else {}
+                    liv_0 = (
+                        self.fsq_bus.decode_living_utterance(last_bus_tokens, self.token_emb.weight, tokenizer)
+                        if (last_bus_tokens is not None and hasattr(self.fsq_bus, "decode_living_utterance"))
+                        else ""
+                    )
                     stream_callback(
                         "meta",
                         {
@@ -2252,6 +2418,10 @@ class EvoOrganism(nn.Module):
                             "active_cells": active_cells,
                             "fsq_symbols": last_symbols or [],
                             "emergent": ut,
+                            "living_utterance": liv_0,
+                            "language_stage": getattr(self.fsq_bus, "language_stage", "proto"),
+                            "speaker_cell_idx": last_speaker_idx,
+                            "responder_cell_idx": last_responder_idx,
                             "fixed_point_residual": round(last_fp_residual, 4),
                             "tissue_alive_shares": last_tissue_shares,
                         },
@@ -2341,7 +2511,15 @@ class EvoOrganism(nn.Module):
             else ""
         )
         debate_lines: List[str] = []
-        if len(active_cells) >= 2 and (living_utt_a or living_utt_b):
+        if self.nca_tissue is not None and self.nca_tissue.num_tissue_cells >= 2 and (living_utt_a or living_utt_b):
+            spk_c = max(0, min(last_speaker_idx, self.nca_tissue.num_tissue_cells - 1))
+            rsp_c = max(0, min(last_responder_idx, self.nca_tissue.num_tissue_cells - 1))
+            s0_name = self.nca_tissue.cell_specialties[spk_c]
+            s1_name = self.nca_tissue.cell_specialties[rsp_c]
+            debate_lines.append(f"TissueCell {spk_c} ({s0_name}) proposes: \"{living_utt_a}\"")
+            if living_utt_b and rsp_c != spk_c:
+                debate_lines.append(f"TissueCell {rsp_c} ({s1_name}) responds: \"{living_utt_b}\"")
+        elif len(active_cells) >= 2 and (living_utt_a or living_utt_b):
             c0_name = self.cells[active_cells[0]].specialty if active_cells[0] < len(self.cells) else "cell"
             c1_name = self.cells[active_cells[1]].specialty if active_cells[1] < len(self.cells) else "cell"
             debate_lines.append(f"Cell {active_cells[0]} ({c0_name}) proposes: \"{living_utt_a}\"")
@@ -2357,6 +2535,9 @@ class EvoOrganism(nn.Module):
             "emergent_phonetic": emergent_info.get("phonetic", ""),
             "emergent_vocab": emergent_info.get("active_vocab", 256),
             "living_utterance": living_utt_a,
+            "responder_utterance": living_utt_b,
+            "speaker_cell_idx": last_speaker_idx,
+            "responder_cell_idx": last_responder_idx,
             "language_stage": getattr(self.fsq_bus, "language_stage", "proto"),
             "debate_transcript": debate_lines,
             "broca_translation": broca_en,

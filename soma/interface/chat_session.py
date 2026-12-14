@@ -515,8 +515,15 @@ class InteractiveTerminalMind:
             liv_utt = str(meta_gen.get("living_utterance") or "").strip()
             lang_st = str(meta_gen.get("language_stage") or getattr(self.organism.fsq_bus, "language_stage", "proto"))
             if liv_utt:
+                spk_i = meta_gen.get("speaker_cell_idx")
+                rsp_i = meta_gen.get("responder_cell_idx")
+                route_tag = (
+                    f"C{spk_i}->C{rsp_i} | "
+                    if (spk_i is not None and rsp_i is not None and spk_i != rsp_i)
+                    else ""
+                )
                 print(
-                    f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_MAGENTA}Living Utterance    : \"{liv_utt}\" [{lang_st.upper()} -> GOD]{_ANSI_RESET}"
+                    f"{_ANSI_CYAN}│{_ANSI_RESET}  {_ANSI_MAGENTA}Living Utterance    : \"{liv_utt}\" [{route_tag}{lang_st.upper()} -> GOD]{_ANSI_RESET}"
                 )
             pp_stats = meta_gen.get("preplay_stats")
             if isinstance(pp_stats, dict):
@@ -749,9 +756,17 @@ class InteractiveTerminalMind:
                 n_act = bus.num_active_symbols
                 rads = getattr(bus, "active_radicals_list", None)
                 if rads is not None:
+                    ref_ema = float(getattr(bus, "ref_acc_ema", torch.tensor(0.0)).item())
+                    ts_ema = float(getattr(bus, "top_sim_ema", torch.tensor(0.0)).item())
+                    c_gen = int(getattr(bus, "cultural_generation", torch.tensor(0)).item())
+                    l_stage = str(getattr(bus, "language_stage", "proto")).upper()
+                    god_c = float(getattr(bus, "god_contact_level", torch.tensor(0.0)).item())
                     print(
-                        f"\n  {_ANSI_MAGENTA}[SOMA v2.0 Compositional Visual Emergent Script — "
-                        f"radicals={rads} -> {n_act:,} active compositional glyphs / max {bus.vocab_size:,}]{_ANSI_RESET}"
+                        f"\n  {_ANSI_MAGENTA}[SOMA v3.3.3 Bio-Linguistic Emergent Script — Stage={l_stage} (GOD={god_c:.2f}) | "
+                        f"radicals={rads} -> {n_act:,}/{bus.vocab_size:,} glyphs]{_ANSI_RESET}"
+                    )
+                    print(
+                        f"  {_ANSI_CYAN}  Lewis RefAcc={ref_ema*100:.1f}% | TopSim={ts_ema:+.3f} | CulturalGen=#{c_gen}{_ANSI_RESET}"
                     )
                     obs = getattr(bus, "_observed_glyph_counts", {})
                     top_items = obs.most_common(24) if obs else self.translator.symbol_counts.most_common(24)
@@ -1046,7 +1061,14 @@ class InteractiveTerminalMind:
                 liv = str(self.last_gen.get("living_utterance") or "")
                 debate = list(self.last_gen.get("debate_transcript") or [])  # type: ignore[arg-type]
                 active = list(self.last_gen.get("active_cells") or [0])  # type: ignore[arg-type]
-                print(f"\n  {_ANSI_MAGENTA}[GOD Eavesdrop — Colony Debate | Language Stage: {stage.upper()}]{_ANSI_RESET}")
+                bus = self.organism.fsq_bus
+                ref_ema = float(getattr(bus, "ref_acc_ema", torch.tensor(0.0)).item())
+                ts_ema = float(getattr(bus, "top_sim_ema", torch.tensor(0.0)).item())
+                c_gen = int(getattr(bus, "cultural_generation", torch.tensor(0)).item())
+                print(
+                    f"\n  {_ANSI_MAGENTA}[GOD Eavesdrop — Colony Debate | Stage: {stage.upper()} | "
+                    f"RefAcc={ref_ema*100:.1f}% | TopSim={ts_ema:+.3f} | Gen=#{c_gen}]{_ANSI_RESET}"
+                )
                 print(f"    Emergent Script  : {em_sc}")
                 print(f"    Living Utterance : \"{liv or '(warming up)'}\"")
                 if debate:
@@ -1054,11 +1076,25 @@ class InteractiveTerminalMind:
                         print(f"    Debate           : {ln}")
                 else:
                     print(f"    Debate           : (single-cell turn by Cell {active[0]})")
-                for cid in active:
-                    if 0 <= cid < self.organism.num_cells:
-                        c = self.organism.cells[cid]
-                        arch = describe_temperament(c.temperament_dna)[1] if hasattr(c, "temperament_dna") else "balanced"
-                        print(f"    Speaker Cell {cid}   : {c.specialty} | ATP={float(c.atp_energy.item()):.2f} | soul='{arch}'")
+                tissue = getattr(self.organism, "nca_tissue", None)
+                if tissue is not None:
+                    spk_i = int(self.last_gen.get("speaker_cell_idx", 0))
+                    rsp_i = int(self.last_gen.get("responder_cell_idx", 0))
+                    shown_ids = [spk_i] + ([rsp_i] if rsp_i != spk_i else [])
+                    for cid in shown_ids:
+                        if 0 <= cid < tissue.num_tissue_cells:
+                            _, arch, tm, ld = tissue.cell_cognitive_profile(cid)
+                            role = "Speaker" if cid == spk_i else "Responder"
+                            print(
+                                f"    {role:<9} Cell {cid} : {tissue.cell_specialties[cid]} | "
+                                f"ATP={float(tissue.cell_atp[cid].item()):.2f} | soul='{arch}' (temp_x={tm:.2f}, dLoop={ld:+d})"
+                            )
+                else:
+                    for cid in active:
+                        if 0 <= cid < self.organism.num_cells:
+                            c = self.organism.cells[cid]
+                            arch = describe_temperament(c.temperament_dna)[1] if hasattr(c, "temperament_dna") else "balanced"
+                            print(f"    Speaker Cell {cid}   : {c.specialty} | ATP={float(c.atp_energy.item()):.2f} | soul='{arch}'")
                 print()
                 return True
             heard, msg = listen_microphone()

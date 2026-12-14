@@ -410,6 +410,11 @@ class CellularEvolutionEngine:
             if getattr(out, "tissue_div_loss", None) is not None
             else torch.zeros_like(lm_loss)
         )
+        ref_l = (
+            out.ref_loss
+            if getattr(out, "ref_loss", None) is not None
+            else torch.zeros_like(lm_loss)
+        )
 
         total = (
             lm_loss
@@ -420,6 +425,7 @@ class CellularEvolutionEngine:
             + self.halt_kl_weight * out.halt_kl_loss
             + self.load_balance_weight * out.load_balance_loss
             + 0.25 * bus_commit
+            + 0.12 * ref_l
             + 0.15 * hnet_ratio
             + 0.04 * niche_div
             + 0.03 * social_emp
@@ -435,6 +441,7 @@ class CellularEvolutionEngine:
             "jepa": jepa_loss,
             "halt_kl": out.halt_kl_loss,
             "lb": out.load_balance_loss,
+            "ref": ref_l,
         }
 
     @staticmethod
@@ -446,6 +453,110 @@ class CellularEvolutionEngine:
         txt = re.sub(r"<[A-Z_/]+>", "", txt)
         txt = txt.replace("|", " ").strip()
         return " ".join(txt.split())[:40]
+
+    @torch.no_grad()
+    def _extract_surprisal_salient_targets(
+        self,
+        samples: Sequence[Any],
+        logits: torch.Tensor,
+        input_ids: torch.Tensor,
+        prompt_lens: torch.Tensor,
+        stage: str,
+    ) -> List[str]:
+        """
+        Information-Theoretic Surprisal-Salient Concept Target Extractor (0% hardcoded stopwords, 0% answer leak!):
+        Uses the organism's OWN strictly-causal prompt surprisal `I(t) = -log P(x_{t+1} | x_{<=t})` (strictly
+        inside `t < prompt_len - 1`) to rank each word in the prompt by its Shannon Self-Information:
+          - Predictable boilerplate ('What', 'is', 'the') automatically gets tiny surprisal and is filtered out!
+          - Content-bearing semantic concepts ('gravity', 'photosynthesis', 'hello') naturally rise to the top!
+        Adapts diachronically by evolutionary stage:
+          - pidgin  : top-3 highest-surprisal content words in original order
+          - creole  : top-5 highest-surprisal words in original order
+          - english : salient clause prioritizing highest-information span (up to 36 chars)
+        """
+        import re
+
+        bsz = min(len(samples), int(logits.shape[0]))
+        results: List[str] = []
+        log_probs = F.log_softmax(logits.detach().float(), dim=-1)
+
+        for b in range(bsz):
+            s = samples[b]
+            raw_clean = re.sub(r"<MEM>.*?</MEM>", "", str(s.prompt), flags=re.DOTALL)
+            raw_clean = re.sub(r"<[A-Z_/]+>", "", raw_clean).replace("|", " ").strip()
+            clean = " ".join(raw_clean.split())[:120]
+            if not clean:
+                results.append(str(getattr(s, "epoch", "language")))
+                continue
+            words = clean.split()
+            if len(words) <= 3 or stage == "english" and len(clean) <= 36:
+                results.append(clean[:36])
+                continue
+
+            # Compute strictly-causal prompt-only byte surprisal (NEVER reads >= prompt_len!)
+            p_len = max(2, min(int(prompt_lens[b].item()), int(input_ids.shape[1]) - 1))
+            tgt_p = input_ids[b, 1:p_len]
+            lp_p = log_probs[b, : p_len - 1, :]
+            byte_surp = (-lp_p.gather(-1, tgt_p.unsqueeze(-1)).squeeze(-1)).cpu().tolist()
+            # Decode prompt bytes alongside their exact surprisals to align word spans cleanly
+            p_ids_list = tgt_p.cpu().tolist()
+            byte_chars: List[Tuple[str, float]] = []
+            for tid, surp in zip(p_ids_list, byte_surp):
+                if 24 + 32 <= tid < 24 + 127:
+                    byte_chars.append((chr(tid - 24), float(surp)))
+            p_str = "".join(ch for ch, _ in byte_chars).lower()
+
+            word_scores: List[Tuple[int, str, float]] = []
+            search_pos = 0
+            for w_idx, w in enumerate(words):
+                w_low = w.lower()
+                found = p_str.find(w_low, search_pos)
+                if found >= 0:
+                    span_vals = [byte_chars[k][1] for k in range(found, min(found + len(w_low), len(byte_chars)))]
+                    score = sum(span_vals) / max(len(span_vals), 1)
+                    search_pos = found + len(w_low)
+                else:
+                    # Smooth fallback when prompt was truncated: slightly prefer longer rare words (info proxy)
+                    score = 0.25 * math.log1p(len(w_low))
+                word_scores.append((w_idx, w, score))
+
+            if stage == "pidgin":
+                k_keep = min(3, len(words))
+                top_idx = sorted(
+                    sorted(word_scores, key=lambda x: x[2], reverse=True)[:k_keep],
+                    key=lambda x: x[0],
+                )
+                results.append(" ".join(w for _, w, _ in top_idx)[:36])
+            elif stage == "creole":
+                k_keep = min(5, len(words))
+                top_idx = sorted(
+                    sorted(word_scores, key=lambda x: x[2], reverse=True)[:k_keep],
+                    key=lambda x: x[0],
+                )
+                results.append(" ".join(w for _, w, _ in top_idx)[:36])
+            else:
+                # English stage: pick the highest-surprisal contiguous 36-char clause (avoids cutting at "What is the...")
+                best_span = clean[:36]
+                best_avg = -1.0
+                for start_i in range(len(word_scores)):
+                    acc_w: List[str] = []
+                    acc_s: List[float] = []
+                    cur_len = 0
+                    for j in range(start_i, len(word_scores)):
+                        wj = word_scores[j][1]
+                        add_l = len(wj) + (1 if acc_w else 0)
+                        if cur_len + add_l > 36 and acc_w:
+                            break
+                        acc_w.append(wj)
+                        acc_s.append(word_scores[j][2])
+                        cur_len += add_l
+                    if acc_w:
+                        avg_s = sum(acc_s) / len(acc_s)
+                        if avg_s > best_avg:
+                            best_avg = avg_s
+                            best_span = " ".join(acc_w)
+                results.append(best_span[:36])
+        return results
 
     def train_step(self, epoch: str, batch_size: int, loops: Optional[int] = None) -> Dict[str, object]:
         self.organism.train()
@@ -507,7 +618,8 @@ class CellularEvolutionEngine:
         vocal_loss_val = 0.0
         # Keep label smoothing at 0.0 for byte-level LM: smoothing smears probability onto control/special tags!
         lm_smooth = 0.0
-        use_asym = self.asymmetric_colony and (self.organism.num_cells >= 2)
+        has_multi_cells = (self.organism.num_cells >= 2) or (tissue is not None and tissue.num_tissue_cells >= 2)
+        use_asym = self.asymmetric_colony and has_multi_cells
         with autocast_context(self.runtime):
             out = self.organism(
                 images,
@@ -530,20 +642,31 @@ class CellularEvolutionEngine:
                 total_loss = total_loss + (0.04 / float(len(self._synaptic_anchor))) * syn_pen
 
             # Diachronic GOD-Contact Language Evolution (Proto -> Pidgin -> Creole -> English!)
-            # Uses STRICTLY prompt-only concept bytes AND detached `token_emb` so pretrained English is never skewed!
+            # Uses Information-Theoretic Surprisal-Salient prompt concepts (ZERO stopwords, ZERO answer leak!)
+            # AND detached `token_emb` so pretrained English is never skewed!
             god_lvl = float(getattr(self.organism.fsq_bus, "god_contact_level", torch.tensor(0.0)).item())
-            if samples and out.bus_tokens is not None and god_lvl > 0.0 and hasattr(self.organism.fsq_bus, "compute_god_alignment_loss"):
+            lang_stage = str(getattr(self.organism.fsq_bus, "language_stage", "proto"))
+            if (
+                samples
+                and out.bus_tokens is not None
+                and god_lvl >= 0.15
+                and hasattr(self.organism.fsq_bus, "compute_god_alignment_loss")
+            ):
+                salient_texts = self._extract_surprisal_salient_targets(
+                    samples, out.logits, input_ids, prompt_lens, stage=lang_stage
+                )
                 c_ids_list = [
-                    self.tokenizer.encode(self._strip_prompt_tags(s.prompt) or s.epoch, max_len=28, add_bos=True, add_eos=True)
-                    for s in samples
+                    self.tokenizer.encode(txt or s.epoch, max_len=36, add_bos=True, add_eos=True)
+                    for txt, s in zip(salient_texts, samples)
                 ]
                 c_ids_t = torch.tensor(c_ids_list, dtype=torch.long, device=self.runtime.device)
                 god_loss, god_intel_val = self.organism.fsq_bus.compute_god_alignment_loss(
                     out.bus_tokens, c_ids_t, self.organism.token_emb.weight.detach()
                 )
-                total_loss = total_loss + (0.15 * god_lvl) * god_loss
+                total_loss = total_loss + (0.22 * god_lvl) * god_loss
 
-            if samples and out.bus_tokens is not None and self.broca_loss_weight > 0.0:
+            # Legacy detached Broca head: skipped in NCA mode (unified into Cross-Attended Living Utterance above!)
+            if tissue is None and samples and out.bus_tokens is not None and self.broca_loss_weight > 0.0:
                 tr_inp_list, tr_tgt_list = [], []
                 for s in samples:
                     en_target = f"{s.epoch}: {s.thinking_trace}"
@@ -698,13 +821,44 @@ class CellularEvolutionEngine:
                 eff_loops=out.effective_loops,
             )
 
-        # Log periodic Diachronic Language Chronicle + Counterfactual Causal Bus KL
+        # Cultural Iterated Learning Bottleneck (Kirby et al. 2014):
+        # Every 500 steps during Proto/Pidgin/Creole, refresh the Listener generation so only compositional
+        # syntax survives cultural transmission across generations!
+        if (
+            self.global_step > 0
+            and (self.global_step % 500 == 0)
+            and god_lvl < 0.85
+            and hasattr(self.organism.fsq_bus, "apply_iterated_learning_bottleneck")
+        ):
+            c_gen = self.organism.fsq_bus.apply_iterated_learning_bottleneck(reset_frac=0.50)
+            if getattr(sys.stdout, "isatty", lambda: False)():
+                sys.stdout.write("\r\033[K")
+            print(f"  >>> [Iterated Learning] Cultural Generation #{c_gen} born (50% Listener renewal -> sharpens compositionality!)", flush=True)
+
+        # Log periodic Diachronic Language Chronicle + Counterfactual Causal Bus KL + TopSim + RefAcc
         causal_kl_val = 0.0
+        top_sim_val = float(getattr(self.organism.fsq_bus, "top_sim_ema", torch.tensor(0.0)).item())
+        ref_acc_val = float(getattr(out, "ref_acc", 0.0))
         if self.global_step % 25 == 0 and out.bus_tokens is not None and hasattr(self.organism.fsq_bus, "decode_living_utterance"):
             living_utt = self.organism.fsq_bus.decode_living_utterance(
                 out.bus_tokens.detach(), self.organism.token_emb.weight, self.tokenizer
             )
-            if self.organism.num_cells >= 2:
+            responder_utt = (
+                self.organism.fsq_bus.decode_living_utterance(
+                    out.bus_tokens_b.detach(), self.organism.token_emb.weight, self.tokenizer
+                )
+                if getattr(out, "bus_tokens_b", None) is not None
+                else ""
+            )
+            if (
+                getattr(out, "concept_target", None) is not None
+                and out.emergent_symbols is not None
+                and hasattr(self.organism.fsq_bus, "compute_topographic_similarity")
+            ):
+                top_sim_val = self.organism.fsq_bus.compute_topographic_similarity(
+                    out.concept_target, out.emergent_symbols
+                )
+            if has_multi_cells:
                 causal_kl_val = self.organism.measure_causal_bus_kl(
                     images[: min(4, images.shape[0])],
                     input_ids[: min(4, input_ids.shape[0])],
@@ -721,8 +875,14 @@ class CellularEvolutionEngine:
                             "stage": getattr(self.organism.fsq_bus, "language_stage", "proto"),
                             "god_contact": round(god_lvl, 3),
                             "intelligibility": round(god_intel_val, 4),
+                            "ref_acc": round(ref_acc_val, 4),
+                            "top_sim": round(top_sim_val, 4),
+                            "cultural_gen": int(getattr(self.organism.fsq_bus, "cultural_generation", torch.tensor(0)).item()),
                             "causal_bus_kl": causal_kl_val,
+                            "speaker_cell": int(getattr(out, "speaker_cell_idx", 0)),
+                            "responder_cell": int(getattr(out, "responder_cell_idx", 0)),
                             "living_utterance": living_utt,
+                            "responder_utterance": responder_utt,
                             "concept_prompt": self._strip_prompt_tags(samples[0].prompt) if samples else "",
                             "active_cells": out.active_cell_indices,
                         },
@@ -743,6 +903,8 @@ class CellularEvolutionEngine:
             "learning_progress": round(lp_val, 4),
             "emp_mi": round(emp_mi_val, 4),
             "god_intelligibility": round(god_intel_val, 4),
+            "ref_acc": round(ref_acc_val, 4),
+            "top_sim": round(top_sim_val, 4),
             "language_stage": getattr(self.organism.fsq_bus, "language_stage", "proto"),
             "causal_bus_kl": causal_kl_val,
             "atp": atp_levels,
@@ -1135,7 +1297,7 @@ class CellularEvolutionEngine:
                     verify_fn=_verify,
                     memory_hint=mem_hint,
                     loops=loops,
-                    include_broca=(trial_i == 0 and self.broca_loss_weight > 0.0),
+                    include_broca=(trial_i == 0 and self.broca_loss_weight > 0.0 and self.organism.nca_tissue is None),
                 )
                 gen = ref_out["final"]  # type: ignore[assignment]
                 was_passed = bool(ref_out["passed"])
@@ -1149,6 +1311,7 @@ class CellularEvolutionEngine:
                     prompt=(f"<MEM>{mem_hint}</MEM>{sample.prompt}" if mem_hint else sample.prompt),
                     tokenizer=self.tokenizer,
                     loops=loops,
+                    include_broca=(self.broca_loss_weight > 0.0 and self.organism.nca_tissue is None),
                 )
                 was_passed, note = _verify(str(gen["answer"]))
                 was_reflected = False
@@ -1821,6 +1984,11 @@ class CellularEvolutionEngine:
                     next_tissue_idx += 1
                     niche_lbl = tissue_niche_names[tissue.num_tissue_cells % len(tissue_niche_names)]
                     new_cid = self.organism.bud_nca_cell(specialty=niche_lbl)
+                    # Cultural Iterated Learning on TissueCell birth: newborn generation refreshes Listener bottleneck!
+                    c_gen_note = ""
+                    if hasattr(self.organism.fsq_bus, "apply_iterated_learning_bottleneck"):
+                        c_gen_b = self.organism.fsq_bus.apply_iterated_learning_bottleneck(reset_frac=0.45)
+                        c_gen_note = f" | CulturalGen={c_gen_b}"
                     self._protect_mother(0)  # Protect pretrained Cell 0 English trunk!
                     self._sync_optimizer_preserve_state(
                         lr_mult=1.0,
@@ -1830,7 +1998,7 @@ class CellularEvolutionEngine:
                     print(
                         f"  >>> [NCA TISSUE BUDDING {tissue.num_tissue_cells}/{goal_tissue}] "
                         f"Mother Cell 0 budded TissueCell {new_cid} ({niche_lbl}) | "
-                        f"Zero-Disruption Coupling ON | Total Params={tot_p:,} (<= 5,000,000)",
+                        f"Zero-Disruption Coupling ON{c_gen_note} | Total Params={tot_p:,} (<= 5,000,000)",
                         flush=True,
                     )
 

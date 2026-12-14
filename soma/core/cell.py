@@ -272,6 +272,16 @@ class CellOutput:
     eq_residual_loss: Optional[torch.Tensor] = None      # Scalar fixed-point contraction loss (arXiv:2605.21488)
     tissue_div_loss: Optional[torch.Tensor] = None       # Scalar Notch-Delta lateral inhibition loss (NCA Tissue)
     tissue_alive_weights: Optional[torch.Tensor] = None  # (B, K, L) per-cell per-chunk alive consensus weights
+    # SOMA v3.3.3 Bio-Linguistic Mid-Loop Causal Inter-Cellular Signaling (Lewis Referential Game!)
+    mid_bus_tokens: Optional[torch.Tensor] = None        # (B, L_msg, D) Speaker cell emergent utterance
+    mid_bus_tokens_b: Optional[torch.Tensor] = None      # (B, L_msg, D) Responder cell emergent utterance
+    mid_emergent_symbols: Optional[torch.Tensor] = None  # (B, L_msg) Speaker discrete compositional symbol IDs
+    mid_bus_commit_loss: Optional[torch.Tensor] = None   # Scalar VQ + slot diversity loss
+    mid_ref_loss: Optional[torch.Tensor] = None          # Scalar Lewis Referential Game InfoNCE loss
+    mid_ref_acc: float = 0.0                             # Lewis Referential Communication Accuracy [0..1]
+    mid_concept_target: Optional[torch.Tensor] = None    # (B, D) Prompt concept target for TopSim & Listener
+    speaker_cell_idx: int = 0                            # Dominant Speaker cell index on sample 0
+    responder_cell_idx: int = 0                          # Secondary Responder cell index on sample 0
 
 
 class LoopedCell(nn.Module):

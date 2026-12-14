@@ -55,6 +55,7 @@ def build_organism_config(organism: EvoOrganism, tokenizer_file: Optional[str] =
         "use_deltanet": bool(organism.use_deltanet),
         "hnet_target_ratio": float(getattr(organism, "hnet_target_ratio", 4.0)),
         "bus_max_radicals": bus_max_radicals,
+        "bus_max_msg_len": int(getattr(organism.fsq_bus, "max_msg_len", 8)),
         "deltanet_loop_mode": str(getattr(organism, "deltanet_loop_mode", "ends")),
         "train_latent_steps": int(getattr(organism, "train_latent_steps", 0)),
         "equilibrium_mode": bool(getattr(organism, "equilibrium_mode", False)),
@@ -171,10 +172,13 @@ def load_organism_checkpoint(
         for k, v in ckpt["state_dict"].items()
     }
 
-    # Auto-infer bus_max_radicals from saved tensor if checkpoint predates the config key
+    # Auto-infer bus_max_radicals & bus_max_msg_len from saved tensors if checkpoint predates config keys
     inferred_bus_radicals = int(c.get("bus_max_radicals", 8))
     if "bus_max_radicals" not in c and "fsq_bus.radicals" in clean_sd:
         inferred_bus_radicals = int(clean_sd["fsq_bus.radicals"].shape[1])
+    inferred_msg_len = int(c.get("bus_max_msg_len", 8))
+    if "bus_max_msg_len" not in c and "fsq_bus.slot_roles" in clean_sd:
+        inferred_msg_len = int(clean_sd["fsq_bus.slot_roles"].shape[0])
 
     organism = EvoOrganism(
         d_model=int(c["d_model"]),
@@ -195,6 +199,7 @@ def load_organism_checkpoint(
         max_loops=int(c["max_loops"]),
         max_cells=saved_max_cells,
         top_k_cells=int(c["top_k_cells"]),
+        msg_len=inferred_msg_len,
         use_hnet=bool(c.get("use_hnet", int(c["vocab_size"]) == BYTE_VOCAB_SIZE)),
         use_deltanet=bool(c.get("use_deltanet", True)),
         hnet_target_ratio=float(c.get("hnet_target_ratio", 4.0)),

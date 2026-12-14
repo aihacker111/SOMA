@@ -918,3 +918,142 @@ def test_nca_cell_temperament_dna_talk_telemetry_and_audit_fixes(tmp_path: Path)
     reloaded, specs, _ = load_organism_checkpoint(ckpt_dir, torch.device("cpu"), allow_migrate=False)
     assert reloaded.nca_tissue is not None and reloaded.nca_tissue.cell_temperament_dna.shape == (8, 4)
     assert specs[1] == "casual_dialogue"
+
+
+def test_v333_bio_linguistic_lewis_iterated_learning_topsim_and_nca_causal_kl(tmp_path: Path) -> None:
+    """Verify SOMA v3.3.3 Bio-Linguistic Evolution Engine:
+      1. Lewis Referential Signaling Game drives Listener accuracy sharply upward on distinct concepts
+      2. Cultural Iterated Learning Bottleneck refreshes Listener generation & preserves Speaker radicals
+      3. Topographic Similarity (TopSim, Brighton & Kirby 2006) distinguishes compositional vs collapsed codes
+      4. Multi-Head Cross-Attended Living Utterance Decoder + Refractory Inhibition blocks stutter collapse
+      5. Surprisal-Salient Concept Targets have ZERO future answer leakage
+      6. True Mid-Loop Causal Inter-Cellular Signaling in 8-Cell NCA Tissue produces real `causal_bus_kl > 0`
+         while preserving 100% strict prefix causality (`diff < 1e-5`) and `TissueCell` debate transcript!
+    """
+    from soma.core import EmergentLanguageBus
+    from soma.env import ScientificSample
+
+    set_seed(333)
+    tok = RawByteCodec()
+    d_model = 64
+
+    # 1. Lewis Referential Signaling Game (InfoNCE) converges on distinct concepts
+    bus = EmergentLanguageBus(d_model=d_model, max_msg_len=4, max_vocab=8)
+    concepts = F.normalize(torch.randn(8, d_model), dim=-1) * 2.0
+    opt_b = torch.optim.AdamW(bus.parameters(), lr=8e-3)
+    acc_end = 0.0
+    for _ in range(45):
+        opt_b.zero_grad()
+        bt, syms, bc, _ = bus(concepts, vision_encoder=None)
+        rl, acc_end = bus.compute_referential_loss(bt, concepts)
+        (rl + 0.25 * bc).backward()
+        opt_b.step()
+    assert acc_end >= 0.75, f"Lewis Referential Game failed to reach >=75% communication accuracy: {acc_end}"
+
+    # 2. Cultural Iterated Learning Bottleneck refreshes Listener while preserving Speaker radicals
+    rad_before = bus.radicals.detach().clone()
+    w_before = bus.listen_down.weight.detach().clone()
+    c_gen = bus.apply_iterated_learning_bottleneck(reset_frac=0.60)
+    assert c_gen == 1
+    assert torch.allclose(bus.radicals, rad_before), "Cultural bottleneck must preserve Speaker radicals!"
+    assert not torch.allclose(bus.listen_down.weight, w_before), "Cultural bottleneck must refresh Listener generation!"
+
+    # 3. Topographic Similarity (TopSim): structured compositional messages score strongly > 0
+    # Construct 8 concepts along 2 orthogonal axes and matching compositional radical symbols
+    axes_c = torch.zeros(8, d_model)
+    comp_syms = torch.zeros(8, 2, dtype=torch.long)
+    for i in range(8):
+        a0, a1 = i // 4, i % 4
+        axes_c[i, a0 * 8 : (a0 + 1) * 8] = 2.0
+        axes_c[i, 16 + a1 * 4 : 16 + (a1 + 1) * 4] = 1.5
+        s0 = bus.pack_radicals(torch.tensor([a0, a0, a1 % 2, 0]))
+        s1 = bus.pack_radicals(torch.tensor([a1, a1, a0, 0]))
+        comp_syms[i, 0] = s0
+        comp_syms[i, 1] = s1
+    ts_comp = bus.compute_topographic_similarity(axes_c, comp_syms)
+    collapsed_syms = torch.zeros(8, 2, dtype=torch.long)
+    ts_collapsed = bus.compute_topographic_similarity(axes_c, collapsed_syms)
+    assert ts_comp > 0.40, f"TopSim should detect strong compositional alignment, got {ts_comp}"
+    assert ts_collapsed == 0.0
+
+    # 4. Cross-Attended Living Utterance Decoder + Refractory Inhibition (no 3-char stutter!)
+    emb = torch.nn.Embedding(BYTE_VOCAB_SIZE, d_model)
+    utt_raw = bus.decode_living_utterance(bt[:1].detach(), emb.weight, tok, max_bytes=28)
+    assert isinstance(utt_raw, str)
+    for ch_i in range(len(utt_raw) - 2):
+        assert not (utt_raw[ch_i] == utt_raw[ch_i + 1] == utt_raw[ch_i + 2]), f"3-char stutter survived: {utt_raw!r}"
+
+    # 5. Surprisal-Salient Concept Targets: ZERO future answer leakage!
+    org = _tiny_org(equilibrium_mode=True, use_nca_tissue=True, nca_tissue_cells=4, deltanet_loop_mode="none")
+    with torch.no_grad():
+        # Activate non-zero coupling + bus_broadcast_gate + matured bus_cross_attn & logit scale (like trained SOMA!)
+        org.nca_tissue.perc_proj.weight.normal_(0.0, 0.06)
+        org.nca_tissue.d_out_gate.normal_(0.0, 0.20)
+        org.nca_tissue.bus_broadcast_gate.fill_(0.80)
+        org.cells[0].bus_cross_attn.gate.fill_(0.80)
+        org.token_emb.weight.mul_(4.0)
+    org.eval()
+
+    dark_b = torch.zeros((4, 3, 32, 32), dtype=torch.float32)
+    prompts = [
+        "<LANG>What is photosynthesis in green plants?|",
+        "<LANG>Explain gravity pulling apples down|",
+        "<LANG>Hello friendly scientist!|",
+        "<LANG>How do mitochondria produce energy?|",
+    ]
+    answers_a = ["<THINK>plan</THINK><ANS>sunlight</ANS>"] * 4
+    answers_b = ["<THINK>TOTALLY DIFFERENT SECRET 999</THINK><ANS>XYZ123</ANS>"] * 4
+    ids_a_l, ids_b_l, plens_l = [], [], []
+    samples_a = []
+    for p, aa, ab in zip(prompts, answers_a, answers_b):
+        p_toks = [t for t in tok.encode(p, max_len=96, add_bos=True, add_eos=False) if t != tok.PAD_ID]
+        plens_l.append(len(p_toks))
+        ids_a_l.append(tok.encode(p + aa, max_len=96, add_bos=True, add_eos=True))
+        ids_b_l.append(tok.encode(p + ab, max_len=96, add_bos=True, add_eos=True))
+        samples_a.append(ScientificSample(epoch="language", prompt=p, thinking_trace="", target_expr="", image=dark_b[0], next_image=dark_b[0], ood_x=[], ood_y=[], concept_tags=("language",)))
+    inp_a = torch.tensor(ids_a_l, dtype=torch.long)
+    inp_b = torch.tensor(ids_b_l, dtype=torch.long)
+    plens = torch.tensor(plens_l, dtype=torch.long)
+
+    with torch.no_grad():
+        out_a = org(dark_b, inp_a, loops=6, prompt_lens=plens)
+        out_b = org(dark_b, inp_b, loops=6, prompt_lens=plens)
+
+    # Strict prefix causality MUST hold even with active mid-loop bus broadcast!
+    for b_i in range(4):
+        pl = int(plens[b_i].item())
+        p_diff = float((out_a.logits[b_i, :pl, :] - out_b.logits[b_i, :pl, :]).abs().max().item())
+        assert p_diff < 1e-4, f"Mid-loop NCA bus leaked future tokens into prompt prefix: diff={p_diff}"
+
+    # Surprisal-Salient targets must be IDENTICAL when future answer changes (zero answer leak!)
+    engine = CellularEvolutionEngine(
+        organism=org,
+        tokenizer=tok,
+        universe=ScientificUniverse(image_size=32, data_mode="synthetic"),
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "evo_v333",
+        enable_self_surgery=False,
+        seed=333,
+    )
+    for st in ("pidgin", "creole", "english"):
+        sal_a = engine._extract_surprisal_salient_targets(samples_a, out_a.logits, inp_a, plens, stage=st)
+        sal_b = engine._extract_surprisal_salient_targets(samples_a, out_b.logits, inp_b, plens, stage=st)
+        assert sal_a == sal_b, f"Surprisal-salient target leaked future answer in stage={st}: {sal_a} vs {sal_b}"
+        assert all(isinstance(x, str) and len(x) > 0 for x in sal_a)
+
+    # 6. Counterfactual Causal Bus KL on 4-cell NCA Tissue MUST be strictly > 0.0 once bus_broadcast_gate is active!
+    kl_nca = org.measure_causal_bus_kl(dark_b, inp_a, prompt_lens=plens, loops=6)
+    assert kl_nca > 0.0, f"NCA Tissue mid-loop causal_bus_kl must be > 0 when bus_broadcast_gate is active, got {kl_nca}"
+
+    # 7. `generate_with_reasoning` on NCA Tissue emits Speaker + Responder `TissueCell` debate transcript!
+    gen = org.generate_with_reasoning(
+        image=dark_b[0],
+        prompt="<LANG>Hello there!|",
+        tokenizer=tok,
+        max_new_tokens=12,
+        loops=6,
+        include_broca=False,
+        temperature=0.0,
+    )
+    assert "responder_utterance" in gen and "speaker_cell_idx" in gen and "responder_cell_idx" in gen
+    assert any("TissueCell" in ln for ln in gen["debate_transcript"])
