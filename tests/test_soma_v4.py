@@ -316,6 +316,13 @@ def test_full_end_to_end_3loop_baldwin_pipeline_and_weights_only_ckpt(tmp_path: 
         if p1.grad is not None and p2.grad is not None:
             gdiff = float((p1.grad - p2.grad).abs().max().item())
             assert gdiff < 1e-4, f"grad_checkpoint mismatch on {n1}: {gdiff}"
+    # Verify BF16 autocast + grad_checkpoint works cleanly with BOTH cache_enabled=True and False!
+    for cache_en in (True, False):
+        m_ck.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, cache_enabled=cache_en):
+            o_amp = m_ck(x_gc, target_ids=x_gc, loops=6)
+            l_amp = o_amp.lm_loss + 0.05 * o_amp.eq_loss + 0.12 * o_amp.diff_loss
+        l_amp.backward()
 
     model = SOMAOrganism(cfg)
     r1 = tmp_path / "stage1"

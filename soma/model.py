@@ -18,6 +18,7 @@ ONE unifying biological & mathematical principle from first token to final answe
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -800,16 +801,30 @@ class SOMAOrganism(nn.Module):
             self.training
             and torch.is_grad_enabled()
             and bool(getattr(c, "grad_checkpoint", True))
-            and (k_cells >= 2 or (total_loops - grad_start) >= 2)
+            and k_cells >= 2
         )
+        # Capture active autocast state & disable weight caching inside checkpointed shared-weight loops
+        amp_dev_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+        try:
+            amp_enabled = bool(torch.is_autocast_enabled(amp_dev_type))
+            amp_dtype = torch.get_autocast_dtype(amp_dev_type)
+        except TypeError:
+            amp_enabled = bool(torch.is_autocast_enabled()) if amp_dev_type == "cuda" else bool(torch.is_autocast_cpu_enabled())
+            amp_dtype = torch.get_autocast_gpu_dtype() if amp_dev_type == "cuda" else torch.get_autocast_cpu_dtype()
+
+        def _ckpt_amp_ctx():
+            if amp_enabled:
+                return torch.amp.autocast(device_type=amp_dev_type, dtype=amp_dtype, enabled=True, cache_enabled=False)
+            return contextlib.nullcontext()
 
         for step in range(grad_start, total_loops):
             z_prev, y_prev = z, y
             is_last = step == (total_loops - 1)
             if use_ckpt:
                 def _step_ckpt(z_in: torch.Tensor, y_in: torch.Tensor, _anc: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-                    zn, yn, _ = _one_cortical_step(z_in, y_in)
-                    return zn, yn
+                    with _ckpt_amp_ctx():
+                        zn, yn, _ = _one_cortical_step(z_in, y_in)
+                        return zn, yn
 
                 z_new, y_new = torch_checkpoint(_step_ckpt, z, y, anchors, use_reentrant=False)
             else:
@@ -926,13 +941,14 @@ class SOMAOrganism(nn.Module):
                         ce_s = ce_final_tok
                     elif use_ckpt:
                         def _coda_ce_ckpt(yc_in: torch.Tensor, xp_in: torch.Tensor) -> torch.Tensor:
-                            lg_i = self._run_coda_logits(yc_in, xp_in, cos, sin)
-                            return F.cross_entropy(
-                                lg_i.reshape(-1, lg_i.size(-1)),
-                                target_ids.reshape(-1),
-                                ignore_index=-100,
-                                reduction="none",
-                            ).view(bsz, seqlen)
+                            with _ckpt_amp_ctx():
+                                lg_i = self._run_coda_logits(yc_in, xp_in, cos, sin)
+                                return F.cross_entropy(
+                                    lg_i.reshape(-1, lg_i.size(-1)),
+                                    target_ids.reshape(-1),
+                                    ignore_index=-100,
+                                    reduction="none",
+                                ).view(bsz, seqlen)
 
                         ce_s = torch_checkpoint(_coda_ce_ckpt, yc_s, x_pre, use_reentrant=False)
                     else:

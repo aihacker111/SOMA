@@ -83,9 +83,9 @@ def resolve_device(requested: str = "auto", use_amp: bool = False) -> RuntimeDev
 
 @contextlib.contextmanager
 def autocast_context(runtime: RuntimeDevice) -> Iterator[None]:
-    """Automatic Mixed Precision context manager (active on CUDA when --amp is enabled)."""
+    """Automatic Mixed Precision context manager (cache_enabled=False required for shared-weight looped checkpointing)."""
     if runtime.use_amp and runtime.mode == "cuda":
-        with torch.amp.autocast(device_type="cuda", dtype=runtime.amp_dtype):
+        with torch.amp.autocast(device_type="cuda", dtype=runtime.amp_dtype, cache_enabled=False):
             yield
     else:
         yield
