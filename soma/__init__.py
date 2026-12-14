@@ -1,3 +1,14 @@
-"""SOMA v0.8: Full-Dataset Language-First BPE Pretraining + Cellular Evolution (<= 5M Cap)."""
+"""SOMA v4 — Cortical Morphogenesis Language Model (1 Stem Cell -> 8 Differentiated Cortical Cells)."""
 
-__version__ = "0.8.0"
+from .model import SOMAConfig, SOMAOrganism, SOMAOutput, load_checkpoint, save_checkpoint
+from .tokenizer import SPECIAL_TOKENS, SingleDigitBPETokenizer
+
+__all__ = [
+    "SOMAConfig",
+    "SOMAOrganism",
+    "SOMAOutput",
+    "SingleDigitBPETokenizer",
+    "SPECIAL_TOKENS",
+    "save_checkpoint",
+    "load_checkpoint",
+]

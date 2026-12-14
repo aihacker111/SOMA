@@ -306,7 +306,10 @@ def _partition_muon_groups(
     group_lr_scales: Optional[Dict[int, float]] = None,
 ) -> List[Dict[str, object]]:
     buckets: Dict[Tuple[bool, float], List[nn.Parameter]] = {}
-    exclude_substrings = ("token_emb", "engram_ram.table_", "loop_step_emb", "radicals", "codebook", "mhc_logits")
+    exclude_substrings = (
+        "tok_emb", "token_emb", "emb_proj", "morphogen_dna",
+        "epigenetic_genes", "d_persona", "alive_bias", "engram_ram.table_",
+    )
 
     for name, p in named_params:
         if not p.requires_grad:
