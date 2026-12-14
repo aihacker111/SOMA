@@ -1233,9 +1233,16 @@ def test_v334_context_understanding_hnet_rlpr_wsd_and_audit_fixes(tmp_path: Path
     eng._reset_listener_optimizer_state()
     assert all(p not in eng.optimizer.state for p in org.fsq_bus.listen_down.parameters())
 
-    # Rule-Free RLPR/VeriFree GRPO on `language` executes cleanly with finite rewards!
-    gr_lang = eng.run_grpo_evolution_phase(epoch="language", steps=2, group_size=2, loops=4, max_new_tokens=16)
-    assert "updates" in gr_lang and "mean_reward" in gr_lang and gr_lang["mean_kl"] >= 0.0
+    # Rule-Free RLPR/VeriFree GRPO on `language` with active EqR stochasticity:
+    # Deterministic policy alignment keeps KL tiny & bounded (zero KL=16 blowup!) and restores stochastic params cleanly!
+    org.set_equilibrium_mode(True, step_emb_scale=0.0, eq_noise_std=0.14, async_fire_prob=0.80)
+    org.nca_tissue.knockout_prob = 0.25
+    gr_lang = eng.run_grpo_evolution_phase(epoch="language", steps=3, group_size=2, loops=4, max_new_tokens=16)
+    assert "updates" in gr_lang and "mean_reward" in gr_lang
+    assert 0.0 <= gr_lang["mean_kl"] < 0.50, f"GRPO KL blew up: {gr_lang['mean_kl']}"
+    assert abs(org.nca_tissue.eq_noise_std - 0.14) < 1e-6
+    assert abs(org.nca_tissue.async_fire_prob - 0.80) < 1e-6
+    assert abs(org.nca_tissue.knockout_prob - 0.25) < 1e-6
 
     # 8. MetaSurgeon NCA dormant ratio + Stage 6 1D NCA control mutation & Per-Planet Daughter Grafting!
     dorm = measure_dormant_swiglu_ratio(org)
