@@ -968,6 +968,14 @@ class CellularEvolutionEngine:
                     loops=min(6, eff_loops),
                     asymmetric_colony=self.asymmetric_colony,
                 )
+            if samples:
+                chron_prompt = self._strip_prompt_tags(samples[0].prompt)
+            elif input_ids.shape[0] > 0:
+                p0_len = max(1, min(int(prompt_lens[0].item()), int(input_ids.shape[1])))
+                raw_p0 = self.tokenizer.decode(input_ids[0, :p0_len].tolist(), skip_special=False)
+                chron_prompt = self._strip_prompt_tags(raw_p0)
+            else:
+                chron_prompt = ""
             with self.chronicle_log_path.open("a", encoding="utf-8") as cf:
                 cf.write(
                     json.dumps(
@@ -985,7 +993,8 @@ class CellularEvolutionEngine:
                             "responder_cell": int(getattr(out, "responder_cell_idx", 0)),
                             "living_utterance": living_utt,
                             "responder_utterance": responder_utt,
-                            "concept_prompt": self._strip_prompt_tags(samples[0].prompt) if samples else "",
+                            "concept_prompt": chron_prompt,
+                            "is_replay": bool(replay_b is not None),
                             "active_cells": out.active_cell_indices,
                         },
                         ensure_ascii=False,

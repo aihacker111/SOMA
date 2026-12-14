@@ -1219,6 +1219,15 @@ def test_v334_context_understanding_hnet_rlpr_wsd_and_audit_fixes(tmp_path: Path
     # Run awake language step at global_step=0 (triggers In-Batch Context-Contrastive Margin Loss!)
     m_cc = eng.train_step("language", batch_size=4, loops=4)
     assert float(m_cc["total_loss"]) > 0.0
+    # Verify Hippocampal SWR Replay step landing on chronicle boundary (`step=200`) STILL decodes non-empty `concept_prompt`!
+    eng.global_step = 199  # 199 % 8 == 7 -> SWR replay step; after step -> global_step == 200 (% 25 == 0 -> chronicle!)
+    eng.train_step("language", batch_size=4, loops=4)
+    chron_lines = [ln for ln in eng.chronicle_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert chron_lines, "Expected chronicle log entry at step=200!"
+    import json as _json
+    last_chron = _json.loads(chron_lines[-1])
+    assert last_chron["step"] == 200 and last_chron["is_replay"] is True
+    assert len(last_chron["concept_prompt"].strip()) > 0, f"Replay step logged empty concept_prompt: {last_chron}"
     # Verify Listener AdamW state cleared cleanly after Cultural Bottleneck
     assert any(p in eng.optimizer.state for p in org.fsq_bus.listen_down.parameters())
     eng._reset_listener_optimizer_state()
