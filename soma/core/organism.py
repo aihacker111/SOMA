@@ -398,34 +398,21 @@ class EvoOrganism(nn.Module):
                 x = blk(x, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=1.0, delta_state=st_in, return_state=False)
         return (x, next_states) if return_states else x
 
-    def run_arcuate_coda(self, seq_x: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    @torch.no_grad()
+    def run_arcuate_coda(self, inp_ids: torch.Tensor) -> torch.Tensor:
         """
-        Biological Arcuate Fasciculus Motor Speech Bridge (+0 trainable params!):
-        Routes `[arcuate_bus_tokens ; byte_embeddings]` through SOMA's OWN pretrained Motor Language Cortex
-        (`coda` + `final_norm`) with READ-ONLY detached weights (`torch.func.functional_call`) so gradients flow
-        cleanly into `bus_tokens` & `fsq_bus` while guaranteeing EXACT 0.0 gradient corruption on `coda`/`final_norm`!
+        In-Manifold Biological Arcuate Fasciculus English Prior (+0 trainable params, 0.0 gradient leak!):
+        Runs `inp_ids` strictly causally through SOMA's OWN 6.5B-byte pretrained shell
+        (`token_emb + engram_ram -> prelude -> coda -> final_norm`) under `torch.no_grad()`.
+        Supplies fluent English morphology & spelling manifold for `EmergentLanguageBus` to steer via its
+        trainable 4-head cross-attending sequential glyph cursor (`spell_kv` + `spell_gru`)!
         """
-        x = seq_x
-        if len(self.coda) > 0:
-            cos, sin = _build_rope_cache(x.shape[1], self.head_dim, x.device, x.dtype)
-            for blk in self.coda:
-                raw_blk = getattr(blk, "_orig_mod", blk)
-                if torch.is_grad_enabled():
-                    det_state = {k: v.detach() for k, v in raw_blk.named_parameters()}
-                    det_state.update({k: v.detach() for k, v in raw_blk.named_buffers()})
-                    x = torch.func.functional_call(
-                        raw_blk,
-                        det_state,
-                        (x,),
-                        {"cos": cos, "sin": sin, "attn_mask": attn_mask, "residual_scale": 1.0, "delta_state": None, "return_state": False},
-                    )
-                else:
-                    x = raw_blk(x, cos=cos, sin=sin, attn_mask=attn_mask, residual_scale=1.0, delta_state=None, return_state=False)
-        if torch.is_grad_enabled():
-            fn_state = {k: v.detach() for k, v in self.final_norm.named_parameters()}
-            fn_state.update({k: v.detach() for k, v in self.final_norm.named_buffers()})
-            return torch.func.functional_call(self.final_norm, fn_state, (x,))
-        return self.final_norm(x)
+        safe_ids = inp_ids.clamp(min=0)
+        base_txt = self.token_emb(safe_ids)
+        txt_in = base_txt + self.engram_ram(safe_ids, base_txt)
+        h_byte = self._run_shell_blocks(self.prelude, txt_in, attn_mask=None, return_states=False)
+        coda_out = self._run_shell_blocks(self.coda, h_byte, attn_mask=None, return_states=False)
+        return self.final_norm(coda_out)
 
     def _compute_mtp_logits(self, h_coda: torch.Tensor) -> torch.Tensor:
         """Multi-Token Prediction 2-step lookahead head (`x_{t+2}`): forces structural planning!"""

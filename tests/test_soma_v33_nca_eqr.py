@@ -1319,14 +1319,30 @@ def test_v335_arcuate_fasciculus_inner_speech_and_bus_lr_unlock(tmp_path: Path) 
 
     assert bt_leaf.grad is not None and float(bt_leaf.grad.abs().sum().item()) > 0.0, "Arcuate grad did not reach bus_tokens!"
     assert org.fsq_bus.spell_in.weight.grad is not None and float(org.fsq_bus.spell_in.weight.grad.abs().sum().item()) > 0.0
-    for p in org.coda.parameters():
-        assert p.grad is None, "Arcuate Fasciculus leaked gradient into pretrained `coda`!"
-    for p in org.final_norm.parameters():
-        assert p.grad is None, "Arcuate Fasciculus leaked gradient into `final_norm`!"
+    assert org.fsq_bus.spell_kv.weight.grad is not None and float(org.fsq_bus.spell_kv.weight.grad.abs().sum().item()) > 0.0
+    assert org.fsq_bus.spell_gru.weight_ih.grad is not None and float(org.fsq_bus.spell_gru.weight_ih.grad.abs().sum().item()) > 0.0
+    for mod_name, mod in (
+        ("engram_ram", org.engram_ram),
+        ("prelude", org.prelude),
+        ("hnet_router", org.hnet_router),
+        ("coda", org.coda),
+        ("final_norm", org.final_norm),
+    ):
+        for p in mod.parameters():
+            assert p.grad is None, f"Arcuate Fasciculus leaked gradient into read-only `{mod_name}`!"
     assert org.token_emb.weight.grad is None, "Arcuate Fasciculus leaked gradient into `token_emb`!"
 
-    # Arcuate decoding runs cleanly without 3-char stutter
+    # Exact causal train<->decode invariance of In-Manifold Arcuate Prior (`diff < 1e-4` across prefix lengths!)
     org.eval()
+    with torch.no_grad():
+        seq_full = tgt_ids[:1, :10]
+        h_par = org.run_arcuate_coda(seq_full)
+        for pref_l in (1, 4, 8):
+            h_step = org.run_arcuate_coda(seq_full[:, :pref_l])
+            diff_c = float((h_par[:, :pref_l, :] - h_step).abs().max().item())
+            assert diff_c < 1e-4, f"Arcuate prior train<->decode causal mismatch at len={pref_l}: {diff_c}"
+
+    # Arcuate decoding runs cleanly without 3-char stutter
     utt_arc = org.fsq_bus.decode_living_utterance(
         bt_raw[:1].detach(), org.token_emb.weight, tok, max_bytes=28, coda_fn=org.run_arcuate_coda
     )

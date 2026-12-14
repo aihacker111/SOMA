@@ -382,42 +382,21 @@ class EmergentLanguageBus(nn.Module):
         self.top_sim_ema.mul_(0.90).add_(0.10 * rho)
         return round(rho, 4)
 
-    def _arcuate_project_bus(self, bus_tokens: torch.Tensor, valid_bus: torch.Tensor) -> torch.Tensor:
-        """
-        Biological Arcuate Fasciculus Bridge (+0 new params!):
-        Projects ordered emergent glyphs `(B, L, D)` directly into SOMA's Motor Speech Cortex (`coda`) manifold
-        using the existing `spell_in -> GELU -> spell_out -> spell_norm` bottleneck residual.
-        """
-        b_h = F.gelu(self.spell_in(bus_tokens))
-        gate = torch.tanh(self.spell_ctx_gate).view(1, 1, self.spell_h).to(b_h.dtype)
-        arc = self.spell_norm(bus_tokens + self.spell_out((1.0 + gate) * b_h))
-        return arc * valid_bus.to(arc.dtype).unsqueeze(-1)
-
-    @staticmethod
-    def _build_arcuate_mask(valid_bus: torch.Tensor, t_txt: int) -> torch.Tensor:
-        """Strictly-causal `(B, 1, L_bus+T, L_bus+T)` mask blocking halted/inactive bus slots cleanly."""
-        bsz, l_bus = valid_bus.shape
-        device = valid_bus.device
-        l_tot = l_bus + t_txt
-        tril = torch.tril(torch.ones((l_tot, l_tot), dtype=torch.bool, device=device))
-        col_ok = torch.cat([valid_bus, torch.ones((bsz, t_txt), dtype=torch.bool, device=device)], dim=1)
-        eye = torch.eye(l_tot, dtype=torch.bool, device=device)
-        return ((tril.unsqueeze(0) & col_ok.unsqueeze(1)) | eye.unsqueeze(0)).unsqueeze(1)
-
     def compute_god_alignment_loss(
         self,
         bus_tokens: torch.Tensor,
         target_byte_ids: torch.Tensor,
         token_emb_weight: torch.Tensor,
         bus_mask: Optional[torch.Tensor] = None,
-        coda_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
+        coda_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, float]:
         """
         Diachronic GOD-Contact Selection Loss (ZERO future-answer leak: `target_byte_ids` MUST be prompt-only!):
-          - When `coda_fn` is provided (Arcuate Fasciculus mode): routes `[arcuate_bus_prefix ; byte_embs]`
-            through SOMA's OWN 6.5B-byte pretrained Motor Cortex (`coda` + `final_norm`, read-only detached weights!)
-            in ONE parallel FlashAttention pass -> crisp fluent English spelling & 15x faster than GRU loop!
-          - When `coda_fn is None` (standalone bus test): falls back to built-in Multi-Head Cross-Attended `spell_gru`.
+          - Runs a trainable 4-head Cross-Attending Sequential Glyph Cursor (`spell_kv` + `spell_gru`) over ALL
+            ordered emergent glyphs `bus_tokens` (`4..8` glyphs = 48-96 bits!).
+          - When `coda_fn` is provided (In-Manifold Residual Arcuate Fasciculus mode): fuses SOMA's OWN frozen
+            6.5B-byte English shell prior (`prelude + engram + coda + final_norm`, `0.5x` soft prior, 0.0 grad leak!)
+            with the trainable glyph cursor residual -> effortless fluent English morphology steered by `bus_tokens`!
           - Returns `(raw_ce_loss, honest_intelligibility in [0..1])` with repetition-collapse damping.
         """
         bsz, t_len = target_byte_ids.shape
@@ -429,44 +408,46 @@ class EmergentLanguageBus(nn.Module):
         inp_ids = target_byte_ids[:, :-1]
         tgt_ids = target_byte_ids[:, 1:]
 
+        bus_proj = self.spell_in(bus_tokens)                    # (B, L, spell_h)
+        bus_kv = self.spell_kv(bus_proj)                        # (B, L, 2*spell_h)
+        nh = self.spell_heads
+        hd = self.spell_h // nh
+        bus_k, bus_v = bus_kv.chunk(2, dim=-1)
+        bus_k = bus_k.view(bsz, bus_tokens.shape[1], nh, hd).transpose(1, 2)  # (B, nh, L, hd)
+        bus_v = bus_v.view(bsz, bus_tokens.shape[1], nh, hd).transpose(1, 2)  # (B, nh, L, hd)
+
+        v_f = valid_bus.to(bus_proj.dtype).unsqueeze(-1)
+        h = torch.tanh((bus_proj * v_f).sum(dim=1) / v_f.sum(dim=1).clamp(min=1.0))  # (B, spell_h)
+        ctx_gate = torch.sigmoid(self.spell_ctx_gate).view(1, self.spell_h).to(bus_proj.dtype)
+
+        h_prior: Optional[torch.Tensor] = None
+        h_rms: Optional[torch.Tensor] = None
         if coda_fn is not None:
-            arc_bus = self._arcuate_project_bus(bus_tokens, valid_bus)  # (B, L_bus, D)
-            txt_emb = F.embedding(inp_ids.clamp(min=0), token_emb_weight).to(arc_bus.dtype)
-            if self.training and t_len > 2:
-                # 15% Input-Byte Dropout forces `coda` to actively read `arc_bus` instead of guessing English bigrams!
-                drop_keep = (torch.rand(bsz, t_len - 2, 1, device=device) >= 0.15).to(txt_emb.dtype)
-                txt_emb = torch.cat([txt_emb[:, :1, :], txt_emb[:, 1:, :] * drop_keep], dim=1)
-            l_bus = arc_bus.shape[1]
-            arc_mask = self._build_arcuate_mask(valid_bus, t_len - 1)
-            seq_in = torch.cat([arc_bus, txt_emb], dim=1)
-            h_txt = coda_fn(seq_in, arc_mask)[:, l_bus:, :]
-            logits = F.linear(h_txt, token_emb_weight.to(h_txt.dtype))
+            h_prior = coda_fn(inp_ids).to(bus_proj.dtype)       # (B, T-1, D) frozen 6.5B-byte English manifold!
+            # Anchor RMS strictly to position 0 (BOS) for 100% causal train<->decode invariance!
+            h_rms = h_prior[:, :1, :].detach().float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt().to(h_prior.dtype)
+            step_ins = self.spell_in(h_prior)
         else:
-            bus_proj = self.spell_in(bus_tokens)                    # (B, L, spell_h)
-            bus_kv = self.spell_kv(bus_proj)                        # (B, L, 2*spell_h)
-            nh = self.spell_heads
-            hd = self.spell_h // nh
-            bus_k, bus_v = bus_kv.chunk(2, dim=-1)
-            bus_k = bus_k.view(bsz, bus_tokens.shape[1], nh, hd).transpose(1, 2)  # (B, nh, L, hd)
-            bus_v = bus_v.view(bsz, bus_tokens.shape[1], nh, hd).transpose(1, 2)  # (B, nh, L, hd)
+            step_embs = F.embedding(inp_ids.clamp(min=0), token_emb_weight).to(bus_proj.dtype)
+            step_ins = self.spell_in(step_embs)
 
-            v_f = valid_bus.to(bus_proj.dtype).unsqueeze(-1)
-            h = torch.tanh((bus_proj * v_f).sum(dim=1) / v_f.sum(dim=1).clamp(min=1.0))  # (B, spell_h)
-            ctx_gate = torch.sigmoid(self.spell_ctx_gate).view(1, self.spell_h).to(bus_proj.dtype)
+        if self.training and t_len > 2:
+            # 15% Input-Context Dropout forces the cursor to actively cross-attend `bus_tokens` at every word!
+            drop_keep = (torch.rand(bsz, t_len - 2, 1, device=device) >= 0.15).to(step_ins.dtype)
+            step_ins = torch.cat([step_ins[:, :1, :], step_ins[:, 1:, :] * drop_keep], dim=1)
 
-            step_embs = F.embedding(inp_ids.clamp(min=0), token_emb_weight)  # (B, T-1, D)
-            step_ins = self.spell_in(step_embs)                              # (B, T-1, spell_h)
-            if self.training and t_len > 2:
-                drop_keep = (torch.rand(bsz, t_len - 2, 1, device=device) >= 0.15).to(step_ins.dtype)
-                step_ins = torch.cat([step_ins[:, :1, :], step_ins[:, 1:, :] * drop_keep], dim=1)
-
-            outs: List[torch.Tensor] = []
-            for t in range(t_len - 1):
-                ctx_t = self._cross_attend_bus(h, bus_k, bus_v, valid_bus)
-                h = self.spell_gru(step_ins[:, t, :] + ctx_gate * ctx_t, h)
-                outs.append(h)
-            h_seq = torch.stack(outs, dim=1)  # (B, T-1, spell_h)
-            logits = F.linear(self.spell_norm(self.spell_out(h_seq)), token_emb_weight)  # (B, T-1, V)
+        outs: List[torch.Tensor] = []
+        for t in range(t_len - 1):
+            ctx_t = self._cross_attend_bus(h, bus_k, bus_v, valid_bus)
+            h = self.spell_gru(step_ins[:, t, :] + ctx_gate * ctx_t, h)
+            outs.append(h)
+        h_seq = torch.stack(outs, dim=1)                        # (B, T-1, spell_h)
+        delta_bus = self.spell_norm(self.spell_out(h_seq))      # (B, T-1, D)
+        if h_prior is not None and h_rms is not None:
+            h_out = 0.5 * h_prior + delta_bus * h_rms
+        else:
+            h_out = delta_bus
+        logits = F.linear(h_out, token_emb_weight.to(h_out.dtype))  # (B, T-1, V)
 
         masked_tgt = torch.where(tgt_ids == 0, torch.full_like(tgt_ids, -100), tgt_ids)
         loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), masked_tgt.reshape(-1), ignore_index=-100)
@@ -501,14 +482,14 @@ class EmergentLanguageBus(nn.Module):
         token_emb_weight: torch.Tensor,
         tokenizer,
         max_bytes: int = 36,
-        repetition_penalty: float = 1.30,
+        repetition_penalty: float = 1.20,
         bus_mask: Optional[torch.Tensor] = None,
-        coda_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
+        coda_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     ) -> str:
         """
         Decode the organism's ACTUAL living UTF-8 utterance directly from its ordered `bus_tokens` via
-        Arcuate Fasciculus Motor Speech (`coda_fn`) or standalone Multi-Head Glyph Cross-Attention +
-        Biological Refractory Inhibition (zero hardcoded phrases!):
+        4-Head Cross-Attending Sequential Glyph Cursor + In-Manifold Residual English Shell Prior (`coda_fn`) +
+        Multi-Byte N-Gram Refractory Inhibition (zero hardcoded phrases, zero single-byte spelling distortion!):
           - At Gen 0 (`proto`): emits raw primordial proto-bytes.
           - Across generations under GOD contact: visibly evolves Proto -> Pidgin -> Creole -> English!
         """
@@ -520,37 +501,37 @@ class EmergentLanguageBus(nn.Module):
         eos_id = tokenizer.EOS_ID
         pad_id = tokenizer.PAD_ID
         bos_id = tokenizer.BOS_ID
-        space_id = 24 + 32  # RawByteCodec space byte (never penalize normal word spacing!)
         out_ids: List[int] = []
 
-        if coda_fn is not None:
-            arc_bus = self._arcuate_project_bus(bt, valid_bus)  # (1, L_bus, D)
-            seq_ids: List[int] = [bos_id]
-        else:
-            bus_proj = self.spell_in(bt)  # (1, L, spell_h)
-            bus_kv = self.spell_kv(bus_proj)
-            nh = self.spell_heads
-            hd = self.spell_h // nh
-            bus_k, bus_v = bus_kv.chunk(2, dim=-1)
-            bus_k = bus_k.view(1, bt.shape[1], nh, hd).transpose(1, 2)
-            bus_v = bus_v.view(1, bt.shape[1], nh, hd).transpose(1, 2)
-            v_f = valid_bus.to(bus_proj.dtype).unsqueeze(-1)
-            h = torch.tanh((bus_proj * v_f).sum(dim=1) / v_f.sum(dim=1).clamp(min=1.0))
-            ctx_gate = torch.sigmoid(self.spell_ctx_gate).view(1, self.spell_h).to(bus_proj.dtype)
-            cur_id = torch.tensor([bos_id], dtype=torch.long, device=device)
+        bus_proj = self.spell_in(bt)  # (1, L, spell_h)
+        bus_kv = self.spell_kv(bus_proj)
+        nh = self.spell_heads
+        hd = self.spell_h // nh
+        bus_k, bus_v = bus_kv.chunk(2, dim=-1)
+        bus_k = bus_k.view(1, bt.shape[1], nh, hd).transpose(1, 2)
+        bus_v = bus_v.view(1, bt.shape[1], nh, hd).transpose(1, 2)
+        v_f = valid_bus.to(bus_proj.dtype).unsqueeze(-1)
+        h = torch.tanh((bus_proj * v_f).sum(dim=1) / v_f.sum(dim=1).clamp(min=1.0))
+        ctx_gate = torch.sigmoid(self.spell_ctx_gate).view(1, self.spell_h).to(bus_proj.dtype)
+        seq_ids: List[int] = [bos_id]
+        h_rms: Optional[torch.Tensor] = None
 
         for step_i in range(max_bytes):
+            ctx_t = self._cross_attend_bus(h, bus_k, bus_v, valid_bus)
             if coda_fn is not None:
                 id_t = torch.tensor([seq_ids], dtype=torch.long, device=device)
-                txt_emb = F.embedding(id_t, token_emb_weight).to(arc_bus.dtype)
-                arc_mask = self._build_arcuate_mask(valid_bus, len(seq_ids))
-                h_last = coda_fn(torch.cat([arc_bus, txt_emb], dim=1), arc_mask)[:, -1, :]
-                logits = F.linear(h_last, token_emb_weight.to(h_last.dtype))[0].float()
+                hp_last = coda_fn(id_t)[:, -1, :].to(bus_proj.dtype)  # (1, D)
+                if h_rms is None:
+                    h_rms = hp_last.detach().float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt().to(hp_last.dtype)
+                h = self.spell_gru(self.spell_in(hp_last) + ctx_gate * ctx_t, h)
+                h_out = 0.5 * hp_last + self.spell_norm(self.spell_out(h)) * h_rms
+                logits = F.linear(h_out, token_emb_weight.to(h_out.dtype))[0].float()
             else:
-                emb = F.embedding(cur_id, token_emb_weight)
-                ctx_t = self._cross_attend_bus(h, bus_k, bus_v, valid_bus)
+                cur_id = torch.tensor([seq_ids[-1]], dtype=torch.long, device=device)
+                emb = F.embedding(cur_id, token_emb_weight).to(bus_proj.dtype)
                 h = self.spell_gru(self.spell_in(emb) + ctx_gate * ctx_t, h)
-                logits = F.linear(self.spell_norm(self.spell_out(h)), token_emb_weight)[0].float()
+                h_out = self.spell_norm(self.spell_out(h))
+                logits = F.linear(h_out, token_emb_weight.to(h_out.dtype))[0].float()
 
             logits[pad_id] = float("-inf")
             logits[bos_id] = float("-inf")
@@ -563,32 +544,35 @@ class EmergentLanguageBus(nn.Module):
                 mask[24 + 32 : 24 + 127] = logits[24 + 32 : 24 + 127]
                 logits = mask
 
-            # Biological Refractory Inhibition: damp recently-emitted non-space bytes & block exact 4-byte loop!
-            if repetition_penalty > 1.0 and out_ids:
-                recent = set(out_ids[-10:])
-                recent.discard(space_id)
-                for tid in recent:
-                    if 0 <= tid < logits.shape[0] and torch.isfinite(logits[tid]):
-                        logits[tid] = logits[tid] / repetition_penalty if logits[tid] > 0 else logits[tid] * repetition_penalty
-            if len(out_ids) >= 3:
+            # Exact Multi-Byte N-Gram Refractory Inhibition (NEVER penalizes individual English letters like 'e','t','a'!)
+            w_len = len(out_ids)
+            if repetition_penalty > 1.0 and w_len >= 4:
+                pen_scale = max(0.5, min(2.0, (repetition_penalty - 1.0) / 0.20))
+                for n_g, base_pen in ((8, 5.0), (6, 3.0), (4, 1.6)):
+                    if w_len <= n_g:
+                        continue
+                    suf = out_ids[-n_g:]
+                    for pos_i in range(w_len - n_g):
+                        if out_ids[pos_i : pos_i + n_g] == suf:
+                            nxt_ban = out_ids[pos_i + n_g]
+                            if 0 <= nxt_ban < logits.shape[0]:
+                                logits[nxt_ban] = logits[nxt_ban] - (base_pen * pen_scale)
+            if w_len >= 3:
                 tri = (out_ids[-3], out_ids[-2], out_ids[-1])
-                for pos_i in range(len(out_ids) - 3):
+                for pos_i in range(w_len - 3):
                     if (out_ids[pos_i], out_ids[pos_i + 1], out_ids[pos_i + 2]) == tri:
                         banned = out_ids[pos_i + 3]
                         if 0 <= banned < logits.shape[0]:
                             logits[banned] = float("-inf")
             # Prevent 3 identical consecutive characters (e.g. "tttttt")
-            if len(out_ids) >= 2 and out_ids[-1] == out_ids[-2]:
+            if w_len >= 2 and out_ids[-1] == out_ids[-2]:
                 logits[out_ids[-1]] = float("-inf")
 
             nxt = int(logits.argmax(dim=-1).item())
             if nxt == eos_id:
                 break
             out_ids.append(nxt)
-            if coda_fn is not None:
-                seq_ids.append(nxt)
-            else:
-                cur_id = torch.tensor([nxt], dtype=torch.long, device=device)
+            seq_ids.append(nxt)
         return tokenizer.decode(out_ids, skip_special=True).strip()
 
     @property
