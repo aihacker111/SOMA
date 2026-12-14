@@ -420,6 +420,11 @@ class EmergentLanguageBus(nn.Module):
 
         step_embs = F.embedding(inp_ids.clamp(min=0), token_emb_weight)  # (B, T-1, D)
         step_ins = self.spell_in(step_embs)                              # (B, T-1, spell_h)
+        if self.training and t_len > 2:
+            # 15% Input-Byte Dropout on t >= 1 kills teacher-forcing exposure bias and forces Cross-Attention
+            # to actively decode ordered `bus_tokens` instead of memorizing local English bigrams!
+            drop_keep = (torch.rand(bsz, t_len - 2, 1, device=device) >= 0.15).to(step_ins.dtype)
+            step_ins = torch.cat([step_ins[:, :1, :], step_ins[:, 1:, :] * drop_keep], dim=1)
 
         outs: List[torch.Tensor] = []
         for t in range(t_len - 1):
@@ -665,8 +670,13 @@ class EmergentLanguageBus(nn.Module):
                 p_prev = prev_r[:, k].clamp(min=0, max=n_act - 1)
                 sel = sel + 0.25 * F.one_hot(p_prev, num_classes=n_act).to(dists.dtype)
             rk = sel.argmin(dim=-1)                                         # (B,)
-            dk = dists.gather(-1, rk.unsqueeze(-1)).squeeze(-1)             # (B,)
             q_hard = F.embedding(rk, cbk)
+            # Exact VQ-VAE split loss (van den Oord et al. 2017):
+            # 0.80 codebook loss pulls radicals cleanly toward sg[zk]; 0.20 commitment loss aligns encoder -> sg[radicals]
+            # while keeping total distance scale identical to raw cosine distance [0..4] for Radical Mitosis!
+            cb_loss_k = (2.0 - 2.0 * (zk.detach() * q_hard).sum(dim=-1)).clamp(min=0.0)
+            cm_loss_k = (2.0 - 2.0 * (zk * q_hard.detach()).sum(dim=-1)).clamp(min=0.0)
+            dk = 0.80 * cb_loss_k + 0.20 * cm_loss_k
             q_st_k = zk + (q_hard - zk).detach()
             q_parts.append(q_st_k)
             r_list.append(rk)
@@ -719,7 +729,7 @@ class EmergentLanguageBus(nn.Module):
         best_k = -1
         best_score = 0.0
         best_pos = 0
-        has_listener = listener_errors is not None
+        has_listener = (listener_errors is not None) or (float(self.ref_acc_ema.item()) > 0.0)
         for k in range(self.num_factors):
             n_act = int(self.active_radicals[k].item())
             min_usage = float(self.radical_usage_ema[k, :n_act].min().item())

@@ -302,9 +302,14 @@ def crossover_cell_states(
             (alpha * da) if alpha >= 0.5 else ((1.0 - alpha) * db),
         )
         out = b_t.float() + blended_delta
-        if mutation_std > 0.0 and out.dim() >= 2:
-            noise = torch.randn(out.shape, generator=gen, dtype=torch.float32) * float(mutation_std)
-            out = out + noise
+        if mutation_std > 0.0:
+            if out.dim() >= 2:
+                noise = torch.randn(out.shape, generator=gen, dtype=torch.float32) * float(mutation_std)
+                out = out + noise
+            elif k in ("alive_bias", "bus_broadcast_gate") or k.endswith(".alive_bias") or k.endswith(".bus_broadcast_gate"):
+                # Allow gentle evolutionary exploration of 1D NCA control gates & alive biases!
+                noise = torch.randn(out.shape, generator=gen, dtype=torch.float32) * (0.5 * float(mutation_std))
+                out = out + noise
         child[k] = out.to(b_t.dtype)
     return child
 
@@ -1480,7 +1485,36 @@ class ProofGuidedEcosystem:
                     mutation_std=0.0,
                 )
             else:
-                merged = champ_a.cell_state_cpu
+                merged = {k: v.clone() for k, v in champ_a.cell_state_cpu.items()}
+
+            # Per-Planet Daughter Specialist Grafting:
+            # Combine ALL 8 planetary specialists into ONE unified 8-cell NCA Tissue by grafting each planet
+            # p = 1..min(7, K-1)'s champion daughter slice (0.75 planet specialist + 0.25 shared trunk blend)!
+            k_cells = int(self.organism.nca_tissue.num_tissue_cells)
+            daughter_keys = (
+                "d_norm_w", "d_w_gate", "d_w_up", "d_w_down",
+                "d_in_down", "d_in_up", "d_out_gate", "d_persona",
+            )
+            cell_row_keys = ("morphogen_dna", "alive_bias", "cell_temperament_dna", "cell_atp")
+            for p_idx in range(1, min(len(self.planets), k_cells)):
+                p_cands = sorted(
+                    [s for s in self.slots if s.planet_idx == p_idx],
+                    key=lambda s: s.fitness_ema,
+                    reverse=True,
+                )
+                if not p_cands or p_cands[0].fitness_ema < champ_a.fitness_ema * 0.70:
+                    continue
+                p_sd = p_cands[0].cell_state_cpu
+                d_i = p_idx - 1
+                for dk in daughter_keys:
+                    if dk in merged and dk in p_sd and merged[dk].shape == p_sd[dk].shape and d_i < merged[dk].shape[0]:
+                        merged[dk] = merged[dk].clone()
+                        merged[dk][d_i] = (0.75 * p_sd[dk][d_i].float() + 0.25 * merged[dk][d_i].float()).to(merged[dk].dtype)
+                for ck in cell_row_keys:
+                    if ck in merged and ck in p_sd and merged[ck].shape == p_sd[ck].shape and p_idx < merged[ck].shape[0]:
+                        merged[ck] = merged[ck].clone()
+                        merged[ck][p_idx] = (0.75 * p_sd[ck][p_idx].float() + 0.25 * merged[ck][p_idx].float()).to(merged[ck].dtype)
+
             self.organism.nca_tissue.load_state_dict(
                 {k: v.to(self.runtime.device) for k, v in merged.items()}, strict=True
             )

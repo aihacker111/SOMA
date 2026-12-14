@@ -631,8 +631,23 @@ class NCALanguageTissue(nn.Module):
             else (self.eq_noise_std if (self.training and bool(getattr(mother_cell, "equilibrium_mode", False))) else 0.0)
         )
         r_w = F.softmax(mother_cell.mhc_read.float(), dim=0).to(dtype)
-        if init_streams is not None and init_streams.shape == (bsz, k, 2, seqlen, dim):
-            streams = init_streams.to(device=device, dtype=dtype)
+        if (
+            init_streams is not None
+            and init_streams.ndim == 5
+            and init_streams.shape[:3] == (bsz, k, 2)
+            and init_streams.shape[4] == dim
+        ):
+            l_old = int(init_streams.shape[3])
+            if l_old == seqlen:
+                streams = init_streams.to(device=device, dtype=dtype)
+            elif l_old > seqlen:
+                # Strictly-causal right-truncate when H-Net compressed fewer chunks on replay!
+                streams = init_streams[:, :, :, :seqlen, :].to(device=device, dtype=dtype)
+            else:
+                # Strictly-causal right-pad with fresh sensory state when H-Net opened extra chunk(s) on replay!
+                h0_pad = mother_cell.loop_norm(x_all[:, :, l_old:, :])
+                pad_s = torch.stack([h0_pad, h0_pad], dim=2)
+                streams = torch.cat([init_streams.to(device=device, dtype=dtype), pad_s], dim=3)
             if eff_noise > 0.0:
                 s1_p = mother_cell.loop_norm(streams[:, :, 1] + torch.randn_like(streams[:, :, 1]) * eff_noise)
                 streams = torch.stack([streams[:, :, 0], s1_p], dim=2)
@@ -658,11 +673,15 @@ class NCALanguageTissue(nn.Module):
 
         eff_bptt = int(getattr(mother_cell, "bptt_loops", 0))
         grad_start = max(0, total_loops - eff_bptt) if (self.training and eff_bptt > 0 and total_loops > eff_bptt) else 0
-        mid_idx = (
+        # Decouple deep-supervision midpoint (`mid_sup_idx`) from unified train/eval emergent bus emission
+        # (`bus_emit_idx`), eliminating train/eval timing shift under `bptt_loops > 0`!
+        mid_sup_idx = (
             max(grad_start, grad_start + ((total_loops - grad_start) // 2) - 1)
             if grad_start > 0
             else max(0, (total_loops // 2) - 1)
         )
+        bus_emit_idx = max(grad_start, total_loops - min(4, max(2, total_loops // 2)))
+        bus_emit_idx = min(bus_emit_idx, max(0, total_loops - 1))
 
         delta_mode = str(getattr(mother_cell, "deltanet_loop_mode", "ends"))
         fire_p = self.async_fire_prob if self.training else 1.0
@@ -842,9 +861,10 @@ class NCALanguageTissue(nn.Module):
                 streams = streams * ko_mask.unsqueeze(2)
                 h = h * ko_mask
 
-            if step == mid_idx:
+            if step == mid_sup_idx:
                 mid_h = h
                 mid_res = step_res
+            if step == bus_emit_idx:
                 _run_mid_loop_signaling(h)
             if is_last:
                 last_res = step_res
@@ -859,7 +879,7 @@ class NCALanguageTissue(nn.Module):
                         )
                     )
 
-            can_exit_after_bus = (fsq_bus is None) or (k < 2) or (step > mid_idx)
+            can_exit_after_bus = (fsq_bus is None) or (k < 2) or (step > bus_emit_idx)
             if (not self.training) and ee_tol > 0.0 and steps_executed >= 4 and is_autonomous and can_exit_after_bus:
                 # Causality-Preserving Global Early Exit Theorem:
                 # Breaking ONLY when every (b, k, l) site is already idled (`step_res < 0.5 * ee_tol`)
@@ -920,16 +940,18 @@ class NCALanguageTissue(nn.Module):
             # Push neighboring cells below 0.85 cosine similarity on text tokens
             lat_pen = F.relu(cos_nb - 0.85).pow(2) * nb_mask.float().view(1, k, -1, 1)
             lat_loss = lat_pen.sum() / (nb_mask.float().sum().clamp(min=1.0) * max(h_txt.shape[0] * h_txt.shape[2], 1))
-            # Population Alive Balance + Exact Context-Cell Mutual Information I(X; C) = H(p_bar) - E[H(p|x)]
+            # Population Alive Balance + Homeostatic Log-Barrier (prevents 0% dead cells!) + Exact I(X; C)
             p_txt = alive_w[:, :, txt_start:].float().clamp(min=1e-6)  # (B, K, L_t)
             mean_alive = p_txt.mean(dim=(0, 2))                        # (K,)
             lb_tissue = (float(k) * mean_alive.pow(2).sum() - 1.0).clamp(min=0.0)
+            # Reverse KL-to-Uniform barrier: 0.0 at uniform 1/K, explodes as -log(K*p_i) if ANY cell drops toward 0%!
+            kl_uniform = (-torch.log((float(k) * mean_alive).clamp(min=1e-4)).mean()).clamp(min=0.0)
             cond_ent = -(p_txt * p_txt.log()).sum(dim=1).mean()
             marg_ent = -(mean_alive * mean_alive.clamp(min=1e-6).log()).sum()
             max_ent = math.log(float(k))
             # Normalized specialization deficit `1 - I(X; C) / log(K)` in [0, 1] (0 = perfect specialist separation!)
             spec_deficit = (1.0 - (marg_ent - cond_ent) / max(max_ent, 1e-4)).clamp(0.0, 1.0)
-            tissue_div_loss = (lat_loss + 0.30 * lb_tissue + 0.15 * spec_deficit).to(dtype)
+            tissue_div_loss = (lat_loss + 0.30 * lb_tissue + 0.25 * kl_uniform + 0.18 * spec_deficit).to(dtype)
             with torch.no_grad():
                 self.cell_usage_ema.mul_(0.95).add_(0.05 * mean_alive.detach())
 
@@ -1052,7 +1074,7 @@ class NCALanguageTissue(nn.Module):
             s1[1:] = mother_cell.loop_norm(h0[1:] + torch.randn_like(h0[1:]) * float(noise_std))
         init_st = torch.stack([h0, s1], dim=2)  # (B_k, K, 2, L, D)
 
-        # Phase 1: Explore basins in parallel
+        # Phase 1: Explore basins in parallel (suppress fsq_bus here so bus fires cleanly ONCE in Phase 2!)
         out1 = self.forward(
             mother_cell=mother_cell,
             x_in=x_rep,
@@ -1067,7 +1089,7 @@ class NCALanguageTissue(nn.Module):
             init_noise_std=0.0,
             enable_knockout=False,
             forced_tissue_cell=forced_tissue_cell,
-            fsq_bus=fsq_bus,
+            fsq_bus=None,
             vision_encoder=vision_encoder,
         )
 

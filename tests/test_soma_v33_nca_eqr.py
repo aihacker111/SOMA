@@ -1057,3 +1057,207 @@ def test_v333_bio_linguistic_lewis_iterated_learning_topsim_and_nca_causal_kl(tm
     )
     assert "responder_utterance" in gen and "speaker_cell_idx" in gen and "responder_cell_idx" in gen
     assert any("TissueCell" in ln for ln in gen["debate_transcript"])
+
+
+def test_v334_context_understanding_hnet_rlpr_wsd_and_audit_fixes(tmp_path: Path) -> None:
+    """Comprehensive verification of ALL SOMA v3.3.4 Context-Understanding & Audited Algorithmic Upgrades:
+      1. H-Net Strictly-Causal Previous-Chunk Fusion + Structural Boundaries: interior byte `'i'` vs `'a'` in
+         `<LANG>hi|` vs `<LANG>ha|` visibly modulates `|` chunk & logits while preserving 0.0 future leakage!
+      2. Sample-Balanced NLL gives short 4-byte turns equal gradient weight vs long 80-byte essays.
+      3. Homeostatic Log-Barrier in `tissue_div_loss` penalizes starved 0% cells & pushes their `alive_bias` UP.
+      4. `nca_tissue` causally aligns `init_streams` when H-Net chunk count drifts (never silently dropped!).
+      5. `forward_with_breadth` fires `fsq_bus` cleanly ONCE (Phase 2 only) and aligns with unified `bus_emit_idx`.
+      6. VQ-VAE split codebook loss + Lewis Referential Radical Mitosis when eyes closed + Listener AdamW reset.
+      7. WSD (5% Warmup / 75% Stable / 20% Decay) + In-Batch Context-Contrastive Loss + Rule-Free RLPR-GRPO on `language`.
+      8. MetaSurgeon NCA dormant ratio + Stage 6 1D NCA control mutation & Per-Planet Daughter Grafting!
+    """
+    from soma.core import EmergentLanguageBus
+    from soma.core.surgeon import measure_dormant_swiglu_ratio
+    from soma.training.ecosystem import crossover_cell_states
+
+    set_seed(334)
+    tok = RawByteCodec()
+
+    # 1. H-Net Short-Prompt Interior Byte Preservation (`hi` vs `ha`) + Strict 0.0 Future Causality
+    org = _tiny_org(equilibrium_mode=True, use_nca_tissue=True, nca_tissue_cells=4, deltanet_loop_mode="none")
+    org.eval()
+    dark = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+
+    s_hi = [tok.BOS_ID] + tok.encode_raw("<LANG>hi|<LATENT><LATENT><ANS>Hello there!")
+    s_ha = [tok.BOS_ID] + tok.encode_raw("<LANG>ha|<LATENT><LATENT><ANS>Hello there!")
+    s_hi_fut = [tok.BOS_ID] + tok.encode_raw("<LANG>hi|<LATENT><LATENT><ANS>ZZZZZ XXXXX!")
+    assert len(s_hi) == len(s_ha) == len(s_hi_fut)
+
+    t_hi = torch.tensor([s_hi], dtype=torch.long)
+    t_ha = torch.tensor([s_ha], dtype=torch.long)
+    t_fut = torch.tensor([s_hi_fut], dtype=torch.long)
+    plen_short = len([tok.BOS_ID] + tok.encode_raw("<LANG>hi|<LATENT><LATENT>"))
+    pl_t = torch.tensor([plen_short], dtype=torch.long)
+
+    with torch.no_grad():
+        # Verify H-Net chunks directly see interior byte `'i'` vs `'a'` at the `|` boundary!
+        hb_hi = org._run_shell_blocks(org.prelude, org.token_emb(t_hi) + org.engram_ram(t_hi, org.token_emb(t_hi)), attn_mask=None)
+        hb_ha = org._run_shell_blocks(org.prelude, org.token_emb(t_ha) + org.engram_ram(t_ha, org.token_emb(t_ha)), attn_mask=None)
+        fbm = org._build_structural_boundary_mask(t_hi, org.vocab_size)
+        p_hi = org.hnet_router.chunk(hb_hi, valid_mask=(t_hi != 0), force_boundary_mask=fbm)
+        p_ha = org.hnet_router.chunk(hb_ha, valid_mask=(t_ha != 0), force_boundary_mask=fbm)
+        # Turn delimiter `|` is at index 4 (`<BOS>=0, <LANG>=1, h=2, i=3, |=4`) and MUST open a boundary!
+        assert float(p_hi.b_bound[0, 4].item()) == 1.0, "Turn delimiter `|` must open a crisp H-Net boundary!"
+        c_sep = int(p_hi.chunk_idx[0, 4].item())
+        sep_diff = float((p_hi.chunks[0, c_sep] - p_ha.chunks[0, c_sep]).abs().max().item())
+        assert sep_diff > 1e-3, f"Interior byte `'i'` vs `'a'` was dropped from `|` chunk! diff={sep_diff}"
+
+        # End-to-end logits at `<ANS>` respond to `'i'` vs `'a'` AND have 0.0 future leakage from `<ANS>`!
+        o_hi = org(dark, t_hi, loops=6, prompt_lens=pl_t)
+        o_ha = org(dark, t_ha, loops=6, prompt_lens=pl_t)
+        o_fut = org(dark, t_fut, loops=6, prompt_lens=pl_t)
+        ans_diff = float((o_hi.logits[0, plen_short - 1] - o_ha.logits[0, plen_short - 1]).abs().max().item())
+        caus_diff = float((o_hi.logits[0, :plen_short] - o_fut.logits[0, :plen_short]).abs().max().item())
+        assert ans_diff > 1e-3, f"Short prompt interior byte did not reach answer logits! diff={ans_diff}"
+        assert caus_diff < 1e-5, f"H-Net prev-chunk fusion leaked future bytes! diff={caus_diff}"
+
+    # 2. Sample-Balanced NLL gives equal gradient weight to 4-byte short turn vs 80-byte essay
+    logits_bal = torch.zeros(2, 80, 10)
+    tgt_bal = torch.full((2, 80), -100, dtype=torch.long)
+    # Sample 0: 4 valid tokens with high loss (~3.5); Sample 1: 80 valid tokens with tiny loss (~0.02)
+    tgt_bal[0, :4] = 1
+    logits_bal[0, :4, 0] = 3.5
+    tgt_bal[1, :80] = 0
+    logits_bal[1, :80, 0] = 6.0
+    bal_loss = float(CellularEvolutionEngine._sample_balanced_ce(logits_bal, tgt_bal).item())
+    raw_loss = float(F.cross_entropy(logits_bal.reshape(-1, 10), tgt_bal.reshape(-1), ignore_index=-100).item())
+    assert bal_loss > 1.5 and raw_loss < 0.35, f"Sample-Balanced NLL failed: bal={bal_loss:.3f}, raw={raw_loss:.3f}"
+
+    # 3. Homeostatic Log-Barrier in `tissue_div_loss` fires strongly & rescues starved 0% cell!
+    org.train()
+    assert org.nca_tissue is not None
+    with torch.no_grad():
+        org.nca_tissue.alive_bias.zero_()
+        o_bal = org(dark, t_hi, loops=4, prompt_lens=pl_t)
+        bal_div = float(o_bal.tissue_div_loss.item())  # type: ignore[union-attr]
+        org.nca_tissue.alive_bias.copy_(torch.tensor([0.0, 0.0, 0.0, -8.0]))
+    org.zero_grad(set_to_none=True)
+    o_starve = org(dark, t_hi, loops=4, prompt_lens=pl_t)
+    assert o_starve.tissue_div_loss is not None
+    starve_div = float(o_starve.tissue_div_loss.item())
+    assert starve_div > bal_div + 0.20, f"Log-barrier failed to penalize starved cell: starve={starve_div:.4f} vs bal={bal_div:.4f}"
+    o_starve.tissue_div_loss.backward()
+    assert org.nca_tissue.alive_bias.grad is not None
+    # Negative gradient on `alive_bias[3]` means gradient descent pushes `alive_bias[3]` strictly UP!
+    assert float(org.nca_tissue.alive_bias.grad[3].item()) < -0.02, f"Starved cell alive_bias grad not pushing UP: {org.nca_tissue.alive_bias.grad}"
+
+    # 4. `nca_tissue` causally aligns `init_streams` when H-Net chunk count drifts (shorter & longer!)
+    org.eval()
+    raw_m0 = org.cells[0]
+    x_test = torch.randn(1, 12, 64)
+    st_short = torch.randn(1, 4, 2, 9, 64) * 0.5
+    st_long = torch.randn(1, 4, 2, 15, 64) * 0.5
+    with torch.no_grad():
+        o_fresh = org.nca_tissue(raw_m0, x_test, num_visual_tokens=1, loops=4, init_streams=None)
+        o_sh = org.nca_tissue(raw_m0, x_test, num_visual_tokens=1, loops=4, init_streams=st_short)
+        o_lg = org.nca_tissue(raw_m0, x_test, num_visual_tokens=1, loops=4, init_streams=st_long)
+    assert float((o_sh.hidden - o_fresh.hidden).abs().max().item()) > 1e-3, "Shorter init_streams was silently dropped!"
+    assert float((o_lg.hidden - o_fresh.hidden).abs().max().item()) > 1e-3, "Longer init_streams was silently dropped!"
+
+    # 5. `forward_with_breadth` fires `fsq_bus` cleanly ONCE (Phase 2 only!)
+    bus_calls = [0]
+    orig_bus_fwd = org.fsq_bus.forward
+
+    def _counting_bus_fwd(*args, **kwargs):
+        bus_calls[0] += 1
+        return orig_bus_fwd(*args, **kwargs)
+
+    org.fsq_bus.forward = _counting_bus_fwd  # type: ignore[method-assign]
+    try:
+        with torch.no_grad():
+            org.nca_tissue.forward_with_breadth(
+                raw_m0, x_test, num_visual_tokens=1, loops=6, eq_breadth=3, fsq_bus=org.fsq_bus
+            )
+    finally:
+        org.fsq_bus.forward = orig_bus_fwd  # type: ignore[method-assign]
+    # Phase 2 calls fsq_bus twice (Speaker + Responder) ONCE total (not 4x across Phase 1 + Phase 2!)
+    assert bus_calls[0] == 2, f"Expected fsq_bus called once (Speaker+Responder=2) in Phase 2 only, got {bus_calls[0]}"
+
+    # 6. VQ-VAE Codebook Gradient + Lewis Referential Radical Mitosis (eyes closed!)
+    bus = EmergentLanguageBus(d_model=64, max_msg_len=4, max_vocab=8)
+    bus.train()
+    z_c = F.normalize(torch.randn(6, 64), dim=-1) * 2.0
+    bt_b, _, bc_b, _ = bus(z_c, vision_encoder=None)
+    rl_b, _ = bus.compute_referential_loss(bt_b, z_c)
+    (bc_b + rl_b).backward()
+    assert bus.radicals.grad is not None and float(bus.radicals.grad.abs().sum().item()) > 0.0
+    # When eyes are closed (`listener_errors=None`) AND ref_acc_ema > 0 with low error (<0.15), block bloat!
+    bus.total_steps.fill_(100)
+    bus.radical_usage_ema[:, :2] = 0.5
+    bus.ref_acc_ema.fill_(0.95)
+    bus._listener_err_ema = [0.05, 0.05, 0.05, 0.05]
+    bus._maybe_evolve_radicals(torch.randn(4, 4, 24), torch.zeros(4, 4, 4, dtype=torch.long), torch.full((4, 4, 4), 1.5), listener_errors=None)
+    assert bus.num_active_symbols == 16, "Low Lewis error with eyes closed should prevent radical bloat!"
+
+    # 7. WSD LR Schedule + Context-Contrastive Step + Listener Optimizer Reset + Rule-Free RLPR-GRPO on `language`!
+    uni = ScientificUniverse(image_size=32, data_mode="synthetic")
+    eng = CellularEvolutionEngine(
+        organism=org,
+        tokenizer=tok,
+        universe=uni,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "evo_v334",
+        lr=6e-4,
+        enable_self_surgery=False,
+        seed=334,
+    )
+    eng._apply_cosine_lr(1, 1000)
+    lr_w1 = max(pg["lr"] for pg in eng.optimizer.param_groups)
+    eng._apply_cosine_lr(400, 1000)
+    lr_st1 = max(pg["lr"] for pg in eng.optimizer.param_groups)
+    eng._apply_cosine_lr(800, 1000)
+    lr_st2 = max(pg["lr"] for pg in eng.optimizer.param_groups)
+    eng._apply_cosine_lr(1000, 1000)
+    lr_dec = max(pg["lr"] for pg in eng.optimizer.param_groups)
+    assert lr_w1 < lr_st1 * 0.20 and abs(lr_st1 - lr_st2) < 1e-9 and lr_dec < lr_st1 * 0.15
+
+    # Run awake language step at global_step=0 (triggers In-Batch Context-Contrastive Margin Loss!)
+    m_cc = eng.train_step("language", batch_size=4, loops=4)
+    assert float(m_cc["total_loss"]) > 0.0
+    # Verify Listener AdamW state cleared cleanly after Cultural Bottleneck
+    assert any(p in eng.optimizer.state for p in org.fsq_bus.listen_down.parameters())
+    eng._reset_listener_optimizer_state()
+    assert all(p not in eng.optimizer.state for p in org.fsq_bus.listen_down.parameters())
+
+    # Rule-Free RLPR/VeriFree GRPO on `language` executes cleanly with finite rewards!
+    gr_lang = eng.run_grpo_evolution_phase(epoch="language", steps=2, group_size=2, loops=4, max_new_tokens=16)
+    assert "updates" in gr_lang and "mean_reward" in gr_lang and gr_lang["mean_kl"] >= 0.0
+
+    # 8. MetaSurgeon NCA dormant ratio + Stage 6 1D NCA control mutation & Per-Planet Daughter Grafting!
+    dorm = measure_dormant_swiglu_ratio(org)
+    assert 0.0 <= dorm <= 1.0
+
+    base_sd = {k: v.detach().cpu().clone() for k, v in org.nca_tissue.state_dict().items()}
+    mut_sd = crossover_cell_states(base_sd, base_sd, base_sd, alpha=0.5, mutation_std=0.05, rng_seed=334)
+    assert not torch.allclose(mut_sd["alive_bias"], base_sd["alive_bias"]), "1D alive_bias should explore under mutation!"
+    assert not torch.allclose(mut_sd["bus_broadcast_gate"], base_sd["bus_broadcast_gate"]), "1D bus_broadcast_gate should explore!"
+
+    # Verify Per-Planet Daughter Grafting in `harvest_colony_organism`!
+    eco = ProofGuidedEcosystem(
+        organism=org,
+        tokenizer=tok,
+        universe=uni,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "eco_graft",
+        num_slots=4,
+        loops=4,
+        batch_size=2,
+        evo_mode="be3",
+        domain="language",
+        seed=334,
+    )
+    # Give Planet 2's monster a distinct signature in daughter slice d_i = 1 (`p_idx = 2`) and high fitness!
+    eco.slots[0].planet_idx = 0
+    eco.slots[0].fitness_ema = 0.90
+    eco.slots[2].planet_idx = 2
+    eco.slots[2].fitness_ema = 0.85
+    eco.slots[2].cell_state_cpu["d_w_gate"] = eco.slots[2].cell_state_cpu["d_w_gate"].clone()
+    eco.slots[2].cell_state_cpu["d_w_gate"][1].fill_(2.5)
+    eco.harvest_colony_organism()
+    grafted_val = float(org.nca_tissue.d_w_gate.data[1].mean().item())
+    assert grafted_val > 1.5, f"Per-Planet Daughter Grafting failed for Planet 2 -> daughter slice 1: got {grafted_val}"

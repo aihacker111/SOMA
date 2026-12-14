@@ -501,6 +501,18 @@ class EvoOrganism(nn.Module):
         vis, _ = self._encode_retinal_tokens(img)
         return vis.mean(dim=1).squeeze(0)
 
+    @staticmethod
+    def _build_structural_boundary_mask(input_ids: torch.Tensor, vocab_size: int = BYTE_VOCAB_SIZE) -> torch.Tensor:
+        """Strictly-causal structural sensory boundaries at biological control tags (< 24),
+        the opening byte immediately after a control tag, and the turn delimiter `|` (id 148).
+        Zero hardcoded words; guarantees short prompts like `<LANG>hi|` enter every recurrent loop!"""
+        is_ctrl = (input_ids > 0) & (input_ids < 24)
+        is_sep = (input_ids == 148) if int(vocab_size) == BYTE_VOCAB_SIZE else torch.zeros_like(is_ctrl)
+        after_ctrl = torch.zeros_like(is_ctrl)
+        if input_ids.shape[1] > 1:
+            after_ctrl[:, 1:] = is_ctrl[:, :-1]
+        return is_ctrl | is_sep | after_ctrl
+
     def _build_multimodal_mask(
         self,
         n_vis: int,
@@ -806,7 +818,10 @@ class EvoOrganism(nn.Module):
             replay_chunks: Optional[int] = None
             if init_tissue_streams is not None and init_tissue_streams.ndim == 5:
                 replay_chunks = max(1, int(init_tissue_streams.shape[3]) - n_vis)
-            pack = self.hnet_router.chunk(h_byte, fixed_chunks=replay_chunks, valid_mask=valid_byte_mask)
+            fb_mask = self._build_structural_boundary_mask(input_ids, self.vocab_size)
+            pack = self.hnet_router.chunk(
+                h_byte, fixed_chunks=replay_chunks, valid_mask=valid_byte_mask, force_boundary_mask=fb_mask
+            )
             core_txt = pack.chunks
             hnet_ratio_loss = pack.ratio_loss
             comp_ratio = float(pack.compression_ratio.item())
@@ -1337,7 +1352,10 @@ class EvoOrganism(nn.Module):
         last_real_byte = (valid_byte_mask.long().sum(dim=1) - 1).clamp(min=0, max=seq_len - 1)
 
         if self.use_hnet:
-            pack = self.hnet_router.chunk(h_byte, fixed_chunks=fixed_chunks, valid_mask=valid_byte_mask)
+            fb_mask = self._build_structural_boundary_mask(input_ids, self.vocab_size)
+            pack = self.hnet_router.chunk(
+                h_byte, fixed_chunks=fixed_chunks, valid_mask=valid_byte_mask, force_boundary_mask=fb_mask
+            )
             last_real_chunk = pack.chunk_idx.gather(1, last_real_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=pack.chunks.shape[1] - 1)
             if self.nca_tissue is not None and self.nca_tissue.num_tissue_cells > 1 and not return_states:
                 raw_m0 = getattr(self.cells[0], "_orig_mod", self.cells[0])
@@ -1574,7 +1592,12 @@ class EvoOrganism(nn.Module):
 
         valid_byte_mask = (input_ids != 0)
         valid_byte_mask[:, 0] = True
-        pack = self.hnet_router.chunk(h_byte, valid_mask=valid_byte_mask) if self.use_hnet else None
+        fb_mask = self._build_structural_boundary_mask(input_ids, self.vocab_size)
+        pack = (
+            self.hnet_router.chunk(h_byte, valid_mask=valid_byte_mask, force_boundary_mask=fb_mask)
+            if self.use_hnet
+            else None
+        )
 
         # Exact Chunk-Cache Hit: appended 1 byte with NO new chunk boundary anywhere in batch!
         can_reuse_core = (
@@ -1878,7 +1901,8 @@ class EvoOrganism(nn.Module):
             h_byte = self._run_shell_blocks(self.prelude, base_txt + self.engram_ram(input_ids, base_txt), attn_mask=None)
             vm = (input_ids != 0)
             vm[:, 0] = True
-            pack = self.hnet_router.chunk(h_byte, valid_mask=vm) if self.use_hnet else None
+            fbm_kl = self._build_structural_boundary_mask(input_ids, self.vocab_size)
+            pack = self.hnet_router.chunk(h_byte, valid_mask=vm, force_boundary_mask=fbm_kl) if self.use_hnet else None
             core_txt = pack.chunks if pack is not None else h_byte
             m_len = core_txt.shape[1]
             x = torch.cat([vis_tokens, core_txt], dim=1)
@@ -1979,7 +2003,8 @@ class EvoOrganism(nn.Module):
                 h_byte = self._run_shell_blocks(self.prelude, base_txt + self.engram_ram(inp, base_txt), attn_mask=None)
                 vm = (inp != 0)
                 vm[:, 0] = True
-                pack = self.hnet_router.chunk(h_byte, valid_mask=vm)
+                fbm_gen = self._build_structural_boundary_mask(inp, self.vocab_size)
+                pack = self.hnet_router.chunk(h_byte, valid_mask=vm, force_boundary_mask=fbm_gen)
                 if (
                     cached_z_chunks is not None
                     and cached_len + 1 == len(ctx)

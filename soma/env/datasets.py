@@ -354,7 +354,8 @@ def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 35000) -> str:
     saved = 0
     everyday = 0
     scanned = 0
-    seen_users: set[str] = set()
+    seen_pairs: set[Tuple[str, str]] = set()
+    user_counts: Dict[str, int] = {}
 
     with out.open("w", encoding="utf-8") as fout:
         for row in ds:
@@ -367,8 +368,10 @@ def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 35000) -> str:
             if not isinstance(msgs, list) or len(msgs) < 2:
                 continue
 
-            # Extract clean consecutive (user, assistant) turns (all turns for everyday chat, first turn otherwise)
+            # Extract clean consecutive (user, assistant) turns preserving multi-turn anchors (ZERO orphan turns!)
             limit_turns = len(msgs) - 1 if is_everyday else min(len(msgs) - 1, 2)
+            prev_u, prev_a = "", ""
+            turn_num = 0
             for idx in range(limit_turns):
                 m_u, m_a = msgs[idx], msgs[idx + 1]
                 if not (isinstance(m_u, dict) and isinstance(m_a, dict)):
@@ -378,15 +381,31 @@ def _download_smoltalk_sft(data_dir: Path, max_pairs: int = 35000) -> str:
                 u = _clean_chat_text(m_u.get("content", ""))
                 a = _clean_chat_text(m_a.get("content", ""))
                 if not (2 <= len(u) <= 120 and 4 <= len(a) <= 220):
+                    prev_u, prev_a = "", ""
+                    turn_num += 1
                     continue
-                key = u.lower()
-                if key in seen_users:
+                if turn_num > 0 and not (prev_u and prev_a):
+                    turn_num += 1
                     continue
-                seen_users.add(key)
-                fout.write(json.dumps({"user": u, "assistant": a, "category": src}, ensure_ascii=True) + "\n")
+                u_key = u.lower()
+                pair_key = (u_key, a.lower())
+                max_u = 8 if len(u) <= 32 else 2
+                if pair_key in seen_pairs or user_counts.get(u_key, 0) >= max_u:
+                    prev_u, prev_a = u, a
+                    turn_num += 1
+                    continue
+                seen_pairs.add(pair_key)
+                user_counts[u_key] = user_counts.get(u_key, 0) + 1
+                rec: Dict[str, str] = {"user": u, "assistant": a, "category": src}
+                if prev_u and prev_a:
+                    rec["prev_user"] = prev_u[:80]
+                    rec["prev_assistant"] = prev_a[:110]
+                fout.write(json.dumps(rec, ensure_ascii=True) + "\n")
                 saved += 1
                 if is_everyday:
                     everyday += 1
+                prev_u, prev_a = u, a
+                turn_num += 1
                 if saved >= max_pairs:
                     break
     return f"OK ({saved:,} clean Smol-SmolTalk chat turns, everyday={everyday:,} -> {out.name})"
@@ -491,7 +510,8 @@ def _download_empathetic_sft(data_dir: Path, max_pairs: int = 12000) -> str:
         return "FAILED (could not load empathetic_dialogues from HuggingFace)"
 
     saved = 0
-    seen_users: set[str] = set()
+    seen_pairs: set[Tuple[str, str]] = set()
+    user_counts: Dict[str, int] = {}
     with out.open("w", encoding="utf-8") as fout:
         for row in ds:
             if saved >= max_pairs:
@@ -510,17 +530,31 @@ def _download_empathetic_sft(data_dir: Path, max_pairs: int = 12000) -> str:
             elif row.get("prompt") and row.get("utterance"):
                 pairs.append((str(row["prompt"]), str(row["utterance"])))
 
-            for raw_u, raw_a in pairs:
+            prev_u, prev_a = "", ""
+            for p_idx, (raw_u, raw_a) in enumerate(pairs):
                 u = _clean_chat_text(raw_u.replace("_comma_", ","))
                 a = _clean_chat_text(raw_a.replace("_comma_", ","))
                 if not (3 <= len(u) <= 130 and 4 <= len(a) <= 220):
+                    prev_u, prev_a = "", ""
                     continue
-                key = u.lower()
-                if key in seen_users:
+                # Never emit orphaned mid-dialogue turns without their preceding context!
+                if p_idx > 0 and not (prev_u and prev_a):
                     continue
-                seen_users.add(key)
-                fout.write(json.dumps({"user": u, "assistant": a, "category": f"empathy:{emotion}"}, ensure_ascii=True) + "\n")
+                u_key = u.lower()
+                pair_key = (u_key, a.lower())
+                max_u = 8 if len(u) <= 32 else 2
+                if pair_key in seen_pairs or user_counts.get(u_key, 0) >= max_u:
+                    prev_u, prev_a = u, a
+                    continue
+                seen_pairs.add(pair_key)
+                user_counts[u_key] = user_counts.get(u_key, 0) + 1
+                rec: Dict[str, str] = {"user": u, "assistant": a, "category": f"empathy:{emotion}"}
+                if prev_u and prev_a:
+                    rec["prev_user"] = prev_u[:80]
+                    rec["prev_assistant"] = prev_a[:110]
+                fout.write(json.dumps(rec, ensure_ascii=True) + "\n")
                 saved += 1
+                prev_u, prev_a = u, a
                 if saved >= max_pairs:
                     break
     return f"OK ({saved:,} warm human empathetic dialogue turns -> {out.name})"
@@ -567,7 +601,8 @@ def _download_daily_dialog_sft(data_dir: Path, max_pairs: int = 12000) -> str:
         return f"FAILED (could not load DailyDialog Parquet: {last_err[:120]})"
 
     saved = 0
-    seen_users: set[str] = set()
+    seen_pairs: set[Tuple[str, str]] = set()
+    user_counts: Dict[str, int] = {}
     with out.open("w", encoding="utf-8") as fout:
         for row in ds:
             if saved >= max_pairs:
@@ -575,19 +610,33 @@ def _download_daily_dialog_sft(data_dir: Path, max_pairs: int = 12000) -> str:
             turns = _parse_dialog_turns(row.get("dialog") or row.get("utterances") or row.get("utterance"))
             if len(turns) < 2:
                 continue
+            prev_u, prev_a = "", ""
             for idx in range(0, len(turns) - 1, 2):
                 raw_u = str(turns[idx]).replace(" ,", ",").replace(" .", ".").replace(" ?", "?").replace(" !", "!").replace(" '", "'")
                 raw_a = str(turns[idx + 1]).replace(" ,", ",").replace(" .", ".").replace(" ?", "?").replace(" !", "!").replace(" '", "'")
                 u = _clean_chat_text(raw_u)
                 a = _clean_chat_text(raw_a)
                 if not (2 <= len(u) <= 110 and 3 <= len(a) <= 180):
+                    prev_u, prev_a = "", ""
                     continue
-                key = u.lower()
-                if key in seen_users:
+                # Preserve natural turn continuity: mid-dialogue turns MUST carry their preceding context!
+                if idx > 0 and not (prev_u and prev_a):
                     continue
-                seen_users.add(key)
-                fout.write(json.dumps({"user": u, "assistant": a, "category": "daily_dialog"}, ensure_ascii=True) + "\n")
+                u_key = u.lower()
+                pair_key = (u_key, a.lower())
+                max_u = 8 if len(u) <= 32 else 2
+                if pair_key in seen_pairs or user_counts.get(u_key, 0) >= max_u:
+                    prev_u, prev_a = u, a
+                    continue
+                seen_pairs.add(pair_key)
+                user_counts[u_key] = user_counts.get(u_key, 0) + 1
+                rec: Dict[str, str] = {"user": u, "assistant": a, "category": "daily_dialog"}
+                if prev_u and prev_a:
+                    rec["prev_user"] = prev_u[:80]
+                    rec["prev_assistant"] = prev_a[:110]
+                fout.write(json.dumps(rec, ensure_ascii=True) + "\n")
                 saved += 1
+                prev_u, prev_a = u, a
                 if saved >= max_pairs:
                     break
     return f"OK ({saved:,} real human DailyDialog everyday turns -> {out.name})"
@@ -612,7 +661,8 @@ def _download_everyday_chat_sft(data_dir: Path, max_pairs: int = 5000) -> str:
         return "FAILED (could not load everyday-conversations-llama3.1-2k)"
 
     saved = 0
-    seen_users: set[str] = set()
+    seen_pairs: set[Tuple[str, str]] = set()
+    user_counts: Dict[str, int] = {}
     with out.open("w", encoding="utf-8") as fout:
         for row in ds:
             if saved >= max_pairs:
@@ -620,18 +670,36 @@ def _download_everyday_chat_sft(data_dir: Path, max_pairs: int = 5000) -> str:
             msgs = row.get("messages") or []
             if not isinstance(msgs, list) or len(msgs) < 2:
                 continue
+            prev_u, prev_a = "", ""
+            turn_num = 0
             for idx in range(len(msgs) - 1):
                 if msgs[idx].get("role") == "user" and msgs[idx + 1].get("role") == "assistant":
                     u = _clean_chat_text(msgs[idx].get("content", ""))
                     a = _clean_chat_text(msgs[idx + 1].get("content", ""))
                     if not (2 <= len(u) <= 120 and 4 <= len(a) <= 200):
+                        prev_u, prev_a = "", ""
+                        turn_num += 1
                         continue
-                    key = u.lower()
-                    if key in seen_users:
+                    if turn_num > 0 and not (prev_u and prev_a):
+                        turn_num += 1
                         continue
-                    seen_users.add(key)
-                    fout.write(json.dumps({"user": u, "assistant": a, "category": "everyday"}, ensure_ascii=True) + "\n")
+                    u_key = u.lower()
+                    pair_key = (u_key, a.lower())
+                    max_u = 8 if len(u) <= 32 else 2
+                    if pair_key in seen_pairs or user_counts.get(u_key, 0) >= max_u:
+                        prev_u, prev_a = u, a
+                        turn_num += 1
+                        continue
+                    seen_pairs.add(pair_key)
+                    user_counts[u_key] = user_counts.get(u_key, 0) + 1
+                    rec: Dict[str, str] = {"user": u, "assistant": a, "category": "everyday"}
+                    if prev_u and prev_a:
+                        rec["prev_user"] = prev_u[:80]
+                        rec["prev_assistant"] = prev_a[:110]
+                    fout.write(json.dumps(rec, ensure_ascii=True) + "\n")
                     saved += 1
+                    prev_u, prev_a = u, a
+                    turn_num += 1
                     if saved >= max_pairs:
                         break
     return f"OK ({saved:,} natural everyday-conversation turns -> {out.name})"
@@ -647,7 +715,8 @@ def _download_no_robots_sft(data_dir: Path, max_pairs: int = 6000) -> str:
     out = data_dir / "no_robots_chat.jsonl"
     ds = load_dataset("HuggingFaceH4/no_robots", split="train", streaming=True)
     saved = 0
-    seen_users: set[str] = set()
+    seen_pairs: set[Tuple[str, str]] = set()
+    user_counts: Dict[str, int] = {}
     with out.open("w", encoding="utf-8") as fout:
         for row in ds:
             if saved >= max_pairs:
@@ -655,19 +724,37 @@ def _download_no_robots_sft(data_dir: Path, max_pairs: int = 6000) -> str:
             msgs = row.get("messages") or []
             if not isinstance(msgs, list) or len(msgs) < 2:
                 continue
+            prev_u, prev_a = "", ""
+            turn_num = 0
             for idx in range(len(msgs) - 1):
                 if msgs[idx].get("role") == "user" and msgs[idx + 1].get("role") == "assistant":
                     u = _clean_chat_text(msgs[idx].get("content", ""))
                     a = _clean_chat_text(msgs[idx + 1].get("content", ""))
                     if not (3 <= len(u) <= 130 and 4 <= len(a) <= 220):
+                        prev_u, prev_a = "", ""
+                        turn_num += 1
                         continue
-                    key = u.lower()
-                    if key in seen_users:
+                    if turn_num > 0 and not (prev_u and prev_a):
+                        turn_num += 1
                         continue
-                    seen_users.add(key)
+                    u_key = u.lower()
+                    pair_key = (u_key, a.lower())
+                    max_u = 6 if len(u) <= 32 else 2
+                    if pair_key in seen_pairs or user_counts.get(u_key, 0) >= max_u:
+                        prev_u, prev_a = u, a
+                        turn_num += 1
+                        continue
+                    seen_pairs.add(pair_key)
+                    user_counts[u_key] = user_counts.get(u_key, 0) + 1
                     cat = str(row.get("category") or "no_robots").lower()[:24]
-                    fout.write(json.dumps({"user": u, "assistant": a, "category": cat}, ensure_ascii=True) + "\n")
+                    rec: Dict[str, str] = {"user": u, "assistant": a, "category": cat}
+                    if prev_u and prev_a:
+                        rec["prev_user"] = prev_u[:80]
+                        rec["prev_assistant"] = prev_a[:110]
+                    fout.write(json.dumps(rec, ensure_ascii=True) + "\n")
                     saved += 1
+                    prev_u, prev_a = u, a
+                    turn_num += 1
                     if saved >= max_pairs:
                         break
     return f"OK ({saved:,} human-written No-Robots chat turns -> {out.name})"
@@ -1729,6 +1816,7 @@ class RealDatasetHub:
         self.dna: List[DnaRecord] = []
         self.typo_curriculum_level: float = 0.35  # Adaptive [0..1] typo difficulty driven by cellular fitness
         self.curriculum_progress: float = 1.0     # Adaptive [0..1] Easy -> Hard difficulty schedule for Math & Code!
+        self.anneal_purity: float = 0.0           # WSD final-20% Annealing shift [0..1] toward crisp dialogue & grounding!
         self._load_all()
 
     def summary(self) -> Dict[str, int]:
@@ -2290,6 +2378,20 @@ class RealDatasetHub:
                 if p
             ] or self._explain_species
             self._verbal_reason_pool = [c for p in self._verbal_reason_species for c in p] or self._explain_chat_pool
+            # Data-Capacity-Matched Annealing Pool (MiniCPM/SmolLM2): concise high-clarity turns (<= 185 chars)
+            # matched to <=5M brain capacity for the final WSD decay phase!
+            self._anneal_clean_species = [
+                p
+                for p in (
+                    dd_clean,
+                    ev_clean,
+                    [c for c in self.no_robots_chat if len(c.user) <= 120 and len(c.assistant) <= 185],
+                    [c for c in self.smoltalk_chat if len(c.user) <= 120 and len(c.assistant) <= 185],
+                    [c for c in self.dolly_chat if len(c.user) <= 120 and len(c.assistant) <= 185],
+                    [c for c in self.empathetic_chat if len(c.user) <= 120 and len(c.assistant) <= 185],
+                )
+                if p
+            ] or self._casual_species
         has_chat = bool(self._primary_chat_pool or self._empathy_chat_pool)
         if not has_chat and not self.sciq and not self.squad_mem_chat:
             return None
@@ -2304,8 +2406,9 @@ class RealDatasetHub:
             ]
 
         lvl = max(0.0, min(1.0, float(getattr(self, "typo_curriculum_level", 0.30))))
-        # Gentle organic typo noise (4-6% default) so clean English dominates prompt attention!
-        typo_prob = 0.03 + 0.04 * lvl
+        anneal = max(0.0, min(1.0, float(getattr(self, "anneal_purity", 0.0))))
+        # Gentle organic typo noise (4-6% default, annealed down cleanly during WSD decay!)
+        typo_prob = (0.03 + 0.04 * lvl) * (1.0 - 0.75 * anneal)
         dark_retina = torch.zeros((3, self.image_size, self.image_size), dtype=torch.float32)
 
         def _pick_species(species_list: List[List[ChatRecord]]) -> ChatRecord:
@@ -2332,12 +2435,12 @@ class RealDatasetHub:
         def _make_chat_sample(rec_c, force_distractor: bool = False, force_typo: bool = False, tag_extra: str = "conversation"):
             base_think = self._build_organic_language_think(rec_c.user, rec_c.assistant)
             u_in, think_out = _maybe_mutate(rec_c.user, base_think, allow_typo=True, force_typo=force_typo)
-            if self._rom_drill_facts and (force_distractor or rng.random() < 0.03):
+            if self._rom_drill_facts and (force_distractor or rng.random() < (0.03 * (1.0 - 0.5 * anneal))):
                 # True biological selective attention: silently ignore irrelevant `<MEM>` (ZERO hardcoded boilerplate!)
                 _, distractor_fact = rng.choice(self._rom_drill_facts)
                 p_str = f"<MEM>ROM:{distractor_fact[:100]}</MEM><LANG>{u_in}|"
-            elif rec_c.prev_user and rec_c.prev_assistant and rng.random() < 0.75:
-                # GENUINE Coherent Multi-Turn Working Memory from UltraChat/OpenHermes matching `chat_session.py`!
+            elif rec_c.prev_user and rec_c.prev_assistant:
+                # ALWAYS preserve genuine multi-turn anchor when present (eliminates contextless orphan replies!)
                 prev_ctx = f"Prev: U:{rec_c.prev_user[:56]} | A:{rec_c.prev_assistant[:72]}"
                 p_str = f"<MEM>{prev_ctx}</MEM><LANG>{u_in}|"
             else:
@@ -2399,6 +2502,27 @@ class RealDatasetHub:
                 return _make_chat_sample(_pick_species(self._explain_species), tag_extra="verbal_reasoning")
 
         r = rng.random()
+        # WSD Mid-Training Annealing (MiniCPM / SmolLM2): in final 20% LR decay (`anneal > 0`),
+        # smoothly sharpen focus onto crisp Data-Capacity-Matched dialogues & SQuAD grounding!
+        if n_key == "" and anneal > 0.0 and has_chat and rng.random() < (0.55 * anneal):
+            if self.squad_mem_chat and rng.random() < 0.20:
+                rec_sq = rng.choice(self.squad_mem_chat)
+                p_str = f"<MEM>ROM:{rec_sq.mem_context[:140]}</MEM><LANG>{rec_sq.user}|"
+                return ScientificSample(
+                    epoch="language",
+                    prompt=p_str,
+                    thinking_trace="",
+                    target_expr=rec_sq.assistant,
+                    image=dark_retina.clone(),
+                    next_image=dark_retina.clone(),
+                    ood_x=[],
+                    ood_y=[],
+                    concept_tags=("language", "mem_grounding"),
+                    exact_label_target=rec_sq.assistant,
+                    source_dataset="SQuAD-MEM",
+                )
+            return _make_chat_sample(_pick_species(self._anneal_clean_species), tag_extra="anneal_clean")
+
         # 75% Pure Real Human Conversation, Multi-Turn & Stratified Instruction/Explanation SFT (0 copy-cheat!)
         if (n_key == "" and has_chat and ((not self.sciq and not self.squad_mem_chat) or r < 0.75)):
             sub = rng.random()

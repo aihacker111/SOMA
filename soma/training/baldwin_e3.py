@@ -850,6 +850,7 @@ def run_be3_tissue_adaptation(
             out = organism(imgs_d, inps_d, loops=loops, forced_cell_idx=None, prompt_lens=plens_d)
         r_seq = float(_batch_sequence_nll_per_candidate(out.logits, tgts_d, 1, int(inps_d.shape[0])).item())
         fp_r = float(getattr(out, "fixed_point_residual", 0.0))
+        t_div = float(out.tissue_div_loss.item()) if getattr(out, "tissue_div_loss", None) is not None else 0.0
         pref_bonus = 0.0
         if p_batch is not None:
             p_img, w_inp, w_tgt, p_len, l_inp, l_tgt = p_batch
@@ -859,7 +860,7 @@ def run_be3_tissue_adaptation(
             rw = float(_batch_sequence_nll_per_candidate(ow.logits, w_tgt.to(dev), 1, int(w_inp.shape[0])).item())
             rl = float(_batch_sequence_nll_per_candidate(ol.logits, l_tgt.to(dev), 1, int(l_inp.shape[0])).item())
             pref_bonus = 0.50 * max(-3.0, min(3.0, rw - rl))
-        return r_seq + pref_bonus - 0.15 * min(fp_r, 3.0), fp_r
+        return r_seq + pref_bonus - 0.15 * min(fp_r, 3.0) - 0.08 * min(t_div, 5.0), fp_r
 
     for st_i in range(eff_steps):
         tb = universe.sample_batch(

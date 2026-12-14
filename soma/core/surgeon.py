@@ -84,10 +84,18 @@ def _root_niche(specialty: str) -> str:
 
 
 def measure_dormant_swiglu_ratio(organism: nn.Module, threshold_quantile: float = 0.12) -> float:
-    """Estimate fraction of low-magnitude dormant SwiGLU channels across all cells."""
+    """Estimate fraction of low-magnitude dormant SwiGLU channels across all cells & NCA tissue daughters."""
     dormant = 0
     total = 0
     with torch.no_grad():
+        tissue = getattr(organism, "nca_tissue", None)
+        if tissue is not None and tissue.num_tissue_cells > 1 and tissue.d_w_down.shape[0] > 0:
+            for d_i in range(tissue.d_w_down.shape[0]):
+                w_dn = tissue.d_w_down.data[d_i]  # (H, D)
+                ch_norms = w_dn.norm(dim=1)
+                mean_norm = ch_norms.mean().clamp(min=1e-6)
+                dormant += int((ch_norms < (mean_norm * 0.65)).sum().item())
+                total += int(ch_norms.numel())
         for cell in organism.cells:  # type: ignore[attr-defined]
             for blk in cell.blocks:
                 w_down = blk.ffn.w_down.weight

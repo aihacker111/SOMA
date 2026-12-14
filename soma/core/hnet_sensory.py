@@ -66,6 +66,9 @@ class HNetByteRouter(nn.Module):
 
         self.dechunk_norm = RMSNorm(d_model)
         self.dechunk_gate = nn.Parameter(torch.full((d_model,), 0.35))
+        # Strictly-causal previous-chunk interior-byte preservation gate (+d_model params):
+        # Fuses completed chunk (c-1)'s byte mean into opening boundary of chunk c (0.0 future leakage!)
+        self.prev_pool_gate = nn.Parameter(torch.full((d_model,), 0.25))
 
     def chunk(
         self,
@@ -73,6 +76,7 @@ class HNetByteRouter(nn.Module):
         max_chunks_cap: Optional[int] = None,
         fixed_chunks: Optional[int] = None,
         valid_mask: Optional[torch.Tensor] = None,
+        force_boundary_mask: Optional[torch.Tensor] = None,
     ) -> ChunkingPack:
         """
         Compress strictly-causal byte features `h_byte: (B, T, D)` into dynamic semantic chunks `(B, M, D)`.
@@ -119,17 +123,27 @@ class HNetByteRouter(nn.Module):
         thresh = self.bound_thresh.float().clamp(0.05, 0.85)
         p_rest = torch.sigmoid(scale * (dissim - thresh)).clamp(1e-4, 1.0 - 1e-4)
         p_first = torch.ones(bsz, 1, device=device, dtype=torch.float32)
-        p_bound = torch.cat([p_first, p_rest], dim=1)                       # (B, T)
+        p_bound_raw = torch.cat([p_first, p_rest], dim=1)                   # (B, T)
 
-        b_hard = ((p_bound >= 0.5) & vm).float()
+        if force_boundary_mask is not None:
+            fbm = force_boundary_mask.to(device=device, dtype=torch.bool) & vm
+        else:
+            fbm = torch.zeros_like(vm)
+
+        # Structural boundaries (biological control tags / turn delimiter) cleanly open new chunks
+        # without distorting H-Net's learned content compression ratio!
+        p_bound = torch.where(fbm, torch.ones_like(p_bound_raw), p_bound_raw)
+        b_hard = (((p_bound_raw >= 0.5) | fbm) & vm).float()
         b_hard[:, 0] = 1.0
 
-        # Exact Hwang et al. (2025) H-Net Ratio Loss over REAL non-PAD bytes ONLY!
+        # Exact Hwang et al. (2025) H-Net Ratio Loss over non-forced REAL content bytes ONLY!
         n_r = self.target_ratio
         target_rate = 1.0 / max(n_r, 1.5)
-        denom_rest = vm_rest_f.sum().clamp(min=1.0)
-        f_frac = ((b_hard[:, 1:] * vm_rest_f).sum() / denom_rest).detach()
-        g_prob = (p_bound[:, 1:] * vm_rest_f).sum() / denom_rest
+        content_rest_f = (vm[:, 1:] & (~fbm[:, 1:])).float()
+        use_rest_f = torch.where(content_rest_f.sum() >= 1.0, content_rest_f, vm_rest_f)
+        denom_rest = use_rest_f.sum().clamp(min=1.0)
+        f_frac = ((b_hard[:, 1:] * use_rest_f).sum() / denom_rest).detach()
+        g_prob = (p_bound_raw[:, 1:] * use_rest_f).sum() / denom_rest
         ratio_loss = (n_r / max(n_r - 1.0, 1e-4)) * ((n_r - 1.0) * f_frac * g_prob + (1.0 - f_frac) * (1.0 - g_prob))
         ratio_loss = ratio_loss + 0.5 * (g_prob - target_rate).pow(2)
 
@@ -172,6 +186,23 @@ class HNetByteRouter(nn.Module):
 
         pos_m = torch.arange(m_max, device=device).unsqueeze(0)
         chunk_mask = pos_m < counts.clamp(max=m_max).unsqueeze(1)           # (B, M_max)
+
+        # Strictly-Causal Interior-Byte Preservation (v3.3.4):
+        # Every chunk c >= 1 fuses its opening byte h_byte[t_c] with the causal mean of ALL bytes
+        # inside the just-completed previous chunk (c - 1). Because every byte in chunk (c - 1) has
+        # index strictly < t_c, this guarantees MATHEMATICALLY ZERO future-byte leakage, preserves
+        # short prompts like "<LANG>hi|" inside the 24-loop NCA core, AND keeps cached decoding exact!
+        if m_max > 1:
+            vm_d = vm.to(dtype).unsqueeze(-1)
+            chunk_sum = torch.zeros(bsz, m_max, dim, device=device, dtype=dtype)
+            chunk_sum.scatter_add_(1, idx_exp, h_byte * vm_d)
+            chunk_cnt = torch.zeros(bsz, m_max, device=device, dtype=torch.float32)
+            chunk_cnt.scatter_add_(1, raw_chunk_idx, vm_f)
+            chunk_mean = chunk_sum / chunk_cnt.clamp(min=1.0).unsqueeze(-1).to(dtype)
+            prev_mean = torch.zeros_like(chunks)
+            prev_mean[:, 1:, :] = chunk_mean[:, :-1, :]
+            pg = torch.tanh(self.prev_pool_gate).to(dtype).view(1, 1, dim)
+            chunks = chunks + pg * prev_mean * chunk_mask.to(dtype).unsqueeze(-1)
 
         # True compression ratio: real non-PAD bytes divided by real chunks (never inflated by trailing <PAD>!)
         valid_lens = vm_f.sum(dim=1).clamp(min=1.0)

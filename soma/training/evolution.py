@@ -315,41 +315,66 @@ class CellularEvolutionEngine:
             self.optimizer = self._build_optimizer(lr_mult=lr_mult)
 
     def _apply_cosine_lr(self, step_in_epoch: int, total_steps: int) -> None:
+        """WSD (Warmup -> Stable -> Decay) LR schedule (MiniCPM / SmolLM2):
+        5% linear warmup -> 75% stable peak LR (lets NCA budding & specialization mature!) -> 20% sharp cosine decay."""
         # Expire any temporary non-root mother cell protections cleanly without dropping momentum!
         had_expired = any(self.global_step >= until for until in self.protected_until.values())
         if had_expired:
             self._sync_optimizer_preserve_state(lr_mult=1.0)
         tot = max(total_steps, 1)
-        # Smooth 5% linear LR warmup (prevents cold AdamW/Muon buffers from shocking pretrained English weights!)
         warmup = min(300, max(10, int(0.05 * tot))) if tot >= 40 else 0
+        stable_end = max(warmup, int(0.80 * tot)) if tot >= 40 else warmup
         if warmup > 0 and step_in_epoch <= warmup:
             mult = 0.05 + 0.95 * (float(step_in_epoch) / float(warmup))
+        elif step_in_epoch <= stable_end:
+            mult = 1.0
         else:
-            decay_steps = max(1, tot - warmup)
-            progress = min(1.0, max(0.0, float(step_in_epoch - warmup) / float(decay_steps)))
-            mult = 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * progress))
+            decay_steps = max(1, tot - stable_end)
+            progress = min(1.0, max(0.0, float(step_in_epoch - stable_end) / float(decay_steps)))
+            mult = 0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * progress))
         set_hybrid_muon_lr(self.optimizer, self.base_lr * mult)
 
+    def _reset_listener_optimizer_state(self) -> None:
+        """Clear stale AdamW/Muon momentum on `fsq_bus.listen_*` right after Cultural Iterated Learning Bottleneck."""
+        bus = getattr(self.organism, "fsq_bus", None)
+        if bus is None:
+            return
+        for mod_name in ("listen_down", "listen_conv", "listen_attn", "listen_out"):
+            mod = getattr(bus, mod_name, None)
+            if mod is not None:
+                for p in mod.parameters():
+                    self.optimizer.state.pop(p, None)
+
+    @staticmethod
+    def _sample_balanced_ce(
+        logits: torch.Tensor,
+        target_ids: torch.Tensor,
+        label_smoothing: float = 0.0,
+    ) -> torch.Tensor:
+        """Sample-Balanced Byte NLL (+0 params): gives EVERY turn in the batch equal gradient weight
+        regardless of byte length so 250-byte essays never drown 15-byte greetings/short QA by 10x!"""
+        bsz, seq_t, vocab = logits.shape
+        tok_ce = F.cross_entropy(
+            logits.reshape(-1, vocab),
+            target_ids.reshape(-1),
+            ignore_index=-100,
+            label_smoothing=label_smoothing,
+            reduction="none",
+        ).view(bsz, seq_t)
+        valid = (target_ids != -100).to(tok_ce.dtype)
+        per_sample_cnt = valid.sum(dim=1)
+        has_valid = per_sample_cnt > 0.5
+        if not bool(has_valid.any().item()):
+            return tok_ce.sum() * 0.0
+        per_sample_nll = (tok_ce * valid).sum(dim=1) / per_sample_cnt.clamp(min=1.0)
+        return per_sample_nll[has_valid].mean()
+
     def _compute_losses(self, out, target_ids: torch.Tensor, label_smoothing: float = 0.0) -> Dict[str, torch.Tensor]:
-        lm_loss = F.cross_entropy(
-            out.logits.reshape(-1, out.logits.size(-1)),
-            target_ids.reshape(-1),
-            ignore_index=-100,
-            label_smoothing=label_smoothing,
-        )
-        mid_lm_loss = F.cross_entropy(
-            out.mid_logits.reshape(-1, out.mid_logits.size(-1)),
-            target_ids.reshape(-1),
-            ignore_index=-100,
-            label_smoothing=label_smoothing,
-        )
+        lm_loss = self._sample_balanced_ce(out.logits, target_ids, label_smoothing=label_smoothing)
+        mid_lm_loss = self._sample_balanced_ce(out.mid_logits, target_ids, label_smoothing=label_smoothing)
         # MTP 2-Step Lookahead Loss: predicts target_ids[:, 1:] from mtp_logits[:, :-1]
         if getattr(out, "mtp_logits", None) is not None and target_ids.shape[1] > 1:
-            mtp_loss = F.cross_entropy(
-                out.mtp_logits[:, :-1, :].reshape(-1, out.mtp_logits.size(-1)),
-                target_ids[:, 1:].reshape(-1),
-                ignore_index=-100,
-            )
+            mtp_loss = self._sample_balanced_ce(out.mtp_logits[:, :-1, :], target_ids[:, 1:])
         else:
             mtp_loss = torch.zeros_like(lm_loss)
 
@@ -429,9 +454,9 @@ class CellularEvolutionEngine:
             + 0.15 * hnet_ratio
             + 0.04 * niche_div
             + 0.03 * social_emp
-            + 0.06 * mem_emp
+            + 0.16 * mem_emp
             + 0.04 * eq_res
-            + 0.04 * tissue_div
+            + 0.10 * tissue_div
         )
         return {
             "total": total,
@@ -633,6 +658,82 @@ class CellularEvolutionEngine:
             losses = self._compute_losses(out, target_ids, label_smoothing=lm_smooth)
             total_loss = losses["total"]
 
+            # In-Batch Context-Contrastive Margin Loss (+0 params, 0% hardcoding!):
+            # Every 4 awake language steps, pairs Prompt_i with mismatched Response_{(i+1)%K} on a compact slice (<=6)
+            # and directly optimizes log P(Y_i | X_i) - log P(Y_j | X_i) >= 0.35 nats/byte -> kills generic off-topic replies!
+            if (
+                replay_b is None
+                and epoch == "language"
+                and int(input_ids.shape[0]) >= 4
+                and (self.global_step % 4 == 0)
+            ):
+                k_c = min(int(input_ids.shape[0]), 6)
+                pad_id_c = int(self.tokenizer.PAD_ID)
+                max_l_c = int(self.organism.max_seq_len)
+                neg_inps: List[List[int]] = []
+                neg_tgts: List[List[int]] = []
+                neg_plens: List[int] = []
+                pos_keep_idx: List[int] = []
+                for ci in range(k_c):
+                    cj = (ci + 1) % k_c
+                    pi_len = max(1, min(int(prompt_lens[ci].item()), int(input_ids.shape[1])))
+                    p_toks_i = [t for t in input_ids[ci, :pi_len].tolist() if t != pad_id_c]
+                    r_toks_j = [t for t in target_ids[cj].tolist() if t != -100 and t != pad_id_c]
+                    if len(p_toks_i) < 2 or len(r_toks_j) < 2:
+                        continue
+                    neg_full = (p_toks_i + r_toks_j)[:max_l_c]
+                    if len(neg_full) <= len(p_toks_i) + 1:
+                        continue
+                    neg_inps.append(neg_full[:-1])
+                    neg_tgts.append([-100] * (len(p_toks_i) - 1) + neg_full[len(p_toks_i) :])
+                    neg_plens.append(len(p_toks_i))
+                    pos_keep_idx.append(ci)
+                if len(neg_inps) >= 2:
+                    n_max_l = max(len(x) for x in neg_inps)
+                    neg_inp_t = torch.tensor(
+                        [x + [pad_id_c] * (n_max_l - len(x)) for x in neg_inps],
+                        dtype=torch.long,
+                        device=self.runtime.device,
+                    )
+                    neg_tgt_t = torch.tensor(
+                        [y + [-100] * (n_max_l - len(y)) for y in neg_tgts],
+                        dtype=torch.long,
+                        device=self.runtime.device,
+                    )
+                    neg_pl_t = torch.tensor(neg_plens, dtype=torch.long, device=self.runtime.device)
+                    idx_t = torch.tensor(pos_keep_idx, dtype=torch.long, device=self.runtime.device)
+                    # Matched per-sample NLL (already computed in `out.logits` -> zero extra forward!)
+                    pos_logits_sub = out.logits.index_select(0, idx_t)
+                    pos_tgt_sub = target_ids.index_select(0, idx_t)
+                    pos_tok_ce = F.cross_entropy(
+                        pos_logits_sub.reshape(-1, pos_logits_sub.size(-1)),
+                        pos_tgt_sub.reshape(-1),
+                        ignore_index=-100,
+                        reduction="none",
+                    ).view(pos_logits_sub.shape[0], pos_logits_sub.shape[1])
+                    pos_v = (pos_tgt_sub != -100).to(pos_tok_ce.dtype)
+                    pos_nll = (pos_tok_ce * pos_v).sum(dim=1) / pos_v.sum(dim=1).clamp(min=1.0)
+
+                    # Mismatched per-sample NLL on compact slice (<= 6 samples)
+                    neg_out = self.organism(
+                        images.index_select(0, idx_t),
+                        neg_inp_t,
+                        loops=step_loops,
+                        prompt_lens=neg_pl_t,
+                        asymmetric_colony=False,
+                    )
+                    neg_tok_ce = F.cross_entropy(
+                        neg_out.logits.reshape(-1, neg_out.logits.size(-1)),
+                        neg_tgt_t.reshape(-1),
+                        ignore_index=-100,
+                        reduction="none",
+                    ).view(neg_out.logits.shape[0], neg_out.logits.shape[1])
+                    neg_v = (neg_tgt_t != -100).to(neg_tok_ce.dtype)
+                    neg_nll = (neg_tok_ce * neg_v).sum(dim=1) / neg_v.sum(dim=1).clamp(min=1.0)
+                    # Margin: mismatched NLL MUST exceed matched NLL by >= 0.35 nats/byte!
+                    ctx_contrast = F.relu(0.35 - (neg_nll - pos_nll)).mean()
+                    total_loss = total_loss + 0.18 * ctx_contrast
+
             # Biological Synaptic Consolidation (Elastic Homeostatic Anchor on pretrained Mother Cell 0 trunk):
             # Preserves Stage-1 English fluency directionally while allowing Attention to adapt cleanly to SFT prompts!
             if self._synaptic_anchor:
@@ -831,6 +932,7 @@ class CellularEvolutionEngine:
             and hasattr(self.organism.fsq_bus, "apply_iterated_learning_bottleneck")
         ):
             c_gen = self.organism.fsq_bus.apply_iterated_learning_bottleneck(reset_frac=0.50)
+            self._reset_listener_optimizer_state()
             if getattr(sys.stdout, "isatty", lambda: False)():
                 sys.stdout.write("\r\033[K")
             print(f"  >>> [Iterated Learning] Cultural Generation #{c_gen} born (50% Listener renewal -> sharpens compositionality!)", flush=True)
@@ -1509,6 +1611,8 @@ class CellularEvolutionEngine:
 
         def _run_adapt_steps(n_steps: int = 3) -> None:
             s_params = list(self.organism.cells.parameters()) + list(self.organism.router.parameters())
+            if getattr(self.organism, "nca_tissue", None) is not None:
+                s_params.extend(list(self.organism.nca_tissue.parameters()))
             s_opt = torch.optim.AdamW(s_params, lr=self.base_lr, weight_decay=1e-4)
             self.organism.train()
             for _ in range(n_steps):
@@ -1616,10 +1720,9 @@ class CellularEvolutionEngine:
         """
         if steps <= 0:
             return {"updates": 0, "mean_reward": 0.0, "pass_rate": 0.0, "mean_kl": 0.0}
-        if epoch in {"language", "voice"}:
+        if epoch == "voice":
             print(
-                f"  [Darwinian GRPO | {epoch.upper()}] Skipped on open-ended {epoch} to prevent reward hacking "
-                f"(SFT + Sleep STaR Replay keeps language fluent; RLVR runs on verifiable domains).",
+                "  [Darwinian GRPO | VOICE] Skipped on continuous acoustic waveforms (differentiable STFT trains voice directly).",
                 flush=True,
             )
             return {"updates": 0, "mean_reward": 0.0, "pass_rate": 0.0, "mean_kl": 0.0}
@@ -1636,12 +1739,25 @@ class CellularEvolutionEngine:
         for p in ref_org.parameters():
             p.requires_grad_(False)
 
-        # RLVR uses a gentle differential LR (~4% of SFT LR for specialist cells, 0.15x slower on Cell 0 & shared
-        # weights!) + KL beta=0.10 so Math/Code RLVR sharpens specialist cells WITHOUT ever corrupting English/Broca!
+        # RLVR / RLPR uses a gentle differential LR (~4% of SFT LR for specialist daughters/NCA tissue, 0.15x slower
+        # on Mother Cell 0 & shared shell!) + KL anchor so RL sharpens reasoning WITHOUT corrupting English fluency!
         grpo_lr = self.base_lr * 0.04
-        if self.organism.num_cells > 1:
-            fast_params: List[nn.Parameter] = []
-            slow_params: List[nn.Parameter] = []
+        tissue_g = getattr(self.organism, "nca_tissue", None)
+        has_nca_spec = tissue_g is not None and tissue_g.num_tissue_cells > 1
+        if has_nca_spec:
+            fast_params = [p for p in tissue_g.parameters() if p.requires_grad]
+            fast_ids = {id(p) for p in fast_params}
+            slow_params = [p for p in self.organism.parameters() if p.requires_grad and id(p) not in fast_ids]
+            grpo_opt = torch.optim.AdamW(
+                [
+                    {"params": fast_params, "lr": grpo_lr},
+                    {"params": slow_params, "lr": grpo_lr * 0.15},
+                ],
+                weight_decay=1e-4,
+            )
+        elif self.organism.num_cells > 1:
+            fast_params = []
+            slow_params = []
             prot = set(self.protected_cells) | {0}
             cell_param_ids: set[int] = set()
             for idx, cell in enumerate(self.organism.cells):
@@ -1672,15 +1788,18 @@ class CellularEvolutionEngine:
         eos_id = self.tokenizer.EOS_ID
         eff_group = max(2, min(int(group_size), 12))
         eff_loops = loops if loops is not None else self.organism.default_loops
+        is_rlpr_lang = epoch == "language"
+        eff_kl_beta = max(float(kl_beta), 0.12) if is_rlpr_lang else float(kl_beta)
         eff_max_new = (
             int(max_new_tokens)
             if max_new_tokens is not None
-            else (192 if int(getattr(self.organism, "vocab_size", 280)) == BYTE_VOCAB_SIZE else 128)
+            else (128 if is_rlpr_lang else (192 if int(getattr(self.organism, "vocab_size", 280)) == BYTE_VOCAB_SIZE else 128))
         )
 
+        mode_tag = "RLPR/VeriFree" if is_rlpr_lang else "RLVR"
         print(
-            f"  [Darwinian GRPO | {epoch.upper()}] Starting {steps} RLVR steps "
-            f"(group={eff_group}, loops={eff_loops}, max_new={eff_max_new}, kl_beta={kl_beta:.2f})...",
+            f"  [Darwinian GRPO | {epoch.upper()} | {mode_tag}] Starting {steps} steps "
+            f"(group={eff_group}, loops={eff_loops}, max_new={eff_max_new}, kl_beta={eff_kl_beta:.2f})...",
             flush=True,
         )
         grpo_bar = _LiveProgressBar(
@@ -1691,10 +1810,29 @@ class CellularEvolutionEngine:
             log_every_non_tty=max(1, min(20, steps // 10 if steps >= 10 else 1)),
         )
 
+        @torch.no_grad()
+        def _ref_prelude_vec(text: str) -> torch.Tensor:
+            t_ids = [t for t in self.tokenizer.encode(text[:120], max_len=120, add_bos=False, add_eos=False) if t != pad_id]
+            if not t_ids:
+                return torch.zeros(ref_org.d_model, device=self.runtime.device, dtype=torch.float32)
+            id_t = torch.tensor([t_ids], dtype=torch.long, device=self.runtime.device)
+            base_e = ref_org.token_emb(id_t)
+            h_e = ref_org._run_shell_blocks(ref_org.prelude, base_e + ref_org.engram_ram(id_t, base_e), attn_mask=None)
+            return F.normalize(h_e.float().mean(dim=1).squeeze(0), dim=-1)
+
+        def _uniq_4gram_ratio(text: str) -> float:
+            s = text.strip().lower()
+            if len(s) < 6:
+                return 1.0 if s else 0.0
+            grams = [s[i : i + 4] for i in range(len(s) - 3)]
+            return max(0.20, len(set(grams)) / float(max(len(grams), 1)))
+
+        empty_lang_prompt = self._encode_prompt_with_latent("<LANG>|", max_len=16) if is_rlpr_lang else []
+
         for grpo_step in range(1, steps + 1):
             sample = self.universe.sample_one(epoch, self.rng)
             p_ids = self._encode_prompt_with_latent(sample.prompt, max_len=self.organism.max_seq_len - 16)
-            if not p_ids:
+            if not p_ids or (is_rlpr_lang and not str(sample.target_expr or "").strip()):
                 grpo_bar.update(
                     grpo_step,
                     info=f"upd={updates} | rew={total_rew / max(total_rollouts, 1):.3f} | pass={100.0 * total_pass / max(total_rollouts, 1):4.1f}%",
@@ -1716,66 +1854,170 @@ class CellularEvolutionEngine:
                 max_new_tokens=eff_max_new,
                 loops=loops,
             )
-            for gen in gens:
-                vr = verify_in_sandbox(
-                    str(gen["answer"]),
-                    sample,
-                    use_native_lean=self.use_native_lean,
-                    thinking_text=str(gen["thinking"]),
-                )
-                has_fmt = bool(str(gen["thinking"]).strip() and str(gen["answer"]).strip())
-                proc = evaluate_process_steps(str(gen["thinking"]), str(gen["answer"]), epoch=epoch)
-                tool_emp = VariationalEmpowermentOrgan.tool_empowerment_score(
-                    str(gen["thinking"]), str(gen["answer"]), vr.note, vr.passed, epoch=epoch
-                )
-                group_max_tool_emp = max(group_max_tool_emp, tool_emp)
-                # Bounded Dopamine TD Process Reward + LP bonus strictly <= 0.30 (NEVER overrides a real 1.0 pass!)
-                intrinsic_bonus = min(0.30, 0.70 * float(proc["process_reward"]) + 0.05 * lp_norm) if (not vr.passed) else 0.0
-                rew = float(vr.mdl_score) + (0.04 if has_fmt else 0.0) + intrinsic_bonus
-                if float(vr.mdl_score) > group_max_score:
-                    group_max_score = float(vr.mdl_score)
-                pass_labels.append(1.0 if vr.passed else 0.0)
-                if vr.passed:
-                    rew += 0.50
-                    total_pass += 1
-                    group_passed += 1
-                    src_cell = int(gen["active_cells"][0]) if gen["active_cells"] else 0  # type: ignore[index]
-                    self.hippocampus.add_verified_thought(
-                        epoch=epoch,
-                        source_cell=src_cell,
-                        prompt=sample.prompt,
-                        thinking_trace=str(gen["thinking"]),
-                        answer=str(gen["answer"]),
-                        fsq_symbols=gen["fsq_symbols"],  # type: ignore[arg-type]
-                        jepa_vec=gen["jepa_vec"],  # type: ignore[arg-type]
-                        concept_tags=sample.concept_tags,
-                        image=sample.image,
-                        next_image=sample.next_image,
+
+            if is_rlpr_lang:
+                # Rule-Free RLPR / VeriFree Language GRPO (Yu et al., 2025; Zhou et al., 2025):
+                #   1. If `<THINK>` emitted: exact reference likelihood gain log P_ref(Y* | X, THINK) - log P_ref(Y* | X)
+                #   2. Bidirectional Prompt-Response PMI: log P_ref(Y_g | X) - log P_ref(Y_g | <LANG>|) (kills off-topic!)
+                #   3. Organism's own Prelude semantic cosine alignment with gold human answer Y* (0 external models/rules!)
+                gold_text = str(sample.target_expr).strip()
+                gold_ans_ids = [
+                    t for t in self.tokenizer.encode(f"<ANS>{gold_text}</ANS>", max_len=96, add_bos=False, add_eos=True)
+                    if t != pad_id
+                ]
+                g_ids_list = [list(g.get("gen_ids") or []) for g in gens]
+                cond_seqs = [(p_ids + gi + [eos_id])[: self.organism.max_seq_len] for gi in g_ids_list]
+                uncond_seqs = [(empty_lang_prompt + gi + [eos_id])[: self.organism.max_seq_len] for gi in g_ids_list]
+                rollout_seqs = cond_seqs
+
+                with torch.no_grad():
+                    gold_vec = _ref_prelude_vec(gold_text)
+                    img_1 = sample.image.unsqueeze(0).to(self.runtime.device)
+                    # Batched conditioned & unconditioned reference log-probs for exact PMI
+                    c_max = max(len(s) for s in cond_seqs)
+                    u_max = max(len(s) for s in uncond_seqs)
+                    imgs_g = sample.image.unsqueeze(0).expand(len(gens), -1, -1, -1).to(self.runtime.device)
+                    with autocast_context(self.runtime):
+                        if c_max > len(p_ids) + 1:
+                            c_t = torch.tensor([s + [pad_id] * (c_max - len(s)) for s in cond_seqs], dtype=torch.long, device=self.runtime.device)
+                            lp_cond_b, _ = ref_org.compute_response_log_probs(
+                                imgs_g, c_t, torch.full((len(gens),), len(p_ids), dtype=torch.long, device=self.runtime.device),
+                                pad_id=pad_id, loops=loops,
+                            )
+                        else:
+                            lp_cond_b = torch.full((len(gens),), -4.0, device=self.runtime.device)
+                        if u_max > len(empty_lang_prompt) + 1:
+                            u_t = torch.tensor([s + [pad_id] * (u_max - len(s)) for s in uncond_seqs], dtype=torch.long, device=self.runtime.device)
+                            lp_uncond_b, _ = ref_org.compute_response_log_probs(
+                                imgs_g, u_t, torch.full((len(gens),), len(empty_lang_prompt), dtype=torch.long, device=self.runtime.device),
+                                pad_id=pad_id, loops=loops,
+                            )
+                        else:
+                            lp_uncond_b = torch.full((len(gens),), -4.0, device=self.runtime.device)
+
+                    # Compute zero-thinking baseline log P_ref(Y* | X) only if any rollout generated `<THINK>`
+                    lp_base_gold: Optional[float] = None
+                    if any(len(str(g.get("thinking", "")).strip()) >= 3 for g in gens) and len(p_ids) + len(gold_ans_ids) <= self.organism.max_seq_len:
+                        base_seq_g = (p_ids + gold_ans_ids)[: self.organism.max_seq_len]
+                        if len(base_seq_g) > len(p_ids) + 1:
+                            with autocast_context(self.runtime):
+                                lp_b_t, _ = ref_org.compute_response_log_probs(
+                                    img_1,
+                                    torch.tensor([base_seq_g], dtype=torch.long, device=self.runtime.device),
+                                    torch.tensor([len(p_ids)], dtype=torch.long, device=self.runtime.device),
+                                    pad_id=pad_id,
+                                    loops=loops,
+                                )
+                            lp_base_gold = float(lp_b_t[0].item())
+
+                    for idx_g, gen in enumerate(gens):
+                        think_g = str(gen.get("thinking", "")).strip()
+                        ans_g = str(gen.get("answer", "")).strip()
+                        lp_c_val = float(lp_cond_b[idx_g].item())
+                        lp_u_val = float(lp_uncond_b[idx_g].item())
+                        pmi_g = max(-2.0, min(2.0, lp_c_val - lp_u_val))
+                        uniq_g = _uniq_4gram_ratio(ans_g)
+                        sim_g = float((_ref_prelude_vec(ans_g) * gold_vec).sum().item()) if ans_g else -0.5
+
+                        if len(think_g) >= 3 and lp_base_gold is not None:
+                            th_ids = [
+                                t for t in self.tokenizer.encode(f"<THINK>{think_g}</THINK>", max_len=80, add_bos=False, add_eos=False)
+                                if t != pad_id
+                            ]
+                            c_gold = (p_ids + th_ids + gold_ans_ids)[: self.organism.max_seq_len]
+                            th_start = len(p_ids) + len(th_ids)
+                            if len(c_gold) > th_start + 1:
+                                with autocast_context(self.runtime):
+                                    lp_cg_t, _ = ref_org.compute_response_log_probs(
+                                        img_1,
+                                        torch.tensor([c_gold], dtype=torch.long, device=self.runtime.device),
+                                        torch.tensor([th_start], dtype=torch.long, device=self.runtime.device),
+                                        pad_id=pad_id,
+                                        loops=loops,
+                                    )
+                                think_gain = max(-2.0, min(2.0, float(lp_cg_t[0].item()) - lp_base_gold))
+                            else:
+                                think_gain = 0.0
+                            raw_r = 0.55 * think_gain + 0.30 * pmi_g + 0.35 * sim_g
+                        elif ans_g:
+                            raw_r = 0.50 * pmi_g + 0.45 * sim_g + 0.12 * max(-3.0, lp_c_val)
+                        else:
+                            raw_r = -1.0
+
+                        rew = float(raw_r * uniq_g) if raw_r > 0.0 else float(raw_r / max(uniq_g, 0.35))
+                        passed_g = bool(ans_g and (pmi_g > 0.05) and (sim_g > 0.30) and (uniq_g >= 0.70))
+                        pass_labels.append(1.0 if passed_g else 0.0)
+                        if passed_g:
+                            total_pass += 1
+                            group_passed += 1
+                        if rew > group_max_score:
+                            group_max_score = rew
+                        rewards.append(rew)
+                        total_rew += rew
+                        total_rollouts += 1
+
+                has_verifiable_signal = True
+            else:
+                for gen in gens:
+                    vr = verify_in_sandbox(
+                        str(gen["answer"]),
+                        sample,
+                        use_native_lean=self.use_native_lean,
+                        thinking_text=str(gen["thinking"]),
                     )
-                rewards.append(rew)
-                total_rew += rew
-                total_rollouts += 1
+                    has_fmt = bool(str(gen["thinking"]).strip() and str(gen["answer"]).strip())
+                    proc = evaluate_process_steps(str(gen["thinking"]), str(gen["answer"]), epoch=epoch)
+                    tool_emp = VariationalEmpowermentOrgan.tool_empowerment_score(
+                        str(gen["thinking"]), str(gen["answer"]), vr.note, vr.passed, epoch=epoch
+                    )
+                    group_max_tool_emp = max(group_max_tool_emp, tool_emp)
+                    # Bounded Dopamine TD Process Reward + LP bonus strictly <= 0.30 (NEVER overrides a real 1.0 pass!)
+                    intrinsic_bonus = min(0.30, 0.70 * float(proc["process_reward"]) + 0.05 * lp_norm) if (not vr.passed) else 0.0
+                    rew = float(vr.mdl_score) + (0.04 if has_fmt else 0.0) + intrinsic_bonus
+                    if float(vr.mdl_score) > group_max_score:
+                        group_max_score = float(vr.mdl_score)
+                    pass_labels.append(1.0 if vr.passed else 0.0)
+                    if vr.passed:
+                        rew += 0.50
+                        total_pass += 1
+                        group_passed += 1
+                        src_cell = int(gen["active_cells"][0]) if gen["active_cells"] else 0  # type: ignore[index]
+                        self.hippocampus.add_verified_thought(
+                            epoch=epoch,
+                            source_cell=src_cell,
+                            prompt=sample.prompt,
+                            thinking_trace=str(gen["thinking"]),
+                            answer=str(gen["answer"]),
+                            fsq_symbols=gen["fsq_symbols"],  # type: ignore[arg-type]
+                            jepa_vec=gen["jepa_vec"],  # type: ignore[arg-type]
+                            concept_tags=sample.concept_tags,
+                            image=sample.image,
+                            next_image=sample.next_image,
+                        )
+                    rewards.append(rew)
+                    total_rew += rew
+                    total_rollouts += 1
 
-                g_ids = list(gen.get("gen_ids") or [])
-                seq = (p_ids + g_ids + [eos_id])[: self.organism.max_seq_len]
-                rollout_seqs.append(seq)
+                    g_ids = list(gen.get("gen_ids") or [])
+                    seq = (p_ids + g_ids + [eos_id])[: self.organism.max_seq_len]
+                    rollout_seqs.append(seq)
 
-            # DAPO Verifiable Signal Filter + Cold-Start Tool Empowerment escape hatch (only when genuine <PY>/code ran!)
-            is_strict_exact = (sample.lean_task is not None) or (
-                sample.exact_label_target is not None and not sample.python_tests and sample.epoch in {"math", "proof"}
-            )
-            has_verifiable_signal = (
-                (group_passed > 0 or group_max_tool_emp >= 0.50)
-                if is_strict_exact
-                else (group_passed > 0 or group_max_score >= 0.30)
-            )
+                # DAPO Verifiable Signal Filter + Cold-Start Tool Empowerment escape hatch (only when genuine <PY>/code ran!)
+                is_strict_exact = (sample.lean_task is not None) or (
+                    sample.exact_label_target is not None and not sample.python_tests and sample.epoch in {"math", "proof"}
+                )
+                has_verifiable_signal = (
+                    (group_passed > 0 or group_max_tool_emp >= 0.50)
+                    if is_strict_exact
+                    else (group_passed > 0 or group_max_score >= 0.30)
+                )
 
             rew_t = torch.tensor(rewards, dtype=torch.float32, device=self.runtime.device)
             std_r = float(rew_t.std(unbiased=False).item())
             if has_verifiable_signal and std_r >= 1e-4:
-                adv = ((rew_t - rew_t.mean()) / (std_r + 1e-4)).clamp(-3.0, 3.0)
-                # Audit safety: on all-fail cold-start groups, damp advantage 0.25x so wrong final answers are never over-reinforced!
-                if group_passed == 0:
+                adv = ((rew_t - rew_t.mean()) / (std_r + 1e-4)).clamp(-2.5 if is_rlpr_lang else -3.0, 2.5 if is_rlpr_lang else 3.0)
+                # Audit safety: on all-fail cold-start groups (RLVR), damp advantage 0.25x so wrong answers are never over-reinforced!
+                if (not is_rlpr_lang) and group_passed == 0:
                     adv = adv * 0.25
                 max_l = max(len(s) for s in rollout_seqs)
                 if max_l > len(p_ids) + 1:
@@ -1811,7 +2053,7 @@ class CellularEvolutionEngine:
                         log_ratio = (ref_tok_lp.detach() - tok_lp).clamp(-10.0, 10.0)
                         k3_kl_tok = torch.exp(log_ratio) - log_ratio - 1.0
                         kl_loss = (k3_kl_tok * resp_mask).sum() / resp_mask.sum().clamp(min=1.0)
-                        grpo_loss = -(adv.detach() * seq_lp).mean() + kl_beta * kl_loss - 0.005 * mean_ent
+                        grpo_loss = -(adv.detach() * seq_lp).mean() + eff_kl_beta * kl_loss - 0.005 * mean_ent
                         if ver_logit is not None:
                             pl_t = torch.tensor(pass_labels, dtype=torch.float32, device=self.runtime.device)
                             grpo_loss = grpo_loss + 0.05 * F.binary_cross_entropy_with_logits(ver_logit.float(), pl_t)
@@ -1967,6 +2209,8 @@ class CellularEvolutionEngine:
                 if self.universe.real_hub is not None:
                     prog = step / max(steps_per_epoch, 1)
                     self.universe.real_hub.curriculum_progress = round(min(1.0, max(0.15, prog)), 3)
+                    # WSD final 20% Annealing: smoothly shift toward crisp high-purity dialogues & SQuAD grounding!
+                    self.universe.real_hub.anneal_purity = round(min(1.0, max(0.0, (prog - 0.80) / 0.20)), 3)
                     if step_epoch == "language":
                         fit0 = float(self.organism.cells[0].fitness_ema.item())
                         self.universe.real_hub.typo_curriculum_level = round(min(0.85, 0.20 + 0.45 * prog + 0.25 * fit0), 3)
@@ -1988,6 +2232,7 @@ class CellularEvolutionEngine:
                     c_gen_note = ""
                     if hasattr(self.organism.fsq_bus, "apply_iterated_learning_bottleneck"):
                         c_gen_b = self.organism.fsq_bus.apply_iterated_learning_bottleneck(reset_frac=0.45)
+                        self._reset_listener_optimizer_state()
                         c_gen_note = f" | CulturalGen={c_gen_b}"
                     self._protect_mother(0)  # Protect pretrained Cell 0 English trunk!
                     self._sync_optimizer_preserve_state(
@@ -2185,7 +2430,7 @@ class CellularEvolutionEngine:
                     group_size=grpo_group_size,
                     loops=loops,
                 )
-                if epoch not in {"language", "voice"} and not (epoch == "proof" and (not self.use_native_lean or shutil.which("lean") is None)):
+                if epoch != "voice" and not (epoch == "proof" and (not self.use_native_lean or shutil.which("lean") is None)):
                     print(
                         f"  [Darwinian GRPO | {epoch.upper()}] updates={int(gr['updates'])}/{grpo_steps} | "
                         f"mean_reward={gr['mean_reward']:.3f} | rollout_pass={gr['pass_rate']*100:.1f}% | "
