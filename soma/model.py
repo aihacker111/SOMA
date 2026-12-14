@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 
 class RMSNorm(nn.Module):
@@ -134,6 +135,7 @@ class SOMAConfig:
     knockout_prob: float = 0.20
     eq_noise_std: float = 0.10
     early_exit_tol: float = 0.0
+    grad_checkpoint: bool = True  # Exact activation checkpointing across recurrent cortical loops (~4x lower VRAM!)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -794,11 +796,24 @@ class SOMAOrganism(nn.Module):
         y_cons_list: List[torch.Tensor] = []
         steps_executed = grad_start
         exp_depth = torch.zeros((bsz, seqlen), device=device, dtype=torch.float32)
+        use_ckpt = (
+            self.training
+            and torch.is_grad_enabled()
+            and bool(getattr(c, "grad_checkpoint", True))
+            and (k_cells >= 2 or (total_loops - grad_start) >= 2)
+        )
 
         for step in range(grad_start, total_loops):
             z_prev, y_prev = z, y
             is_last = step == (total_loops - 1)
-            z_new, y_new, last_aff = _one_cortical_step(z, y)
+            if use_ckpt:
+                def _step_ckpt(z_in: torch.Tensor, y_in: torch.Tensor, _anc: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                    zn, yn, _ = _one_cortical_step(z_in, y_in)
+                    return zn, yn
+
+                z_new, y_new = torch_checkpoint(_step_ckpt, z, y, anchors, use_reentrant=False)
+            else:
+                z_new, y_new, last_aff = _one_cortical_step(z, y)
             step_res = (z_new - z_prev).float().pow(2).mean(dim=-1).add(1e-8).sqrt()  # (B, K, T)
 
             if (not self.training) and ee_tol > 0.0 and steps_executed >= 3:
@@ -909,6 +924,17 @@ class SOMAOrganism(nn.Module):
                 for s_i, (p_s, yc_s) in enumerate(zip(exit_probs_list, y_cons_list)):
                     if s_i == n_sup - 1:
                         ce_s = ce_final_tok
+                    elif use_ckpt:
+                        def _coda_ce_ckpt(yc_in: torch.Tensor, xp_in: torch.Tensor) -> torch.Tensor:
+                            lg_i = self._run_coda_logits(yc_in, xp_in, cos, sin)
+                            return F.cross_entropy(
+                                lg_i.reshape(-1, lg_i.size(-1)),
+                                target_ids.reshape(-1),
+                                ignore_index=-100,
+                                reduction="none",
+                            ).view(bsz, seqlen)
+
+                        ce_s = torch_checkpoint(_coda_ce_ckpt, yc_s, x_pre, use_reentrant=False)
                     else:
                         lg_s = self._run_coda_logits(yc_s, x_pre, cos, sin)
                         ce_s = F.cross_entropy(

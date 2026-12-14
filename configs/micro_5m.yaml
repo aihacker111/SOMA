@@ -38,7 +38,8 @@ pretrain:
 
 evolve:
   steps: 8000
-  batch_size: 32
+  batch_size: 16
+  grad_accum: 2
   lr: 6.0e-4
   mother_lr_scale: 0.35
   shell_lr_scale: 0.45

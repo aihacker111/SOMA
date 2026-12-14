@@ -219,7 +219,8 @@ def run_evolution(
     run_dir: Path,
     runtime: RuntimeDevice,
     steps: int = 8000,
-    batch_size: int = 32,
+    batch_size: int = 16,
+    grad_accum: int = 2,
     lr: float = 6.0e-4,
     mother_lr_scale: float = 0.35,
     shell_lr_scale: float = 0.45,
@@ -230,6 +231,7 @@ def run_evolution(
     es_sigma: float = 0.04,
     apoptosis_every: int = 1000,
     replay_every: int = 6,
+    save_every: int = 1000,
     seed: int = 42,
 ) -> Dict[str, Any]:
     run_dir = Path(run_dir)
@@ -263,10 +265,12 @@ def run_evolution(
         mitosis_steps = [max(1, int(round((i + 0.5) * stride))) for i in range(needed_buds)]
     next_mit_i = 0
 
+    eff_accum = max(1, int(grad_accum))
     pb = model.parameter_breakdown()
     print(
         f"\n[SOMA v4 | Stage 2 Cortical Morphogenesis + Evolution] Device={runtime.description} | "
         f"Cells: {model.num_cells} -> {goal_k} | params={pb['total_params']:,} -> {pb['projected_max_cells_params']:,} | "
+        f"bs={batch_size}x{eff_accum} (grad_ckpt={bool(model.cfg.grad_checkpoint)}) | "
         f"sft_train={len(sft_tr):,} convs | sft_val={len(sft_va):,} convs",
         flush=True,
     )
@@ -284,52 +288,62 @@ def run_evolution(
         set_hybrid_muon_lr(opt, lr * mult)
         model.train()
 
-        # Complementary Learning Systems: periodic NCA Self-Healing State Replay!
-        replay_b = None
-        if replay_every > 0 and (step % replay_every == 0):
-            replay_b = replay_pool.sample(min(batch_size, 16), model.num_cells, runtime.device, rng, pad_id=tokenizer.PAD_ID)
-
-        if replay_b is not None:
-            inp = replay_b["input_ids"]
-            tgt = replay_b["target_ids"]
-            init_st = replay_b["init_streams"]
-        else:
-            inp, tgt = sft_tr.sample_batch(batch_size, runtime.device, rng)
-            init_st = None
-
-        step_loops = _sample_train_loops(model, rng)
         opt.zero_grad(set_to_none=True)
-        with autocast_context(runtime):
-            out = model(
-                inp,
-                target_ids=tgt,
-                loops=step_loops,
-                init_streams=init_st,
-                return_streams=(replay_b is None),
-                pad_id=tokenizer.PAD_ID,
-            )
-            assert out.lm_loss is not None and out.eq_loss is not None and out.diff_loss is not None and out.exit_ent_loss is not None
-            # ONLY 4 CLEAN MATHEMATICAL LOSSES (+ gentle elastic Mother protection)!
-            total_loss = out.lm_loss + 0.05 * out.eq_loss + 0.12 * out.diff_loss + 0.02 * out.exit_ent_loss
-            if anchor_pairs:
-                anc_pen = torch.zeros((), device=runtime.device, dtype=total_loss.dtype)
-                for p_cur, p_ref in anchor_pairs:
-                    anc_pen = anc_pen + (p_cur - p_ref).float().pow(2).mean().to(total_loss.dtype)
-                total_loss = total_loss + (0.03 / float(len(anchor_pairs))) * anc_pen
+        step_lm_acc = 0.0
+        last_alive_w = None
+        last_mi_xc = 0.0
+        for acc_i in range(eff_accum):
+            replay_b = None
+            if acc_i == 0 and replay_every > 0 and (step % replay_every == 0):
+                replay_b = replay_pool.sample(min(batch_size, 16), model.num_cells, runtime.device, rng, pad_id=tokenizer.PAD_ID)
 
-        scaler.scale(total_loss).backward()
+            if replay_b is not None:
+                inp = replay_b["input_ids"]
+                tgt = replay_b["target_ids"]
+                init_st = replay_b["init_streams"]
+            else:
+                inp, tgt = sft_tr.sample_batch(batch_size, runtime.device, rng)
+                init_st = None
+
+            step_loops = _sample_train_loops(model, rng)
+            with autocast_context(runtime):
+                out = model(
+                    inp,
+                    target_ids=tgt,
+                    loops=step_loops,
+                    init_streams=init_st,
+                    return_streams=(replay_b is None and acc_i == 0),
+                    pad_id=tokenizer.PAD_ID,
+                )
+                assert out.lm_loss is not None and out.eq_loss is not None and out.diff_loss is not None and out.exit_ent_loss is not None
+                # ONLY 4 CLEAN MATHEMATICAL LOSSES (+ gentle elastic Mother protection)!
+                total_loss = out.lm_loss + 0.05 * out.eq_loss + 0.12 * out.diff_loss + 0.02 * out.exit_ent_loss
+                if anchor_pairs and acc_i == 0:
+                    anc_pen = torch.zeros((), device=runtime.device, dtype=total_loss.dtype)
+                    for p_cur, p_ref in anchor_pairs:
+                        anc_pen = anc_pen + (p_cur - p_ref).float().pow(2).mean().to(total_loss.dtype)
+                    total_loss = total_loss + (0.03 / float(len(anchor_pairs))) * anc_pen
+                total_loss = total_loss / float(eff_accum)
+
+            scaler.scale(total_loss).backward()
+            step_lm_acc += (
+                float(out.final_lm_loss.item()) if out.final_lm_loss is not None else float(out.lm_loss.item())
+            ) / float(eff_accum)
+            last_alive_w = out.alive_weights
+            last_mi_xc = float(out.mi_xc)
+            if replay_b is None and acc_i == 0 and out.streams_out is not None:
+                replay_pool.push(inp, tgt, out.streams_out, max_store=4)
+
         scaler.unscale_(opt)
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(opt)
         scaler.update()
 
-        last_lm = float(out.final_lm_loss.item()) if out.final_lm_loss is not None else float(out.lm_loss.item())
-        if replay_b is None and out.streams_out is not None:
-            replay_pool.push(inp, tgt, out.streams_out, max_store=4)
+        last_lm = step_lm_acc
 
         # Biological ATP Metabolism & Periodic Apoptosis -> Rebirth
         allow_apop = apoptosis_every > 0 and (step % apoptosis_every == 0) and (step > steps * 0.45)
-        apop_rep = evo_engine.step_metabolism_and_apoptosis(model, out.alive_weights, last_lm, allow_apoptosis=allow_apop)
+        apop_rep = evo_engine.step_metabolism_and_apoptosis(model, last_alive_w, last_lm, allow_apoptosis=allow_apop)
         if apop_rep is not None:
             bar.clear()
             print(f"  >>> [APOPTOSIS -> REBIRTH] {apop_rep.details}", flush=True)
@@ -359,6 +373,7 @@ def run_evolution(
             model._last_bud_remap = []
             if runtime.mode == "cuda":
                 torch.cuda.empty_cache()
+            save_checkpoint(model, run_dir, tokenizer=tokenizer, meta={"stage": "evolve", "step": step, "num_cells": model.num_cells})
             print(
                 f"  >>> [MITOSIS {model.num_cells}/{goal_k}] {mit_rep.details} | "
                 f"fit: {mit_rep.fitness_before:.4f} -> {mit_rep.fitness_after:.4f} | "
@@ -375,6 +390,8 @@ def run_evolution(
             )
             if es_rep.committed:
                 es_commits += 1
+            if runtime.mode == "cuda":
+                torch.cuda.empty_cache()
             print(
                 f"  >>> [OUTER-LOOP ES | step {step}] {es_rep.details} "
                 f"(fit: {es_rep.fitness_before:.4f} -> {es_rep.fitness_after:.4f})",
@@ -423,8 +440,10 @@ def run_evolution(
                 best_val = last_val
                 save_checkpoint(model, run_dir / "best", tokenizer=tokenizer, meta={"stage": "evolve", "step": step, "val_lm": round(last_val, 4)})
                 save_checkpoint(model, run_dir, tokenizer=tokenizer, meta={"stage": "evolve", "step": step, "val_lm": round(last_val, 4)})
+        elif save_every > 0 and step % save_every == 0:
+            save_checkpoint(model, run_dir, tokenizer=tokenizer, meta={"stage": "evolve", "step": step, "val_lm": round(last_val, 4), "num_cells": model.num_cells})
 
-        bar.update(step, info=f"K={model.num_cells} lm={last_lm:.3f} val={last_val:.3f} I={out.mi_xc:.2f}")
+        bar.update(step, info=f"K={model.num_cells} lm={last_lm:.3f} val={last_val:.3f} I={last_mi_xc:.2f}")
 
     bar.close(keep_final=False)
     save_checkpoint(model, run_dir, tokenizer=tokenizer, meta={"stage": "evolve", "step": steps, "val_lm": round(last_val, 4), "es_commits": es_commits})

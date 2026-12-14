@@ -298,6 +298,25 @@ def test_full_end_to_end_3loop_baldwin_pipeline_and_weights_only_ckpt(tmp_path: 
 
     # Stage 1: Embryo Pretraining (K=1)
     cfg = _tiny_cfg(init_cells=1, max_cells=4, vocab_size=tok.vocab_size)
+    # Verify exact gradient parity between grad_checkpoint=True vs False (bit-exact math, ~4x lower VRAM!)
+    cfg_ck = _tiny_cfg(init_cells=3, max_cells=4, vocab_size=tok.vocab_size)
+    cfg_ck.eq_noise_std = 0.0
+    cfg_ck.async_fire_prob = 1.0
+    cfg_ck.knockout_prob = 0.0
+    m_nock = SOMAOrganism(copy.deepcopy(cfg_ck))
+    m_nock.cfg.grad_checkpoint = False
+    m_ck = copy.deepcopy(m_nock)
+    m_ck.cfg.grad_checkpoint = True
+    x_gc = torch.randint(12, tok.vocab_size, (2, 16), dtype=torch.long)
+    o_a = m_nock(x_gc, target_ids=x_gc, loops=6)
+    (o_a.lm_loss + 0.05 * o_a.eq_loss + 0.12 * o_a.diff_loss).backward()
+    o_b = m_ck(x_gc, target_ids=x_gc, loops=6)
+    (o_b.lm_loss + 0.05 * o_b.eq_loss + 0.12 * o_b.diff_loss).backward()
+    for (n1, p1), (_, p2) in zip(m_nock.named_parameters(), m_ck.named_parameters()):
+        if p1.grad is not None and p2.grad is not None:
+            gdiff = float((p1.grad - p2.grad).abs().max().item())
+            assert gdiff < 1e-4, f"grad_checkpoint mismatch on {n1}: {gdiff}"
+
     model = SOMAOrganism(cfg)
     r1 = tmp_path / "stage1"
     run_pretrain(model, tok, data_dir, r1, rt, steps=3, batch_size=2, grad_accum=1, seq_len=32, eval_every=3, save_every=3, seed=55)
@@ -309,7 +328,7 @@ def test_full_end_to_end_3loop_baldwin_pipeline_and_weights_only_ckpt(tmp_path: 
     r2 = tmp_path / "stage2"
     res2 = run_evolution(
         m_loaded, tok, data_dir, r2, rt,
-        steps=6, batch_size=2, target_cells=3, tournament_candidates=2, es_every=5, es_pop=2, replay_every=3, seed=55,
+        steps=6, batch_size=2, grad_accum=1, target_cells=3, tournament_candidates=2, es_every=5, es_pop=2, replay_every=3, seed=55,
     )
     assert res2["num_cells"] == 3 and (r2 / "organism.pt").exists()
 

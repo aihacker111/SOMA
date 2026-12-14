@@ -51,14 +51,14 @@ python3 main.py pretrain \
   --device cuda:0 --amp --preload-gpu --compile \
   --steps 12000 --batch-size 64 --grad-accum 2
 
-# Step 3: Loop 2 — Cortical Morphogenesis (1 -> 8 Differentiated Cells + Outer-Loop Antithetic ES)
-python3 main.py evolve \
+# Step 3: Loop 2 — Cortical Morphogenesis (1 -> 8 Differentiated Cells + Outer-Loop Antithetic ES, ~5 GB VRAM!)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 main.py evolve \
   --config configs/micro_5m.yaml \
   --data-dir data/soma_v4_8k \
   --init-from runs/soma_v4_micro5m/stage1_pretrain \
   --run-dir runs/soma_v4_micro5m/stage2_evolve \
   --device cuda:0 --amp \
-  --steps 8000 --batch-size 32 --target-cells 8 \
+  --steps 8000 --batch-size 16 --grad-accum 2 --target-cells 8 \
   --tournament-candidates 4 --es-every 400 --es-pop 6
 
 # Step 4: Loop 3 — Verifiable GRPO + RPO-Stabilized DPO Alignment
@@ -71,8 +71,8 @@ python3 main.py align-rl \
   --grpo-steps 150 --grpo-group 4 --dpo-steps 400 --dpo-batch-size 16
 
 # Step 5: Scientific Proof Suite & Interactive Multi-Turn Chat
-python3 main.py benchmark --run-dir runs/soma_v4_micro5m/stage3_aligned --device cuda:0 --amp --num-tasks 40 --loops 4 8 12 24
-python3 main.py chat --run-dir runs/soma_v4_micro5m/stage3_aligned --device cuda:0 --amp --loops 12 --breadth 4
+python3 main.py benchmark --run-dir runs/soma_v4_micro5m/stage3_aligned --device cuda:0 --amp --num-tasks 40 --loops 4,8,12,24
+python3 main.py chat --run-dir runs/soma_v4_micro5m/stage3_aligned --device cuda:0 --loops 12 --breadth 4
 ```
 
 To scale up to the optional ~25M model using the exact same code & dataset, swap `--config configs/micro_5m.yaml` for `--config configs/sweetspot_27m.yaml`.

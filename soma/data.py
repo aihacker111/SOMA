@@ -619,9 +619,14 @@ class SFTConversationLoader:
             if self.encoded:
                 pairs.append(rng.choice(self.encoded))
 
-        # Dynamic batch padding rounded to multiple of 8 for clean Tensor Core alignment!
+        # Fixed 4-bucket padding (128, 256, 384, 512) prevents PyTorch CUDA allocator fragmentation!
         max_l = max(len(p[0]) for p in pairs)
-        pad_l = min(self.max_seq_len, max(16, ((max_l + 7) // 8) * 8))
+        buckets = (128, 256, 384, self.max_seq_len)
+        pad_l = self.max_seq_len
+        for b_len in buckets:
+            if max_l <= b_len:
+                pad_l = min(self.max_seq_len, b_len)
+                break
         pad_id = self.tokenizer.PAD_ID
         inps = [p[0][:pad_l] + [pad_id] * max(0, pad_l - len(p[0])) for p in pairs]
         tgts = [p[1][:pad_l] + [-100] * max(0, pad_l - len(p[1])) for p in pairs]

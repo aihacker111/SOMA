@@ -156,17 +156,19 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         run_dir=Path(args.run_dir),
         runtime=rt,
         steps=args.steps or int(e_cfg.get("steps", 8000)),
-        batch_size=args.batch_size or int(e_cfg.get("batch_size", 32)),
+        batch_size=args.batch_size or int(e_cfg.get("batch_size", 16)),
+        grad_accum=args.grad_accum or int(e_cfg.get("grad_accum", 2)),
         lr=args.lr or float(e_cfg.get("lr", 6.0e-4)),
         mother_lr_scale=float(e_cfg.get("mother_lr_scale", 0.35)),
         shell_lr_scale=float(e_cfg.get("shell_lr_scale", 0.45)),
         target_cells=args.target_cells or int(e_cfg.get("target_cells", 8)),
-        tournament_candidates=int(e_cfg.get("tournament_candidates", 4)),
+        tournament_candidates=args.tournament_candidates or int(e_cfg.get("tournament_candidates", 4)),
         es_every=args.es_every if args.es_every is not None else int(e_cfg.get("es_every", 400)),
-        es_pop=int(e_cfg.get("es_pop", 6)),
+        es_pop=args.es_pop or int(e_cfg.get("es_pop", 6)),
         es_sigma=float(e_cfg.get("es_sigma", 0.04)),
         apoptosis_every=int(e_cfg.get("apoptosis_every", 1000)),
         replay_every=int(e_cfg.get("replay_every", 6)),
+        save_every=args.save_every or int(e_cfg.get("save_every", 1000)),
         seed=args.seed,
     )
     print(f"\n[Stage 2 Done] {res} -> saved to {args.run_dir}", flush=True)
@@ -246,8 +248,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dat.add_argument("--data-dir", default="data/v4")
     p_dat.add_argument("--vocab-size", type=int, default=0)
     p_dat.add_argument("--pretrain-tokens", type=int, default=120_000_000)
-    p_dat.add_argument("--max-sft", type=int, default=100_000)
-    p_dat.add_argument("--max-dpo", type=int, default=25_000)
+    p_dat.add_argument("--max-sft", "--max-sft-convs", dest="max_sft", type=int, default=100_000)
+    p_dat.add_argument("--max-dpo", "--max-dpo-pairs", dest="max_dpo", type=int, default=25_000)
     p_dat.add_argument("--max-seq-len", type=int, default=0)
     p_dat.add_argument("--synthetic", action="store_true", help="Build offline synthetic dataset for instant smoke test")
     p_dat.add_argument("--seed", type=int, default=42)
@@ -275,22 +277,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo = sub.add_parser("evolve", help="Stage 2: Cortical Morphogenesis (1 -> 8 Cells + Outer-Loop Evolution)")
     p_evo.add_argument("--config", default="configs/micro_5m.yaml")
     p_evo.add_argument("--data-dir", default="data/v4")
-    p_evo.add_argument("--resume", default=None)
+    p_evo.add_argument("--resume", "--init-from", dest="resume", default=None)
     p_evo.add_argument("--run-dir", default="runs/v4_stage2_cortex")
     p_evo.add_argument("--device", default="auto")
     p_evo.add_argument("--amp", action="store_true")
     p_evo.add_argument("--steps", type=int, default=0)
     p_evo.add_argument("--batch-size", type=int, default=0)
+    p_evo.add_argument("--grad-accum", type=int, default=0)
     p_evo.add_argument("--lr", type=float, default=0.0)
     p_evo.add_argument("--target-cells", type=int, default=0)
+    p_evo.add_argument("--tournament-candidates", type=int, default=0)
     p_evo.add_argument("--es-every", type=int, default=None)
+    p_evo.add_argument("--es-pop", type=int, default=0)
+    p_evo.add_argument("--save-every", type=int, default=0)
     p_evo.add_argument("--seed", type=int, default=42)
     p_evo.set_defaults(func=cmd_evolve)
 
     p_rl = sub.add_parser("align-rl", help="Stage 3: Verifiable GRPO + RPO-Stabilized DPO Alignment")
     p_rl.add_argument("--config", default="configs/micro_5m.yaml")
     p_rl.add_argument("--data-dir", default="data/v4")
-    p_rl.add_argument("--resume", required=True)
+    p_rl.add_argument("--resume", "--init-from", dest="resume", required=True)
     p_rl.add_argument("--run-dir", default="runs/v4_stage3_aligned")
     p_rl.add_argument("--device", default="auto")
     p_rl.add_argument("--amp", action="store_true")

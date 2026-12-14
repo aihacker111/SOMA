@@ -3,6 +3,7 @@
 # Usage:
 #   bash scripts/train_soma_v4_h200.sh [cuda:0] [configs/micro_5m.yaml]
 set -euo pipefail
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 DEVICE="${1:-cuda:0}"
 CONFIG="${2:-configs/micro_5m.yaml}"
@@ -43,7 +44,8 @@ python3 main.py evolve \
   --device "${DEVICE}" \
   --amp \
   --steps 8000 \
-  --batch-size 32 \
+  --batch-size 16 \
+  --grad-accum 2 \
   --target-cells 8 \
   --tournament-candidates 4 \
   --es-every 400 \
@@ -68,7 +70,7 @@ python3 main.py benchmark \
   --device "${DEVICE}" \
   --amp \
   --num-tasks 40 \
-  --loops 4 8 12 24
+  --loops 4,8,12,24
 
 echo "Done! Launch interactive chat with:"
-echo "  python3 main.py chat --run-dir ${RUN_ROOT}/stage3_aligned --device ${DEVICE} --amp --loops 12 --breadth 4"
+echo "  python3 main.py chat --run-dir ${RUN_ROOT}/stage3_aligned --device ${DEVICE} --loops 12 --breadth 4"
