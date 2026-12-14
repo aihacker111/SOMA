@@ -167,7 +167,7 @@ class InteractiveTerminalMind:
 
         self.optimizer = torch.optim.AdamW(self.organism.parameters(), lr=lr, weight_decay=1e-4)
         self.current_image: Optional[torch.Tensor] = None
-        self.current_image_desc: str = "none (using text-derived vision)"
+        self.current_image_desc: str = "none (eyes closed — Thalamic Visual Gate silent)"
         self.last_jepa_pred: Optional[torch.Tensor] = None
 
         self.last_prompt: str = ""
@@ -356,15 +356,41 @@ class InteractiveTerminalMind:
             body = body.split("|", 1)[0].strip()
         return body[:120] if len(body) >= 2 else ""
 
+    @torch.no_grad()
+    def _pbwm_working_memory_relevant(self, current_text: str, prev_u: str, prev_a: str) -> bool:
+        """
+        Biological PBWM (Prefrontal Cortex - Basal Ganglia Working Memory, O'Reilly & Frank 2006) Gate:
+        Uses the organism's OWN centered byte-embedding representation (0 hardcoded keyword rules!) to open
+        the Working Memory gate ONLY when the current turn exhibits genuine representational continuity with
+        the prior turn — preventing unrelated greetings or low-confidence echoes from polluting Turn t!
+        """
+        cur_ids = [t for t in self.tokenizer.encode(current_text[:96], max_len=96, add_bos=False, add_eos=False) if t != self.tokenizer.PAD_ID]
+        prev_ids = [t for t in self.tokenizer.encode(f"{prev_u[:60]} {prev_a[:80]}", max_len=144, add_bos=False, add_eos=False) if t != self.tokenizer.PAD_ID]
+        if not cur_ids or not prev_ids:
+            return False
+        emb_w = self.organism.token_emb.weight.detach().float()
+        # Center against mean printable-ASCII embedding so shared spaces/vowels don't inflate cosine similarity!
+        base_mu = emb_w[24:152].mean(dim=0, keepdim=True) if emb_w.shape[0] >= 152 else emb_w.mean(dim=0, keepdim=True)
+        dev = emb_w.device
+        v_cur = (emb_w[torch.tensor(cur_ids, dtype=torch.long, device=dev)] - base_mu).mean(dim=0)
+        v_prev = (emb_w[torch.tensor(prev_ids, dtype=torch.long, device=dev)] - base_mu).mean(dim=0)
+        sim = float(F.cosine_similarity(v_cur.unsqueeze(0), v_prev.unsqueeze(0)).item())
+        return sim >= 0.25
+
     def handle_user_turn(self, user_text: str) -> None:
         # Pure evolutionary pipeline (ZERO static rule-based spellchecker!):
         # Only recall Hebbian synapses already earned through verified experience.
         active_text, hebbian_hits = self.lexicon.recall_hint(user_text)
-        img = self.current_image if self.current_image is not None else default_text_vision_tensor(active_text, self.organism.image_size)
+        # Biological Dark Retina when eyes are closed (no real image) -> activates exact Thalamic Visual Gating!
+        img = (
+            self.current_image
+            if self.current_image is not None
+            else torch.zeros((3, self.organism.image_size, self.organism.image_size), dtype=torch.float32)
+        )
         prompt = f"<LANG>{active_text[:120]}|"
 
         cur_jepa = self.organism.encode_visual_latent(img).detach().cpu()
-        if self.last_jepa_pred is not None:
+        if self.current_image is not None and self.last_jepa_pred is not None:
             surprise = float(F.smooth_l1_loss(self.last_jepa_pred, cur_jepa).item())
             self.state.curiosity = round(min(1.0, max(0.1, 0.5 * self.state.curiosity + 0.5 * min(surprise * 4.0, 1.0))), 2)
 
@@ -373,7 +399,7 @@ class InteractiveTerminalMind:
         mem_via_self_fix = False
         mem_source_label = ""
 
-        # Stigmergic 0-Parameter External Organs (Priority: Sandbox <CALC> -> Mini-RAG ROM -> Visual/Content Hippocampus):
+        # Stigmergic 0-Parameter External Organs (Priority: Sandbox <CALC> -> Mini-RAG ROM -> Visual/Content Hippocampus -> PBWM Working Memory):
         # Guarantees exact math & curated ROM facts are NEVER hijacked by truncated training snippets!
         if self.current_image is None:
             calc_res = try_eval_user_math(active_text)
@@ -389,10 +415,11 @@ class InteractiveTerminalMind:
             if not mem_hint:
                 mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa, query_text=active_text, min_score=0.78)
             if not mem_hint and self.recent_turns:
-                # Organic Multi-Turn Working Memory (exact match to `<MEM>Prev: U:... | A:...` training distribution!)
+                # PBWM Relevance-Gated Multi-Turn Working Memory (only opens when embedding continuity is genuine!)
                 prev_u, prev_a = self.recent_turns[-1]
-                mem_hint = f"Prev: U:{prev_u[:48]} | A:{prev_a[:64]}"
-                mem_source_label = "from Multi-Turn Working Memory"
+                if self._pbwm_working_memory_relevant(active_text, prev_u, prev_a):
+                    mem_hint = f"Prev: U:{prev_u[:48]} | A:{prev_a[:64]}"
+                    mem_source_label = "from PBWM Working Memory"
         else:
             mem_hint, mem_obj = self.hippocampus.retrieve_hint(cur_jepa, query_text=None, min_score=0.75)
             if not mem_hint and self.rag_enabled:
@@ -579,7 +606,11 @@ class InteractiveTerminalMind:
                 if rag_fact_2 and fix_sim >= 0.45:
                     mem_hint = f"ROM:{rag_fact_2}"
                     mem_via_self_fix = True
-                    img_2 = self.current_image if self.current_image is not None else default_text_vision_tensor(neural_fix, self.organism.image_size)
+                    img_2 = (
+                        self.current_image
+                        if self.current_image is not None
+                        else torch.zeros((3, self.organism.image_size, self.organism.image_size), dtype=torch.float32)
+                    )
                     prompt_2 = f"<MEM>{mem_hint}</MEM><LANG>{neural_fix[:120]}|"
                     gen = self.organism.generate_with_reasoning(
                         image=img_2,
@@ -647,7 +678,15 @@ class InteractiveTerminalMind:
             b_part = f"Broca Gloss: \"{b_gloss}\" | " if b_gloss else ""
             print(f"   {_ANSI_DIM}[{b_part}{stat_en}{t_note}]{_ANSI_RESET}\n")
 
-        if ans:
+        if self.current_image is None:
+            # Pure-language intrinsic curiosity driven by model's own Shannon logit uncertainty (`avg_adaptive_temp`)!
+            avg_t_cur = gen.get("avg_adaptive_temp")
+            if isinstance(avg_t_cur, float):
+                self.state.curiosity = round(min(1.0, max(0.1, 0.5 * self.state.curiosity + 0.5 * min(avg_t_cur * 1.6, 1.0))), 2)
+
+        avg_t_mem = gen.get("avg_adaptive_temp")
+        high_conf_turn = (not isinstance(avg_t_mem, float)) or (avg_t_mem <= 0.48)
+        if ans and high_conf_turn:
             self.recent_turns.append((user_text[:60], ans[:80]))
             self.recent_turns = self.recent_turns[-2:]
 

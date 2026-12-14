@@ -193,6 +193,7 @@ class NCALanguageTissue(nn.Module):
         self.register_buffer("cell_usage_ema", torch.full((k0,), 1.0 / float(k0), dtype=torch.float32))
         self.register_buffer("cell_atp", torch.ones(k0, dtype=torch.float32))
         self.register_buffer("last_residual_ema", torch.tensor(0.0, dtype=torch.float32))
+        self._last_bud_remap: List[Tuple[nn.Parameter, nn.Parameter]] = []
 
     def _init_daughter_tensors(self, n_d: int) -> None:
         self.d_norm_w = nn.Parameter(torch.ones(n_d, self.d_model))
@@ -266,6 +267,21 @@ class NCALanguageTissue(nn.Module):
             cand = torch.randn(self.morph_dim, device=device, dtype=torch.float32)
         new_dna = F.normalize(cand, dim=0).to(dtype).unsqueeze(0)
 
+        # Snapshot old Parameter handles BEFORE expansion so optimizer inherits 100% of surviving daughters'
+        # AdamW momentum & second-moment states (Biological Zero-Amnesia Mitotic State Inheritance!).
+        old_params: Dict[str, nn.Parameter] = {
+            "morphogen_dna": self.morphogen_dna,
+            "alive_bias": self.alive_bias,
+            "d_norm_w": self.d_norm_w,
+            "d_w_gate": self.d_w_gate,
+            "d_w_up": self.d_w_up,
+            "d_w_down": self.d_w_down,
+            "d_in_down": self.d_in_down,
+            "d_in_up": self.d_in_up,
+            "d_out_gate": self.d_out_gate,
+            "d_persona": self.d_persona,
+        }
+
         self.morphogen_dna = nn.Parameter(torch.cat([self.morphogen_dna.data, new_dna], dim=0))
         self.alive_bias = nn.Parameter(
             torch.cat([self.alive_bias.data, torch.zeros(1, device=device, dtype=self.alive_bias.dtype)], dim=0)
@@ -298,6 +314,7 @@ class NCALanguageTissue(nn.Module):
         self.d_persona = nn.Parameter(
             torch.cat([self.d_persona.data, torch.zeros(1, self.d_model, device=device, dtype=dtype)], dim=0)
         )
+        self._last_bud_remap = [(old_p, getattr(self, attr_name)) for attr_name, old_p in old_params.items()]
 
         self.num_tissue_cells = new_k
         self.cell_specialties.append(spec)
@@ -394,6 +411,11 @@ class NCALanguageTissue(nn.Module):
 
         # 3. ONE Batched Shared Attention Pass across ALL K cells (`B * K`)!
         h_flat = h_work.reshape(bsz * k, seqlen, dim)
+        eff_attn_mask = (
+            attn_mask.repeat_interleave(k, dim=0)
+            if (attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[0] == bsz)
+            else attn_mask
+        )
         if bus_tokens_bk is not None:
             h_flat = mother_cell.bus_cross_attn(h_flat, bus_tokens_bk)
         for blk in mother_cell.blocks:
@@ -401,7 +423,7 @@ class NCALanguageTissue(nn.Module):
                 h_flat,
                 cos=cos,
                 sin=sin,
-                attn_mask=attn_mask,
+                attn_mask=eff_attn_mask,
                 residual_scale=res_scale,
                 delta_state=None,
                 decay_bias=mother_cell.decay_gene,
@@ -696,15 +718,19 @@ class NCALanguageTissue(nn.Module):
         vis_summary = out_hidden[:, :vis_n, :].mean(dim=1)
         jepa_pred, jepa_logvar = mother_cell.predict_gaussian_dynamics(vis_summary)
 
+        # Thalamic visual-gated cell summary: 100% pure prompt semantics when eyes are closed!
+        vis_active = (x_in[:, :vis_n, :].detach().abs().amax(dim=(1, 2)) > 1e-4).to(dtype).unsqueeze(-1)
         if summary_token_idx is not None:
             pos = torch.arange(seqlen, device=device).unsqueeze(0)
             end_pos = summary_token_idx.long().clamp(min=vis_n, max=seqlen - 1).unsqueeze(1)
             eff_end = torch.where(end_pos > vis_n, end_pos - 1, end_pos)
             p_mask = ((pos >= vis_n) & (pos <= eff_end)).to(dtype).unsqueeze(-1)
             prompt_mean = (out_hidden * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
-            cell_summary = mother_cell.bus_out_proj(0.20 * vis_summary + 0.80 * prompt_mean)
+            vw = 0.20 * vis_active
+            cell_summary = mother_cell.bus_out_proj(vw * vis_summary + (1.0 - vw) * prompt_mean)
         else:
-            cell_summary = mother_cell.bus_out_proj(vis_summary)
+            txt_mean = out_hidden[:, vis_n:, :].mean(dim=1) if seqlen > vis_n else vis_summary
+            cell_summary = mother_cell.bus_out_proj(vis_active * vis_summary + (1.0 - vis_active) * txt_mean)
 
         conf_logits = mother_cell.confidence_head(out_hidden)
         if last_valid_idx is not None:
@@ -903,6 +929,10 @@ class TissueReplayPool:
         self._slots.clear()
         self._cursor = 0
 
+    def count_eligible(self, num_cells: int) -> int:
+        """Number of distinct unconsolidated awake episodes matching current `num_cells`."""
+        return sum(1 for sl in self._slots if sl.streams_fp16.shape[1] == num_cells and sl.age < self.max_age)
+
     @torch.no_grad()
     def push(
         self,
@@ -914,9 +944,16 @@ class TissueReplayPool:
         streams_out: Optional[torch.Tensor],
         max_store: int = 4,
     ) -> None:
+        """
+        Complementary Learning Systems (Awake-Only Hippocampal Encoding):
+        Store diverse fresh awake trajectories (NEVER call this on replayed batches — re-encoding
+        replay echoes violates biological refractory consolidation and causes clone collapse!).
+        """
         if streams_out is None or streams_out.ndim != 5:
             return
         bsz = min(int(images.shape[0]), int(streams_out.shape[0]), int(max_store))
+        # Prune fully consolidated refractory slots first so fresh awake episodes always replace expired ones
+        self._slots = [sl for sl in self._slots if sl.age < self.max_age]
         for i in range(bsz):
             slot = _ReplaySlot(
                 images=images[i : i + 1].detach().cpu(),
@@ -941,34 +978,41 @@ class TissueReplayPool:
         rng: random.Random,
         damage_prob: float = 0.50,
         damage_noise_std: float = 0.15,
+        min_batch: int = 1,
     ) -> Optional[Dict[str, torch.Tensor]]:
         """
-        Sample a shape-compatible paired replay mini-batch matching current `num_cells`!
-        Applies optional Self-Healing damage (daughter knockout or Gaussian perturbation) on `init_streams`.
+        Biological Hippocampal Sharp-Wave Ripple (SWR) Consolidation Sampling:
+          1. Samples UNIFORMLY across distinct awake episodes (prioritizing freshest `age == 0`),
+             eliminating shape-bucket monopoly completely!
+          2. Causally right-pads variable-length `(input_ids, target_ids, init_streams)` to the mini-batch
+             maximum (`PAD_ID=0`, `ignore_index=-100`, trailing zero stream slots — 100% strictly causal!).
+          3. Applies Self-Healing damage (daughter knockout or Stream-1 perturbation) and immediately
+             evicts refractory episodes reaching `age >= max_age` (ZERO clone overfitting!).
         """
         eligible = [
             idx for idx, sl in enumerate(self._slots)
             if sl.streams_fp16.shape[1] == num_cells and sl.age < self.max_age
         ]
-        if not eligible:
+        if len(eligible) < max(1, int(min_batch)):
             return None
 
-        # Group by identical `(input_seq_len, stream_seq_len)` so stacking requires ZERO padding mismatch!
-        by_shape: Dict[Tuple[int, int], List[int]] = {}
-        for idx in eligible:
-            sl = self._slots[idx]
-            key = (int(sl.input_ids.shape[1]), int(sl.streams_fp16.shape[3]))
-            by_shape.setdefault(key, []).append(idx)
+        # Prioritize freshest awake memories (age == 0) first, then older unconsolidated memories uniformly
+        fresh = [idx for idx in eligible if self._slots[idx].age == 0]
+        older = [idx for idx in eligible if self._slots[idx].age > 0]
+        rng.shuffle(fresh)
+        rng.shuffle(older)
+        ordered = fresh + older
+        take_n = min(max(1, int(batch_size)), len(ordered))
+        picked_idxs = ordered[:take_n]
 
-        best_group = max(by_shape.values(), key=len)
-        take_n = min(max(1, int(batch_size)), len(best_group))
-        picked_idxs = rng.sample(best_group, k=take_n)
+        max_t = max(int(self._slots[idx].input_ids.shape[1]) for idx in picked_idxs)
+        max_l = max(int(self._slots[idx].streams_fp16.shape[3]) for idx in picked_idxs)
 
         imgs, nxts, inps, tgts, plens, sts = [], [], [], [], [], []
         for idx in picked_idxs:
             sl = self._slots[idx]
             sl.age += 1
-            st = sl.streams_fp16.float().clone()  # (1, K, 2, L, D)
+            st = sl.streams_fp16.float().clone()  # (1, K, 2, L_i, D)
             if rng.random() < damage_prob:
                 if num_cells >= 3 and rng.random() < 0.5:
                     # Self-Healing Cell Knockout: erase 1 random daughter cell state!
@@ -977,12 +1021,24 @@ class TissueReplayPool:
                 else:
                     # Self-Healing Noise Damage: perturb latent scratchpad Stream 1!
                     st[:, :, 1].add_(torch.randn_like(st[:, :, 1]) * float(damage_noise_std))
+
+            # Strictly-causal right padding to mini-batch `(max_t, max_l)` so ANY distinct episodes mix cleanly!
+            pad_t = max_t - int(sl.input_ids.shape[1])
+            inp_i = F.pad(sl.input_ids, (0, pad_t), value=0) if pad_t > 0 else sl.input_ids
+            tgt_i = F.pad(sl.target_ids, (0, pad_t), value=-100) if pad_t > 0 else sl.target_ids
+            pad_l = max_l - int(st.shape[3])
+            st_i = F.pad(st, (0, 0, 0, pad_l), value=0.0) if pad_l > 0 else st
+
             imgs.append(sl.images)
             nxts.append(sl.next_images)
-            inps.append(sl.input_ids)
-            tgts.append(sl.target_ids)
+            inps.append(inp_i)
+            tgts.append(tgt_i)
             plens.append(sl.prompt_lens)
-            sts.append(st)
+            sts.append(st_i)
+
+        # Refractory clearance: immediately remove episodes that completed consolidation (`age >= max_age`)
+        self._slots = [sl for sl in self._slots if sl.age < self.max_age]
+        self._cursor = self._cursor % max(len(self._slots), 1) if self._slots else 0
 
         return {
             "images": torch.cat(imgs, dim=0).to(device),

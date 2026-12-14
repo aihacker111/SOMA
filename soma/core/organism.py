@@ -102,6 +102,7 @@ class OrganismForwardOutput:
     tissue_div_loss: Optional[torch.Tensor] = None
     tissue_streams_out: Optional[torch.Tensor] = None
     tissue_alive_weights: Optional[torch.Tensor] = None
+    has_vision_mask: Optional[torch.Tensor] = None        # (B,) bool Thalamic sensory-gating mask (True = eyes open)
 
 
 class EvoOrganism(nn.Module):
@@ -469,19 +470,64 @@ class EvoOrganism(nn.Module):
             "max_cells_projected_total": max_proj,
         }
 
+    def _encode_retinal_tokens(self, images: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Biological Thalamic Reticular Nucleus (TRN) Visual Gate (+0 trainable params):
+          - Eyes open (non-zero retinal stimulus, e.g. ARC/Physics/DNA/`/see`/`/cam`): encode via `vision_encoder`.
+          - Eyes closed (dark retina `||I||_inf <= 1e-4`, pure language): silence visual tokens to exact 0.0
+            so inactive retinal slots NEVER inject noise or steal attention from short text prompts!
+        """
+        has_vis = images.detach().abs().amax(dim=(1, 2, 3)) > 1e-4  # (B,) bool
+        if not bool(has_vis.any().item()):
+            bsz = images.shape[0]
+            n_tok = int(getattr(self.vision_encoder, "num_tokens", max(1, (self.image_size // 8) ** 2)))
+            dtype = self.token_emb.weight.dtype
+            return torch.zeros((bsz, n_tok, self.d_model), device=images.device, dtype=dtype), has_vis
+        vis = self.vision_encoder(images)
+        if not bool(has_vis.all().item()):
+            vis = vis * has_vis.to(vis.dtype).view(-1, 1, 1)
+        return vis, has_vis
+
     @torch.no_grad()
     def encode_visual_latent(self, image: torch.Tensor) -> torch.Tensor:
         device = next(self.parameters()).device
         img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
-        return self.vision_encoder(img).mean(dim=1).squeeze(0)
+        vis, _ = self._encode_retinal_tokens(img)
+        return vis.mean(dim=1).squeeze(0)
 
-    def _build_multimodal_mask(self, n_vis: int, n_txt: int, device: torch.device) -> torch.Tensor:
+    def _build_multimodal_mask(
+        self,
+        n_vis: int,
+        n_txt: int,
+        device: torch.device,
+        has_vision: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Thalamic-Gated Multimodal Causal Attention Mask:
+          - Eyes open (`has_vision=True`): text chunks attend to visual tokens + causal past text (full VLM).
+          - Eyes closed (`has_vision=False`): text-to-visual columns are strictly masked (`False`) so softmax
+            gives EXACT 0.0 attention weight to dark retinal slots (bit-identical to pure-text pretraining!).
+        """
         total = n_vis + n_txt
-        mask = torch.zeros((total, total), dtype=torch.bool, device=device)
-        mask[:n_vis, :n_vis] = True
-        mask[n_vis:, :n_vis] = True
-        mask[n_vis:, n_vis:] = torch.tril(torch.ones((n_txt, n_txt), dtype=torch.bool, device=device))
-        return mask
+        tril_txt = torch.tril(torch.ones((n_txt, n_txt), dtype=torch.bool, device=device))
+        if has_vision is None or bool(has_vision.all().item()):
+            mask = torch.zeros((total, total), dtype=torch.bool, device=device)
+            mask[:n_vis, :n_vis] = True
+            mask[n_vis:, :n_vis] = True
+            mask[n_vis:, n_vis:] = tril_txt
+            return mask
+        if not bool(has_vision.any().item()):
+            mask = torch.zeros((total, total), dtype=torch.bool, device=device)
+            mask[:n_vis, :n_vis] = True
+            mask[n_vis:, :n_vis] = False
+            mask[n_vis:, n_vis:] = tril_txt
+            return mask
+        bsz = int(has_vision.shape[0])
+        mask4 = torch.zeros((bsz, 1, total, total), dtype=torch.bool, device=device)
+        mask4[:, :, :n_vis, :n_vis] = True
+        mask4[:, :, n_vis:, :n_vis] = has_vision.to(device=device, dtype=torch.bool).view(bsz, 1, 1, 1)
+        mask4[:, :, n_vis:, n_vis:] = tril_txt.view(1, 1, n_txt, n_txt)
+        return mask4
 
     @staticmethod
     def _compute_load_balance_loss(route_weights: torch.Tensor) -> torch.Tensor:
@@ -692,17 +738,21 @@ class EvoOrganism(nn.Module):
 
         if cached_vis_tokens is not None:
             vis_tokens = cached_vis_tokens
+            has_vision = vis_tokens.detach().abs().amax(dim=(1, 2)) > 1e-4
         else:
             assert images is not None, "Either images or cached_vis_tokens must be provided."
-            vis_tokens = self.vision_encoder(images)
+            vis_tokens, has_vision = self._encode_retinal_tokens(images)
 
         jepa_current = vis_tokens.mean(dim=1)
         n_vis = vis_tokens.shape[1]
 
         jepa_target: Optional[torch.Tensor] = None
-        if next_images is not None:
+        if next_images is not None and bool(has_vision.any().item()):
             with torch.no_grad():
-                jepa_target = self.target_vision_encoder(next_images).mean(dim=1)
+                nxt_has = next_images.detach().abs().amax(dim=(1, 2, 3)) > 1e-4
+                if bool(nxt_has.any().item()):
+                    jt_raw = self.target_vision_encoder(next_images).mean(dim=1)
+                    jepa_target = jt_raw * (has_vision & nxt_has).to(jt_raw.dtype).unsqueeze(-1)
 
         # Sensory Cortex: Raw UTF-8 Bytes + Engram O(1) RAM + Causal Prelude (with Gated DeltaNet!)
         base_txt = self.token_emb(input_ids)
@@ -740,7 +790,7 @@ class EvoOrganism(nn.Module):
         core_txt_run = core_txt
         m_len = core_txt_run.shape[1]
         x = torch.cat([vis_tokens, core_txt_run], dim=1)
-        attn_mask = self._build_multimodal_mask(n_vis, m_len, device)
+        attn_mask = self._build_multimodal_mask(n_vis, m_len, device, has_vision=has_vision)
 
         # Exact index of last real (non-PAD) chunk/token for verifier_head (never reads trailing <PAD>!)
         if pack is not None:
@@ -767,7 +817,8 @@ class EvoOrganism(nn.Module):
         p_mask = ((byte_pos <= p_end_byte.unsqueeze(1)) & valid_byte_mask).to(h_byte.dtype).unsqueeze(-1)
         prompt_ctx_mean = (h_byte * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
 
-        route_feat = 0.25 * jepa_current + 0.75 * prompt_ctx_mean
+        vis_route_w = 0.25 * has_vision.to(h_byte.dtype).unsqueeze(-1)
+        route_feat = vis_route_w * jepa_current + (1.0 - vis_route_w) * prompt_ctx_mean
         route_logits = self.router(route_feat)[:, : self.num_cells]
         route_weights = F.softmax(route_logits, dim=-1)
         lb_loss = self._compute_load_balance_loss(route_weights)
@@ -965,10 +1016,11 @@ class EvoOrganism(nn.Module):
                     jt_g = jepa_target.index_select(0, idx_t) if jepa_target is not None else None
                     rec_g = record_trace and (0 in idxs)
                     rw_g = route_weights.index_select(0, idx_t)
+                    am_g = attn_mask.index_select(0, idx_t) if (attn_mask is not None and attn_mask.ndim == 4) else attn_mask
 
                     if len(pair) >= 2:
                         res = self._run_colony_pair(
-                            pair[0], pair[1], x_g, n_vis, loops, attn_mask, sum_g,
+                            pair[0], pair[1], x_g, n_vis, loops, am_g, sum_g,
                             rw_g[:, pair[0] : pair[0] + 1], rw_g[:, pair[1] : pair[1] + 1],
                             sp_g, rec_g, cell_traces, jt_g, last_valid_idx=lvi_g,
                             asymmetric_colony=asymmetric_colony,
@@ -977,7 +1029,7 @@ class EvoOrganism(nn.Module):
                         # Clean single-cell dispatch when top_k_cells == 1 (never indexes pair[1]!)
                         c0 = pair[0]
                         out_g = self.cells[c0](
-                            x_g, num_visual_tokens=n_vis, loops=loops, attn_mask=attn_mask,
+                            x_g, num_visual_tokens=n_vis, loops=loops, attn_mask=am_g,
                             bus_tokens=sp_g, record_trace=rec_g, summary_token_idx=sum_g,
                             add_persona=True, last_valid_idx=lvi_g,
                         )
@@ -1079,12 +1131,21 @@ class EvoOrganism(nn.Module):
         mid_logits = F.linear(self.final_norm(mid_byte), self.token_emb.weight)
         mtp_logits = self._compute_mtp_logits(coda_out)
 
-        # PAD-Masked Memory Empowerment I(M_write; h_future) + Spore Candidate vector (ZERO <PAD> pollution!)
+        # Exact Prompt-Response Variational Mutual Information I(Prompt; Response) (+0 extra params!):
+        # Aligns the InfoNCE split boundary to `prompt_lens` (when response tokens exist) so every cell in the
+        # tissue is mathematically forced to make response representations maximally informative about its SPECIFIC prompt
+        # (prevents degenerate prompt-blind prior `P(Y|X) ~= P(Y)`!). Falls back to midpoint on prompt-only sequences.
         pos_b = torch.arange(seq_len, device=device).unsqueeze(0)  # (1, T)
         valid_lens_b = valid_byte_mask.long().sum(dim=1).clamp(min=1)  # (B,)
-        mid_split = (valid_lens_b // 2).clamp(min=1).unsqueeze(1)  # (B, 1)
-        first_m = (valid_byte_mask & (pos_b < mid_split)).to(dec_in.dtype).unsqueeze(-1)
-        second_m = (valid_byte_mask & (pos_b >= mid_split)).to(coda_out.dtype).unsqueeze(-1)
+        mid_split = (valid_lens_b // 2).clamp(min=1)  # (B,)
+        if prompt_lens is not None:
+            p_l = prompt_lens.to(device).long().clamp(min=1)
+            use_prompt_split = (p_l < valid_lens_b)
+            eff_split = torch.where(use_prompt_split, p_l, mid_split).unsqueeze(1)
+        else:
+            eff_split = mid_split.unsqueeze(1)
+        first_m = (valid_byte_mask & (pos_b < eff_split)).to(dec_in.dtype).unsqueeze(-1)
+        second_m = (valid_byte_mask & (pos_b >= eff_split)).to(coda_out.dtype).unsqueeze(-1)
         mem_sum = (dec_in * first_m).sum(dim=1) / first_m.sum(dim=1).clamp(min=1.0)
         fut_sum = torch.where(
             second_m.sum(dim=1) > 0.5,
@@ -1139,6 +1200,7 @@ class EvoOrganism(nn.Module):
             tissue_div_loss=tissue_div_loss,
             tissue_streams_out=tissue_streams_out,
             tissue_alive_weights=tissue_alive_weights,
+            has_vision_mask=has_vision,
         )
 
     def forward_text_only(
@@ -1437,6 +1499,7 @@ class EvoOrganism(nn.Module):
         # Chunk-Cache Miss (step 0, new H-Net chunk opened, or H-Net off): run Colony on chunks
         core_txt = pack.chunks if pack is not None else h_byte
         n_vis = cached_vis.shape[1]
+        has_vis_dec = cached_vis.detach().abs().amax(dim=(1, 2)) > 1e-4
         jepa_current = cache.get("jepa_current")
         if jepa_current is None:
             jepa_current = cached_vis.mean(dim=1)
@@ -1445,7 +1508,7 @@ class EvoOrganism(nn.Module):
         core_txt_run = core_txt
         m_len = core_txt_run.shape[1]
         x = torch.cat([cached_vis, core_txt_run], dim=1)
-        attn_mask = self._build_multimodal_mask(n_vis, m_len, device)
+        attn_mask = self._build_multimodal_mask(n_vis, m_len, device, has_vision=has_vis_dec)
 
         p_end_byte = (prompt_lens.to(device).long() - 1).clamp(min=0, max=seq_len - 1)
         last_real_byte = (valid_byte_mask.long().sum(dim=1) - 1).clamp(min=0, max=seq_len - 1)
@@ -1464,7 +1527,8 @@ class EvoOrganism(nn.Module):
             byte_pos = torch.arange(seq_len, device=device).unsqueeze(0)
             p_mask = ((byte_pos <= p_end_byte.unsqueeze(1)) & valid_byte_mask).to(h_byte.dtype).unsqueeze(-1)
             prompt_ctx_mean = (h_byte * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
-            route_feat = 0.25 * jepa_current + 0.75 * prompt_ctx_mean
+            vis_rw = 0.25 * has_vis_dec.to(h_byte.dtype).unsqueeze(-1)
+            route_feat = vis_rw * jepa_current + (1.0 - vis_rw) * prompt_ctx_mean
             route_weights = F.softmax(self.router(route_feat)[:, : self.num_cells], dim=-1)
             spore_tokens = (
                 self.spore_bank.retrieve_spores(route_feat, top_k=2, min_sim=0.30)
@@ -1662,7 +1726,7 @@ class EvoOrganism(nn.Module):
         try:
             device = input_ids.device
             bsz, seq_len = input_ids.shape
-            vis_tokens = self.vision_encoder(images)
+            vis_tokens, has_vis = self._encode_retinal_tokens(images)
             n_vis = vis_tokens.shape[1]
             base_txt = self.token_emb(input_ids)
             h_byte = self._run_shell_blocks(self.prelude, base_txt + self.engram_ram(input_ids, base_txt), attn_mask=None)
@@ -1672,7 +1736,7 @@ class EvoOrganism(nn.Module):
             core_txt = pack.chunks if pack is not None else h_byte
             m_len = core_txt.shape[1]
             x = torch.cat([vis_tokens, core_txt], dim=1)
-            attn_mask = self._build_multimodal_mask(n_vis, m_len, device)
+            attn_mask = self._build_multimodal_mask(n_vis, m_len, device, has_vision=has_vis)
 
             p_end_byte = (prompt_lens.to(device).long() - 1).clamp(min=0, max=seq_len - 1) if prompt_lens is not None else torch.full((bsz,), seq_len - 1, dtype=torch.long, device=device)
             p_end_chunk = pack.chunk_idx.gather(1, p_end_byte.unsqueeze(1)).squeeze(1).clamp(min=0, max=m_len - 1) if pack is not None else p_end_byte.clamp(min=0, max=m_len - 1)
@@ -2052,7 +2116,7 @@ class EvoOrganism(nn.Module):
         device = next(self.parameters()).device
         img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
 
-        cached_vis = self.vision_encoder(img)
+        cached_vis, _ = self._encode_retinal_tokens(img)
         jepa_vec = cached_vis.mean(dim=1).squeeze(0).detach().cpu()
 
         # Byte sequences are ~3.5-4x longer than BPE; scale max_new_tokens gracefully for byte codec
@@ -2147,7 +2211,7 @@ class EvoOrganism(nn.Module):
                 record_trace=(step_i == 0),
                 latent_steps=0,
                 cache=decode_cache,
-                eq_breadth=eq_breadth if (step_i == 0 or phase == "think") else 1,
+                eq_breadth=eq_breadth if (step_i == 0) else 1,
             )
             active_cells = meta["active_cells"]
             last_colony_share = float(meta["colony_primary_share"])
@@ -2173,6 +2237,8 @@ class EvoOrganism(nn.Module):
                             "active_cells": active_cells,
                             "fsq_symbols": last_symbols or [],
                             "emergent": ut,
+                            "fixed_point_residual": round(last_fp_residual, 4),
+                            "tissue_alive_shares": last_tissue_shares,
                         },
                     )
 
@@ -2309,7 +2375,7 @@ class EvoOrganism(nn.Module):
         device = next(self.parameters()).device
         img = image.unsqueeze(0).to(device) if image.dim() == 3 else image.to(device)
 
-        cached_vis_1 = self.vision_encoder(img)
+        cached_vis_1, _ = self._encode_retinal_tokens(img)
         jepa_vec = cached_vis_1.mean(dim=1).squeeze(0).detach().cpu()
         cached_vis = cached_vis_1.expand(g, -1, -1).contiguous()
 

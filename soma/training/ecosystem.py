@@ -1538,7 +1538,7 @@ class ProofGuidedEcosystem:
 
         def _extract_route_feat(imgs_t: torch.Tensor, inp_t: torch.Tensor, plens_t: torch.Tensor) -> torch.Tensor:
             with torch.no_grad():
-                vis = self.organism.vision_encoder(imgs_t)
+                vis, has_vis = self.organism._encode_retinal_tokens(imgs_t)
                 jepa_cur = vis.mean(dim=1)
                 base_txt = self.organism.token_emb(inp_t)
                 h_byte = self.organism._run_shell_blocks(
@@ -1550,7 +1550,8 @@ class ProofGuidedEcosystem:
                 byte_pos = torch.arange(inp_t.shape[1], device=self.runtime.device).unsqueeze(0)
                 pm = ((byte_pos <= p_end_b.unsqueeze(1)) & vm).to(h_byte.dtype).unsqueeze(-1)
                 p_mean = (h_byte * pm).sum(dim=1) / pm.sum(dim=1).clamp(min=1.0)
-                return (0.25 * jepa_cur + 0.75 * p_mean).detach()
+                vis_rw = 0.25 * has_vis.to(h_byte.dtype).unsqueeze(-1)
+                return (vis_rw * jepa_cur + (1.0 - vis_rw) * p_mean).detach()
 
         prev_reqs = [(p, p.requires_grad) for p in self.organism.parameters()]
         for p, _ in prev_reqs:

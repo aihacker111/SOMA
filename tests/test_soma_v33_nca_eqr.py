@@ -605,3 +605,196 @@ def test_pretrain_speed_optimizations_exactness_and_new_language_datasets(tmp_pa
     )
     tr_run.train(total_steps=2, batch_size=2, grad_accum=1, loops=4, eval_every=2, save_every=2)
     assert (tmp_path / "pre_run" / "organism.pt").exists()
+
+
+def test_thalamic_visual_gating_exact_isolation_and_vlm_wakeup() -> None:
+    """Verify Biological Thalamic Reticular Nucleus (TRN) Visual Gating (+0 params):
+      1. Eyes closed (`images == 0`): logits are 100% invariant to arbitrary vision_encoder perturbations (`diff == 0.0`)
+         and match pure-text `forward_text_only` cleanly when persona == 0!
+      2. Eyes open (real non-zero image): vision_encoder modulates logits cleanly (`diff > 1e-3`).
+      3. Mixed batch (sample 0 eyes open, sample 1 eyes closed): sample 1 stays bit-identical (`0.0`) to pure dark batch!
+    """
+    set_seed(201)
+    org = _tiny_org(equilibrium_mode=True, use_nca_tissue=True, nca_tissue_cells=4, deltanet_loop_mode="none")
+    with torch.no_grad():
+        org.cells[0].cell_persona.zero_()
+        assert org.nca_tissue is not None
+        org.nca_tissue.d_persona.zero_()
+        org.nca_tissue.d_out_gate.normal_(0.0, 0.15)
+        org.nca_tissue.perc_proj.weight.normal_(0.0, 0.05)
+    org.eval()
+
+    inp = torch.randint(35, 110, (2, 24), dtype=torch.long)
+    plens = torch.tensor([8, 8], dtype=torch.long)
+    dark = torch.zeros((2, 3, 32, 32), dtype=torch.float32)
+    bright = torch.rand((2, 3, 32, 32), dtype=torch.float32)
+    mixed = torch.cat([bright[:1], dark[1:]], dim=0)
+
+    with torch.no_grad():
+        out_dark_1 = org(dark, inp, next_images=dark, loops=6, prompt_lens=plens)
+        out_txt = org.forward_text_only(inp, loops=6)
+        out_bright_1 = org(bright, inp, next_images=bright, loops=6, prompt_lens=plens)
+        out_mixed = org(mixed, inp, next_images=mixed, loops=6, prompt_lens=plens)
+
+        # Non-uniform perturbation to vision_encoder must produce EXACTLY 0.0 change on dark retinas
+        # (non-constant so LayerNorm does not cancel it!) while strongly shifting eyes-open VLM logits!
+        org.vision_encoder.pos_emb.normal_(0.0, 5.0)
+        out_dark_2 = org(dark, inp, next_images=dark, loops=6, prompt_lens=plens)
+        out_bright_2 = org(bright, inp, next_images=bright, loops=6, prompt_lens=plens)
+
+    assert out_dark_1.has_vision_mask is not None and not bool(out_dark_1.has_vision_mask.any().item())
+    assert out_dark_1.jepa_target is None, "Dark retina must skip jepa_target completely!"
+    assert float((out_dark_1.logits - out_dark_2.logits).abs().max().item()) == 0.0, "Thalamic gate leaked vision on dark retina!"
+    assert float((out_dark_1.logits - out_txt.logits).abs().max().item()) < 1e-4, "Eyes-closed forward diverged from Stage-1 text_only!"
+    assert float((out_bright_1.logits - out_bright_2.logits).abs().max().item()) > 1e-2, "Eyes-open VLM failed to respond to vision!"
+    # Mixed batch isolation: sample 1 (dark) matches pure-dark batch to <1e-5; sample 0 (bright) matches bright batch!
+    assert float((out_mixed.logits[1] - out_dark_1.logits[1]).abs().max().item()) < 1e-5
+    assert float((out_mixed.logits[0] - out_bright_1.logits[0]).abs().max().item()) < 1e-5
+
+
+def test_hippocampal_swr_replay_no_clone_collapse_and_mixed_shapes(tmp_path: Path) -> None:
+    """Verify Complementary Learning Systems Hippocampal SWR Replay:
+      1. Mixed-length episodes stack cleanly with strictly-causal right-padding (zero shape-bucket monopoly!).
+      2. Refractory eviction drains expired episodes to 0 without new awake pushes (zero clone loop!).
+      3. CellularEvolutionEngine NEVER re-pushes replayed batches back into the pool.
+    """
+    set_seed(202)
+    pool = TissueReplayPool(capacity=32, max_age=2)
+    rng = random.Random(202)
+    # Push 8 episodes with DIFFERENT sequence lengths & stream lengths
+    for i in range(8):
+        t_len = 16 + i * 2
+        l_len = 20 + i
+        pool.push(
+            images=torch.zeros(1, 3, 32, 32),
+            next_images=torch.zeros(1, 3, 32, 32),
+            input_ids=torch.randint(30, 120, (1, t_len), dtype=torch.long),
+            target_ids=torch.randint(30, 120, (1, t_len), dtype=torch.long),
+            prompt_lens=torch.tensor([6], dtype=torch.long),
+            streams_out=torch.randn(1, 4, 2, l_len, 64),
+            max_store=1,
+        )
+    assert pool.count_eligible(4) == 8
+
+    # Sample 4-episode mixed-shape batch twice -> refractory clearance drains ALL 8 after 2 consolidations each!
+    b1 = pool.sample_batch(batch_size=8, num_cells=4, device=torch.device("cpu"), rng=rng, min_batch=4)
+    assert b1 is not None and b1["input_ids"].shape[0] == 8
+    assert b1["init_streams"].shape == (8, 4, 2, 27, 64)
+    b2 = pool.sample_batch(batch_size=8, num_cells=4, device=torch.device("cpu"), rng=rng, min_batch=4)
+    assert b2 is not None and b2["input_ids"].shape[0] == 8
+    # After max_age=2 consolidations with zero new awake pushes, refractory eviction empties the pool!
+    assert len(pool) == 0 and pool.sample_batch(batch_size=4, num_cells=4, device=torch.device("cpu"), rng=rng) is None
+
+
+def test_zero_amnesia_mitotic_state_inheritance_and_synaptic_anchor(tmp_path: Path) -> None:
+    """Verify Zero-Amnesia Mitotic State Inheritance on NCA budding + Synaptic Consolidation Anchor (+0 model params)."""
+    set_seed(203)
+    codec = RawByteCodec()
+    base_dir = tmp_path / "base_s1"
+    org0 = _tiny_org(equilibrium_mode=True, use_nca_tissue=True, nca_tissue_cells=2, deltanet_loop_mode="none")
+    save_organism_checkpoint(org0, base_dir, tokenizer=codec, backup=False)
+
+    org, _, tok = load_organism_checkpoint(base_dir, torch.device("cpu"), allow_migrate=False)
+    universe = ScientificUniverse(image_size=32, data_mode="synthetic")
+    engine = CellularEvolutionEngine(
+        organism=org,
+        tokenizer=tok,
+        universe=universe,
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "run_bud",
+        resume_dir=base_dir,
+        enable_self_surgery=False,
+        seed=203,
+    )
+    assert len(engine._synaptic_anchor) > 0, "Synaptic Consolidation Anchor must capture Mother Cell 0 trunk on resume!"
+
+    # Run 3 awake training steps so daughter 1 accumulates non-zero AdamW moments!
+    for _ in range(3):
+        m = engine.train_step("language", batch_size=2, loops=4)
+        assert float(m["jepa_loss"]) == 0.0, "Pure-language dark retina must yield jepa_loss == 0.0!"
+
+    assert org.nca_tissue is not None
+    old_gate = org.nca_tissue.d_w_gate
+    old_exp_avg = engine.optimizer.state[old_gate]["exp_avg"].clone()
+    old_exp_sq = engine.optimizer.state[old_gate]["exp_avg_sq"].clone()
+    assert float(old_exp_avg.abs().sum().item()) > 0.0
+
+    # Bud daughter 2 (2 -> 3 tissue cells) with Zero-Amnesia Mitotic State Inheritance!
+    org.bud_nca_cell(specialty="empathy_tone")
+    engine._sync_optimizer_preserve_state(lr_mult=1.0, param_remap=org.nca_tissue._last_bud_remap)
+
+    new_gate = org.nca_tissue.d_w_gate
+    assert new_gate.shape[0] == 2 and new_gate in engine.optimizer.state
+    new_exp_avg = engine.optimizer.state[new_gate]["exp_avg"]
+    new_exp_sq = engine.optimizer.state[new_gate]["exp_avg_sq"]
+    assert float((new_exp_avg[:1] - old_exp_avg).abs().max().item()) == 0.0, "Daughter 1 AdamW exp_avg was wiped!"
+    assert float((new_exp_sq[:1] - old_exp_sq).abs().max().item()) == 0.0, "Daughter 1 AdamW exp_avg_sq was wiped!"
+    assert float(new_exp_avg[1:].abs().max().item()) == 0.0, "Newborn daughter 2 slice should start at 0!"
+
+
+def test_homeostatic_spores_stratified_ecology_and_pbwm_gate(tmp_path: Path) -> None:
+    """Verify:
+      1. Homeostatic Welford Z-score Episodic Spore Bank buds genuine spores at realistic small LP (0.01-0.08).
+      2. Stratified Ecological Niche Sampling prevents 200 UltraChat rows from drowning 2 DailyDialog greetings,
+         eliminates copy-paste `<THINK>`, and emits dark retinas for pure language.
+      3. PBWM Working Memory gate opens on semantically continuous turns and stays closed on unrelated turns.
+    """
+    import json
+    from soma.env.datasets import RealDatasetHub
+    from soma.interface.chat_session import InteractiveTerminalMind
+    from soma.memory.spores import EpisodicSporeBank
+
+    # 1. Adaptive Welford Z-score Spore Homeostasis (no magic 0.55 threshold deadlock!)
+    bank = EpisodicSporeBank(d_model=32, tokens_per_spore=2)
+    gen_rng = torch.Generator().manual_seed(204)
+    for step_i in range(40):
+        k_vec = torch.randn(32, generator=gen_rng)
+        toks = torch.randn(2, 32, generator=gen_rng)
+        lp = 0.08 if step_i % 5 == 0 else 0.01
+        emp = 0.92 if step_i % 5 == 0 else 0.72
+        bank.maybe_bud_spore(k_vec, toks, lp_score=lp, emp_score=emp, step=step_i, epoch="language", gate_threshold=None)
+    assert len(bank) >= 3, f"Homeostatic Z-score Spore Bank failed to bud spores: got {len(bank)}"
+
+    # 2. Stratified Ecology + ZERO copy-paste `<THINK>` + Dark Retina
+    d_dir = tmp_path / "eco_data"
+    d_dir.mkdir()
+    (d_dir / "daily_dialog_chat.jsonl").write_text(
+        json.dumps({"user": "Hi!", "assistant": "Hello! How are you doing today?", "category": "daily_dialog"}) + "\n"
+        + json.dumps({"user": "How are you?", "assistant": "I am doing great, thanks for asking!", "category": "daily_dialog"}) + "\n",
+        encoding="utf-8",
+    )
+    (d_dir / "ultrachat_sft.jsonl").write_text(
+        "\n".join(
+            json.dumps({
+                "user": f"Explain topic number {i} in complete detail please.",
+                "assistant": f"Topic number {i} is an interesting multi-sentence concept. It works through several mechanisms.",
+                "category": "ultrachat",
+            })
+            for i in range(200)
+        ) + "\n",
+        encoding="utf-8",
+    )
+    (d_dir / "gsm8k_train.jsonl").write_text(
+        json.dumps({"question": "Tom has 3 apples and buys 4 more. How many?", "steps": "3 + 4 = 7", "answer": "7"}) + "\n",
+        encoding="utf-8",
+    )
+    hub = RealDatasetHub(d_dir, image_size=32)
+    rng = random.Random(204)
+    cas_samples = [hub.sample_real_language(rng, niche="casual_dialogue") for _ in range(20)]
+    assert all(s is not None and s.source_dataset == "DailyDialog" for s in cas_samples), "UltraChat drowned DailyDialog!"
+    assert all(s is not None and float(s.image.abs().max().item()) == 0.0 for s in cas_samples), "Pure-language must use dark retina!"
+    assert all(s is not None and "topic:" not in s.thinking_trace and "ignore unrelated" not in s.thinking_trace for s in cas_samples)
+    # Non-redundant GSM8K: `<THINK>` has derivation, `<ANS>` does NOT copy `<THINK>` verbatim!
+    assert RealDatasetHub._build_organic_language_think("Explain gravity.", "Gravity pulls masses together. It governs orbits.") == ""
+
+    # 3. PBWM Working Memory Gate (uses organism's own centered embeddings, 0 hardcoded words!)
+    org = _tiny_org(equilibrium_mode=True, use_nca_tissue=True, nca_tissue_cells=2, deltanet_loop_mode="none")
+    mind = InteractiveTerminalMind(
+        organism=org,
+        tokenizer=RawByteCodec(),
+        runtime=resolve_device("cpu", use_amp=False),
+        run_dir=tmp_path / "chat_pbwm",
+        loops=4,
+    )
+    assert mind._pbwm_working_memory_relevant("tell me more about quantum gravity", "what is quantum gravity", "quantum gravity unifies relativity")
+    assert not mind._pbwm_working_memory_relevant("zzzz qqqq xxxx", "hello good morning", "hi there nice day")

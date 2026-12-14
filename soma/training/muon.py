@@ -366,11 +366,15 @@ def sync_hybrid_muon_optimizer(
     muon_lr_mult: float = 1.0,
     weight_decay: float = 0.04,
     group_lr_scales: Optional[Dict[int, float]] = None,
+    param_remap: Optional[Iterable[Tuple[nn.Parameter, nn.Parameter]]] = None,
 ) -> HybridMuonAdamW:
     """
-    Synchronize optimizer param groups after mitosis, apoptosis, or surgery WITHOUT wiping momentum/Adam states!
-    Every surviving Parameter keeps its exact `optimizer.state[p]` buffers intact; only removed params are pruned
-    and newly spawned cell parameters start fresh.
+    Synchronize optimizer param groups after mitosis, NCA tissue budding, apoptosis, or surgery WITHOUT wiping
+    momentum/Adam states!
+      - Every surviving Parameter keeps its exact `optimizer.state[p]` buffers intact.
+      - When `param_remap` maps expanded NCA Tissue tensors `(old_p -> new_p)` (grown along dim 0 during budding),
+        copies 100% of existing daughters' `exp_avg / exp_avg_sq / momentum_buffer` slices `[:old_n]` into `new_p`
+        (Zero-Amnesia Mitotic State Inheritance!) while initializing only the newborn daughter's slice to zeros.
     """
     new_groups = _partition_muon_groups(
         named_params,
@@ -379,8 +383,27 @@ def sync_hybrid_muon_optimizer(
         weight_decay=weight_decay,
         group_lr_scales=group_lr_scales,
     )
+    if param_remap:
+        for old_p, new_p in param_remap:
+            if old_p is new_p or old_p not in optimizer.state:
+                continue
+            old_st = optimizer.state[old_p]
+            new_st: Dict[str, object] = {}
+            for k_st, v_st in old_st.items():
+                if isinstance(v_st, torch.Tensor) and v_st.shape == old_p.shape and new_p.ndim == old_p.ndim and new_p.shape[1:] == old_p.shape[1:]:
+                    grown = torch.zeros(new_p.shape, device=v_st.device, dtype=v_st.dtype)
+                    n_copy = min(old_p.shape[0], new_p.shape[0])
+                    if n_copy > 0:
+                        grown[:n_copy].copy_(v_st[:n_copy])
+                    new_st[k_st] = grown
+                elif isinstance(v_st, torch.Tensor):
+                    new_st[k_st] = v_st.clone()
+                else:
+                    new_st[k_st] = v_st
+            optimizer.state[new_p] = new_st
+
     live_ids = {id(p) for g in new_groups for p in g["params"]}  # type: ignore[union-attr]
-    # Prune dead parameters (e.g. removed via apoptosis/merge) while keeping 100% of surviving states
+    # Prune dead parameters (e.g. removed via apoptosis/merge/expansion) while keeping 100% of surviving states
     stale_keys = [p for p in list(optimizer.state.keys()) if id(p) not in live_ids]
     for p in stale_keys:
         del optimizer.state[p]

@@ -51,6 +51,10 @@ class EpisodicSporeBank:
         self._meta: List[SporeMetadata] = []
         self._key_mat_cache: Optional[torch.Tensor] = None
         self._tok_mat_cache: Optional[torch.Tensor] = None
+        # Biological Intrinsic Plasticity / Homeostatic Spike Threshold (Welford running mean/var, 0 params!)
+        self._sal_count: int = 0
+        self._sal_mean: float = 0.0
+        self._sal_m2: float = 0.0
 
     def __len__(self) -> int:
         return len(self._keys)
@@ -76,16 +80,37 @@ class EpisodicSporeBank:
         epoch: str = "life",
         cell_idx: int = 0,
         snippet: str = "",
-        gate_threshold: float = 0.22,
+        gate_threshold: Optional[float] = None,
         force: bool = False,
+        z_sigma: float = 0.75,
     ) -> bool:
         """
         Bud a new Episodic Spore ONLY when combined ZPD Learning Progress + Memory Empowerment passes gate
         AND the concept is not already duplicated in the spore bank (prevents Noisy-TV memory pollution!).
+        When `gate_threshold is None`, uses Biological Intrinsic Plasticity (adaptive running Welford Z-score
+        `salience >= mu + z_sigma * sigma`, firing on the top ~20% most informative awake episodes without
+        any brittle hardcoded threshold!).
         """
         salience = 0.55 * max(0.0, float(lp_score)) + 0.45 * max(0.0, float(emp_score))
-        if (not force) and salience < gate_threshold:
-            return False
+        # Update Welford online mean & variance BEFORE gating (homeostatic firing-rate adaptation!)
+        self._sal_count += 1
+        delta = salience - self._sal_mean
+        self._sal_mean += delta / float(self._sal_count)
+        self._sal_m2 += delta * (salience - self._sal_mean)
+
+        if not force:
+            if gate_threshold is not None:
+                if salience < float(gate_threshold):
+                    return False
+            else:
+                if self._sal_count >= 12:
+                    std = (self._sal_m2 / max(self._sal_count - 1, 1)) ** 0.5
+                    eff_thresh = self._sal_mean + float(z_sigma) * max(std, 1e-3)
+                else:
+                    # Initial baseline calibration window: allow genuinely salient episodes (> 0.25)
+                    eff_thresh = 0.25
+                if salience < eff_thresh:
+                    return False
 
         k_cpu = F.normalize(key_vec.detach().float().cpu().reshape(-1), dim=-1)
         if k_cpu.numel() != self.d_model:

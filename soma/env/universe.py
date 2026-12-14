@@ -364,8 +364,6 @@ class ScientificUniverse:
         )
 
     def _sample_language_fallback(self, rng: random.Random) -> ScientificSample:
-        from .datasets import render_text_structure_32
-
         items = [
             ("why do objects fall?", "gravity pulls mass downward toward earth", "gravity"),
             ("what stores genetic code?", "dna carries hereditary instructions in cells", "dna"),
@@ -375,13 +373,14 @@ class ScientificUniverse:
             ("why use loops?", "repeated steps refine an algorithm state", "iteration"),
         ]
         q, exp, ans = rng.choice(items)
+        dark_retina = torch.zeros((3, self.image_size, self.image_size), dtype=torch.float32)
         return ScientificSample(
             epoch="language",
             prompt=f"<LANG>{q}|",
             thinking_trace=exp,
             target_expr=ans,
-            image=torch.from_numpy(render_text_structure_32(q, accent_channel=1, size=self.image_size)),
-            next_image=torch.from_numpy(render_text_structure_32(exp, accent_channel=2, size=self.image_size)),
+            image=dark_retina.clone(),
+            next_image=dark_retina.clone(),
             ood_x=[],
             ood_y=[],
             concept_tags=("language", "science_explanation"),

@@ -2213,36 +2213,25 @@ class RealDatasetHub:
     @staticmethod
     def _build_organic_language_think(user_text: str, assistant_text: str) -> str:
         """
-        Derive a genuine premise/reasoning trace directly from the dataset pair (ZERO boilerplate like
-        'answer clearly and warmly'!). Short casual single-sentence replies return '' (direct System-1 `<ANS>`),
-        while explanatory or multi-sentence turns extract real key concepts & first-premise structure.
+        Information-Bottleneck Dual-Process Rule (ZERO copy-paste shortcut!):
+          - Never fabricate `<THINK>` by copying the opening sentence of `assistant_text` (which lets
+            teacher-forced `<ANS>` achieve fake ~0.05 loss by copying `<THINK>` instead of reading the prompt!).
+          - Pure conversational / Q&A `(user -> assistant)` turns with no separate derivation use System-1 +
+            silent continuous `<LATENT>` equilibrium loops (`""` -> direct `<ANS>...</ANS>`).
+          - Verbal `<THINK>` is reserved strictly for genuinely non-redundant intermediate reasoning
+            (e.g. step-by-step arithmetic derivations or true typo repair).
         """
-        a_s = (assistant_text or "").strip()
-        u_s = (user_text or "").strip()
-        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", a_s) if s.strip()]
-        has_reasoning_cue = any(
-            cue in a_s.lower()
-            for cue in (" because ", " therefore ", " however ", " first,", " means ", " causes ", " helps ", " step ")
-        )
-        if len(a_s) <= 68 and len(sents) <= 1 and not has_reasoning_cue:
-            return ""
-        _stop = {
-            "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "have",
-            "has", "you", "your", "can", "will", "not", "but", "what", "how", "about", "there",
-        }
-        q_keys = [w for w in re.findall(r"[a-zA-Z0-9']+", u_s.lower()) if len(w) >= 4 and w not in _stop][:4]
-        lead = sents[0][:92] if sents else a_s[:92]
-        if q_keys:
-            return f"topic: {' '.join(q_keys)} -> {lead}"[:120]
-        return f"premise: {lead}"[:120]
+        _ = (user_text, assistant_text)
+        return ""
 
     def sample_real_language(self, rng: random.Random, niche: Optional[str] = None):
         from .typo_mutator import mutate_human_typos
         from .universe import ScientificSample
         from soma.memory.mini_rag import MiniRAGTruthStore
 
-        # Partition real open language datasets into genuine functional niches (ZERO hardcoded dialogue scripts!):
-        # Expanded length window (user <= 150, assistant <= 280) preserves rich multi-sentence explanations!
+        # Stratified Ecological Niche Sampling:
+        # Each dataset species retains its own habitat so a 25K corpus (UltraChat) can NEVER drown out
+        # smaller high-value everyday conversation habitats (DailyDialog / Everyday-Chat)!
         if not hasattr(self, "_primary_chat_pool"):
             raw_primary = (
                 self.daily_dialog_chat
@@ -2256,27 +2245,51 @@ class RealDatasetHub:
                 + self.slimorca_chat
             )
             self._primary_chat_pool = [c for c in raw_primary if len(c.user) <= 155 and len(c.assistant) <= 280] or raw_primary
-            self._casual_chat_pool = [
-                c
-                for c in (self.daily_dialog_chat + self.everyday_chat + self.ultrachat_chat)
-                if len(c.user) <= 130 and len(c.assistant) <= 240
-            ] or self._primary_chat_pool
+            dd_clean = [c for c in self.daily_dialog_chat if len(c.user) <= 120 and len(c.assistant) <= 200]
+            ev_clean = [c for c in self.everyday_chat if len(c.user) <= 120 and len(c.assistant) <= 200]
+            self._multi_turn_pool = [c for c in self.ultrachat_chat if len(c.user) <= 150 and len(c.assistant) <= 260]
+            self._casual_species = [p for p in (dd_clean, ev_clean) if p]
+            if not self._casual_species:
+                fallback_cas = self._multi_turn_pool or self._primary_chat_pool
+                self._casual_species = [fallback_cas] if fallback_cas else []
+            self._casual_chat_pool = (dd_clean + ev_clean) or self._multi_turn_pool or self._primary_chat_pool
             self._empathy_chat_pool = [
                 c for c in self.empathetic_chat if len(c.user) <= 145 and len(c.assistant) <= 260
             ] or self.empathetic_chat
-            self._instruct_chat_pool = [
-                c
-                for c in (self.no_robots_chat + self.smoltalk_chat + self.ultrachat_chat + self.openhermes_chat)
-                if len(c.user) <= 155 and len(c.assistant) <= 280
-            ] or self._primary_chat_pool
-            self._explain_chat_pool = [
-                c
-                for c in (self.dolly_chat + self.oasst2_chat + self.openhermes_chat + self.slimorca_chat + self.smoltalk_chat)
-                if 70 <= len(c.assistant) <= 280
-            ] or self._primary_chat_pool
-            self._verbal_reason_pool = [
-                c for c in (self.slimorca_chat + self.openhermes_chat) if 48 <= len(c.assistant) <= 280
-            ] or self._explain_chat_pool
+            self._instruct_species = [
+                p
+                for p in (
+                    [c for c in self.no_robots_chat if len(c.user) <= 155 and len(c.assistant) <= 280],
+                    [c for c in self.smoltalk_chat if len(c.user) <= 155 and len(c.assistant) <= 280],
+                    [c for c in self.dolly_chat if len(c.user) <= 155 and len(c.assistant) <= 280],
+                    [c for c in self.oasst2_chat if len(c.user) <= 155 and len(c.assistant) <= 280],
+                    [c for c in self.openhermes_chat if len(c.user) <= 155 and len(c.assistant) <= 280],
+                    self._multi_turn_pool,
+                )
+                if p
+            ] or ([self._primary_chat_pool] if self._primary_chat_pool else [])
+            self._instruct_chat_pool = [c for p in self._instruct_species for c in p] or self._primary_chat_pool
+            self._explain_species = [
+                p
+                for p in (
+                    [c for c in self.dolly_chat if 70 <= len(c.assistant) <= 280],
+                    [c for c in self.oasst2_chat if 70 <= len(c.assistant) <= 280],
+                    [c for c in self.openhermes_chat if 70 <= len(c.assistant) <= 280],
+                    [c for c in self.slimorca_chat if 70 <= len(c.assistant) <= 280],
+                    [c for c in self.smoltalk_chat if 70 <= len(c.assistant) <= 280],
+                )
+                if p
+            ] or ([self._primary_chat_pool] if self._primary_chat_pool else [])
+            self._explain_chat_pool = [c for p in self._explain_species for c in p] or self._primary_chat_pool
+            self._verbal_reason_species = [
+                p
+                for p in (
+                    [c for c in self.slimorca_chat if 48 <= len(c.assistant) <= 280],
+                    [c for c in self.openhermes_chat if 48 <= len(c.assistant) <= 280],
+                )
+                if p
+            ] or self._explain_species
+            self._verbal_reason_pool = [c for p in self._verbal_reason_species for c in p] or self._explain_chat_pool
         has_chat = bool(self._primary_chat_pool or self._empathy_chat_pool)
         if not has_chat and not self.sciq and not self.squad_mem_chat:
             return None
@@ -2291,13 +2304,19 @@ class RealDatasetHub:
             ]
 
         lvl = max(0.0, min(1.0, float(getattr(self, "typo_curriculum_level", 0.30))))
-        typo_prob = 0.08 + 0.10 * lvl
+        # Gentle organic typo noise (4-6% default) so clean English dominates prompt attention!
+        typo_prob = 0.03 + 0.04 * lvl
+        dark_retina = torch.zeros((3, self.image_size, self.image_size), dtype=torch.float32)
+
+        def _pick_species(species_list: List[List[ChatRecord]]) -> ChatRecord:
+            habitat = rng.choice(species_list)
+            return rng.choice(habitat)
 
         def _maybe_mutate(clean_q: str, base_think: str, allow_typo: bool = True, force_typo: bool = False) -> Tuple[str, str]:
             if (not allow_typo) or len(clean_q.strip()) < 6:
                 return clean_q, base_think
-            p_mut = 0.75 if force_typo else min(0.20, typo_prob)
-            q_out, was_mut = mutate_human_typos(clean_q, rng, prob=p_mut, intensity=max(lvl, 0.55 if force_typo else lvl))
+            p_mut = 0.65 if force_typo else min(0.08, typo_prob)
+            q_out, was_mut = mutate_human_typos(clean_q, rng, prob=p_mut, intensity=max(lvl, 0.50 if force_typo else lvl))
             if was_mut:
                 return q_out, (f"fix: {clean_q} | {base_think}" if base_think else f"fix: {clean_q}")
             return q_out, base_think
@@ -2313,29 +2332,23 @@ class RealDatasetHub:
         def _make_chat_sample(rec_c, force_distractor: bool = False, force_typo: bool = False, tag_extra: str = "conversation"):
             base_think = self._build_organic_language_think(rec_c.user, rec_c.assistant)
             u_in, think_out = _maybe_mutate(rec_c.user, base_think, allow_typo=True, force_typo=force_typo)
-            if self._rom_drill_facts and (force_distractor or rng.random() < 0.10):
+            if self._rom_drill_facts and (force_distractor or rng.random() < 0.03):
+                # True biological selective attention: silently ignore irrelevant `<MEM>` (ZERO hardcoded boilerplate!)
                 _, distractor_fact = rng.choice(self._rom_drill_facts)
                 p_str = f"<MEM>ROM:{distractor_fact[:100]}</MEM><LANG>{u_in}|"
-                think_out = f"ignore unrelated memory | {think_out}" if think_out else "ignore unrelated memory"
             elif rec_c.prev_user and rec_c.prev_assistant and rng.random() < 0.75:
                 # GENUINE Coherent Multi-Turn Working Memory from UltraChat/OpenHermes matching `chat_session.py`!
                 prev_ctx = f"Prev: U:{rec_c.prev_user[:56]} | A:{rec_c.prev_assistant[:72]}"
                 p_str = f"<MEM>{prev_ctx}</MEM><LANG>{u_in}|"
-            elif has_chat and len(self._casual_chat_pool) >= 2 and rng.random() < 0.08:
-                prev_c = rng.choice(self._casual_chat_pool)
-                prev_ctx = f"Prev: U:{prev_c.user[:48]} | A:{prev_c.assistant[:64]}"
-                p_str = f"<MEM>{prev_ctx}</MEM><LANG>{u_in}|"
             else:
                 p_str = f"<LANG>{u_in}|"
-            img = render_text_structure_32(u_in, accent_channel=1, size=self.image_size)
-            nxt = render_text_structure_32(rec_c.assistant, accent_channel=2, size=self.image_size)
             return ScientificSample(
                 epoch="language",
                 prompt=p_str,
                 thinking_trace=think_out,
                 target_expr=rec_c.assistant,
-                image=torch.from_numpy(img),
-                next_image=torch.from_numpy(nxt),
+                image=dark_retina.clone(),
+                next_image=dark_retina.clone(),
                 ood_x=[],
                 ood_y=[],
                 concept_tags=("language", tag_extra),
@@ -2346,37 +2359,36 @@ class RealDatasetHub:
         # Explicit 8-Niche Ecological Routing (used by Language-Only 8-Planet Ecosystem & balanced default mix!)
         n_key = (niche or "").strip().lower()
         if n_key == "casual_dialogue" and has_chat:
-            return _make_chat_sample(rng.choice(self._casual_chat_pool), tag_extra="casual_dialogue")
+            return _make_chat_sample(_pick_species(self._casual_species), tag_extra="casual_dialogue")
         if n_key == "empathy_tone" and has_chat:
             pool_e = self._empathy_chat_pool or self._primary_chat_pool
             return _make_chat_sample(rng.choice(pool_e), tag_extra="empathy_tone")
         if n_key == "instruction_follow" and has_chat:
-            return _make_chat_sample(rng.choice(self._instruct_chat_pool), tag_extra="instruction_follow")
+            return _make_chat_sample(_pick_species(self._instruct_species), tag_extra="instruction_follow")
         if n_key == "deep_explanation" and has_chat:
-            return _make_chat_sample(rng.choice(self._explain_chat_pool), tag_extra="deep_explanation")
+            return _make_chat_sample(_pick_species(self._explain_species), tag_extra="deep_explanation")
         if n_key == "raft_immunity" and has_chat:
             return _make_chat_sample(
                 rng.choice(self._primary_chat_pool),
-                force_distractor=(rng.random() < 0.65),
-                force_typo=(rng.random() < 0.65),
+                force_distractor=(rng.random() < 0.55),
+                force_typo=(rng.random() < 0.55),
                 tag_extra="raft_immunity",
             )
         if n_key == "verbal_reasoning":
-            if self._verbal_reason_pool and (not self.gsm8k or rng.random() < 0.72):
-                return _make_chat_sample(rng.choice(self._verbal_reason_pool), tag_extra="verbal_reasoning")
+            if self._verbal_reason_species and (not self.gsm8k or rng.random() < 0.72):
+                return _make_chat_sample(_pick_species(self._verbal_reason_species), tag_extra="verbal_reasoning")
             if self.gsm8k:
                 rec_g = rng.choice(self.gsm8k)
-                q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps[:120], allow_typo=False)
-                ans_text = f"{rec_g.steps[:120]} So the answer is {rec_g.answer}."
-                img = render_text_structure_32(q_in, accent_channel=0, size=self.image_size)
-                nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
+                q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps[:140], allow_typo=False)
+                # Non-redundant System-2 target: `<THINK>` derives steps, `<ANS>` gives the concise conclusion!
+                ans_text = f"The answer is {rec_g.answer}."
                 return ScientificSample(
                     epoch="language",
                     prompt=f"<LANG>{q_in}|",
                     thinking_trace=think_out,
                     target_expr=ans_text,
-                    image=torch.from_numpy(img),
-                    next_image=torch.from_numpy(nxt),
+                    image=dark_retina.clone(),
+                    next_image=dark_retina.clone(),
                     ood_x=[],
                     ood_y=[],
                     concept_tags=("language", "verbal_reasoning"),
@@ -2384,47 +2396,45 @@ class RealDatasetHub:
                     source_dataset="GSM8K-VerbalReasoning",
                 )
             if has_chat:
-                return _make_chat_sample(rng.choice(self._explain_chat_pool), tag_extra="verbal_reasoning")
+                return _make_chat_sample(_pick_species(self._explain_species), tag_extra="verbal_reasoning")
 
         r = rng.random()
-        # 64% Pure Real Human Conversation, Multi-Turn & Verbal Reasoning SFT (0 boilerplate!)
-        if (n_key == "" and has_chat and ((not self.sciq and not self.squad_mem_chat) or r < 0.64)):
+        # 75% Pure Real Human Conversation, Multi-Turn & Stratified Instruction/Explanation SFT (0 copy-cheat!)
+        if (n_key == "" and has_chat and ((not self.sciq and not self.squad_mem_chat) or r < 0.75)):
             sub = rng.random()
-            if sub < 0.30:
-                rec_c = rng.choice(self._casual_chat_pool)
-            elif sub < 0.42 and self._empathy_chat_pool:
+            if sub < 0.34:
+                rec_c = _pick_species(self._casual_species)
+            elif sub < 0.50 and self._empathy_chat_pool:
                 rec_c = rng.choice(self._empathy_chat_pool)
-            elif sub < 0.70:
-                rec_c = rng.choice(self._instruct_chat_pool)
-            elif sub < 0.86:
-                rec_c = rng.choice(self._explain_chat_pool)
+            elif sub < 0.70 and self._multi_turn_pool:
+                rec_c = rng.choice(self._multi_turn_pool)
+            elif sub < 0.88:
+                rec_c = _pick_species(self._instruct_species)
             else:
-                rec_c = rng.choice(self._verbal_reason_pool)
+                rec_c = _pick_species(self._explain_species)
             return _make_chat_sample(rec_c)
 
-        # 20% Stigmergic 0-Param Organ Reading Drills (SQuAD Reading Comprehension + SciQ + Sandbox <CALC>)
-        if (n_key == "mem_grounding" or (n_key == "" and r < 0.84)) and (self.squad_mem_chat or self.sciq or self._rom_drill_facts):
+        # 15% Stigmergic 0-Param Organ Reading Drills (SQuAD Reading Comprehension + SciQ + Sandbox <CALC>)
+        if (n_key == "mem_grounding" or (n_key == "" and r < 0.90)) and (self.squad_mem_chat or self.sciq or self._rom_drill_facts):
             sub_r = rng.random()
-            if self.squad_mem_chat and sub_r < 0.45:
+            if self.squad_mem_chat and sub_r < 0.48:
                 rec_sq = rng.choice(self.squad_mem_chat)
-                q_in, think_out = _maybe_mutate(rec_sq.user, "read answer from memory", allow_typo=True)
+                q_in, think_out = _maybe_mutate(rec_sq.user, "", allow_typo=True)
                 p_str = f"<MEM>ROM:{rec_sq.mem_context[:140]}</MEM><LANG>{q_in}|"
-                img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
-                nxt = render_text_structure_32(rec_sq.assistant, accent_channel=2, size=self.image_size)
                 return ScientificSample(
                     epoch="language",
                     prompt=p_str,
                     thinking_trace=think_out,
                     target_expr=rec_sq.assistant,
-                    image=torch.from_numpy(img),
-                    next_image=torch.from_numpy(nxt),
+                    image=dark_retina.clone(),
+                    next_image=dark_retina.clone(),
                     ood_x=[],
                     ood_y=[],
                     concept_tags=("language", "mem_grounding"),
                     exact_label_target=rec_sq.assistant,
                     source_dataset="SQuAD-MEM",
                 )
-            sub_r = (sub_r - 0.45) / 0.55 if self.squad_mem_chat else sub_r
+            sub_r = (sub_r - 0.48) / 0.52 if self.squad_mem_chat else sub_r
             if sub_r < 0.25:
                 # Procedural Sandbox <CALC> grounding drill (0 neural params memorized -> pure faithful reading!)
                 op = rng.choice(["+", "-", "*"])
@@ -2434,7 +2444,7 @@ class RealDatasetHub:
                 expr_s = f"{a} {op} {b}"
                 q_clean = rng.choice([f"what is {expr_s}?", f"calculate {expr_s}", f"{expr_s}"])
                 fact_txt = f"{expr_s} = {res_val}"
-                think_out = "read verified calc result"
+                think_out = ""
                 ans = rng.choice(
                     [
                         f"{expr_s} equals {res_val}.",
@@ -2446,7 +2456,7 @@ class RealDatasetHub:
                 q_in = q_clean
             elif self.sciq and (not self._rom_drill_facts or sub_r < 0.78):
                 rec_s = rng.choice(self.sciq)
-                q_in, think_out = _maybe_mutate(rec_s.question, "read verified science ROM", allow_typo=True)
+                q_in, think_out = _maybe_mutate(rec_s.question, "", allow_typo=True)
                 fact_txt = f"{rec_s.explanation[:88]} -> {rec_s.answer}"
                 ans = f"{rec_s.answer}. {rec_s.explanation[:95]}" if rng.random() < 0.5 else rec_s.answer
                 p_str = f"<MEM>ROM:{fact_txt[:110]}</MEM><LANG>{q_in}|"
@@ -2466,21 +2476,19 @@ class RealDatasetHub:
                     )
                 )
                 use_rom = rng.random() < 0.85
-                q_in, think_out = _maybe_mutate(q_clean, f"read ROM on {key_name}", allow_typo=True)
+                q_in, think_out = _maybe_mutate(q_clean, "", allow_typo=True)
                 lead = rng.choice(["Sure! ", "Simply put, ", "Here is the key idea: ", ""])
                 ans = f"{lead}{fact_txt}"[:150]
                 p_str = f"<MEM>ROM:{fact_txt}</MEM><LANG>{q_in}|" if use_rom else f"<LANG>{q_in}|"
                 src_name = "MiniRAG-ROM-Drill"
 
-            img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
-            nxt = render_text_structure_32(ans, accent_channel=2, size=self.image_size)
             return ScientificSample(
                 epoch="language",
                 prompt=p_str,
                 thinking_trace=think_out,
                 target_expr=ans,
-                image=torch.from_numpy(img),
-                next_image=torch.from_numpy(nxt),
+                image=dark_retina.clone(),
+                next_image=dark_retina.clone(),
                 ood_x=[],
                 ood_y=[],
                 concept_tags=("language", "science_explanation"),
@@ -2488,20 +2496,18 @@ class RealDatasetHub:
                 source_dataset=src_name,
             )
 
-        # 10% Concise Explained Math Prose (only in default mix; skipped on pure `science_knowledge` niche!)
-        if n_key != "science_knowledge" and self.gsm8k and r < 0.90:
+        # 5% Genuine System-2 Multi-Step Verbal Arithmetic (non-redundant `<THINK>` steps -> concise `<ANS>`!)
+        if n_key != "science_knowledge" and self.gsm8k and r < 0.95:
             rec_g = rng.choice(self.gsm8k)
-            q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps[:110], allow_typo=False)
-            ans_text = f"{rec_g.steps[:110]} So the answer is {rec_g.answer}."
-            img = render_text_structure_32(q_in, accent_channel=0, size=self.image_size)
-            nxt = render_text_structure_32(rec_g.answer, accent_channel=1, size=self.image_size)
+            q_in, think_out = _maybe_mutate(rec_g.question, rec_g.steps[:140], allow_typo=False)
+            ans_text = f"The answer is {rec_g.answer}."
             return ScientificSample(
                 epoch="language",
                 prompt=f"<LANG>{q_in}|",
                 thinking_trace=think_out,
                 target_expr=ans_text,
-                image=torch.from_numpy(img),
-                next_image=torch.from_numpy(nxt),
+                image=dark_retina.clone(),
+                next_image=dark_retina.clone(),
                 ood_x=[],
                 ood_y=[],
                 concept_tags=("language", "math", "reasoning"),
@@ -2509,20 +2515,18 @@ class RealDatasetHub:
                 source_dataset="GSM8K-Explained",
             )
 
-        # 10% Clean Science Q&A (SciQ-AllenAI)
+        # 5% Clean Science Q&A (SciQ-AllenAI: explanation in `<THINK>`, distinct concise answer in `<ANS>`!)
         rec = rng.choice(self.sciq)
         q_in, think_out = _maybe_mutate(rec.question, rec.explanation[:90], allow_typo=True)
         use_rom = rng.random() < 0.50
         p_str = f"<MEM>ROM:{rec.explanation[:100]}</MEM><LANG>{q_in}|" if use_rom else f"<LANG>{q_in}|"
-        img = render_text_structure_32(q_in, accent_channel=1, size=self.image_size)
-        nxt = render_text_structure_32(rec.explanation, accent_channel=2, size=self.image_size)
         return ScientificSample(
             epoch="language",
             prompt=p_str,
             thinking_trace=think_out,
             target_expr=rec.answer,
-            image=torch.from_numpy(img),
-            next_image=torch.from_numpy(nxt),
+            image=dark_retina.clone(),
+            next_image=dark_retina.clone(),
             ood_x=[],
             ood_y=[],
             concept_tags=("language", "science_explanation"),

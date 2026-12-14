@@ -150,12 +150,25 @@ class CellularEvolutionEngine:
         self._lp_ema: float = 0.0
         self._lp_var_ema: float = 0.05
         self._emp_mi_ema: float = 0.0
-        self.tissue_replay_pool = TissueReplayPool(capacity=64, max_age=4)
+        self._lm_ema: float = 0.0
+        # Complementary Learning Systems: Hippocampal SWR Buffer (awake-only encoding, refractory max_age=2!)
+        self.tissue_replay_pool = TissueReplayPool(capacity=96, max_age=2)
         self._anneal_step_emb: bool = (
             bool(getattr(self.organism, "equilibrium_mode", False))
             and float(getattr(self.organism, "step_emb_scale", 0.0)) > 0.0
         )
         self._init_step_emb_scale: float = float(getattr(self.organism, "step_emb_scale", 1.0))
+        # Biological Synaptic Consolidation Anchor (Frey & Morris 1997 / Kirkpatrick EWC, +0 model params!):
+        # Elastically tethers Mother Cell 0's pretrained trunk so English fluency is preserved directionally
+        # while allowing Attention to rotate cleanly to read SFT dialogue prompts!
+        self._synaptic_anchor: List[tuple[nn.Parameter, torch.Tensor]] = []
+        if resume_dir is not None and len(self.organism.cells) > 0:
+            raw_m0 = getattr(self.organism.cells[0], "_orig_mod", self.organism.cells[0])
+            self._synaptic_anchor = [
+                (p, p.detach().clone())
+                for n, p in raw_m0.named_parameters()
+                if p.requires_grad and p.ndim >= 2 and ("blocks." in n or "input_inject" in n)
+            ]
 
         if resume_dir is not None and resume_dir.exists():
             self.hippocampus = SharedHippocampus.load(resume_dir / "hippocampus_memories.json")
@@ -278,8 +291,12 @@ class CellularEvolutionEngine:
             group_lr_scales=self._compute_group_lr_scales(),
         )
 
-    def _sync_optimizer_preserve_state(self, lr_mult: float = 1.0) -> None:
-        """Update optimizer groups after mitosis/apoptosis/surgery/expiry while preserving 100% of surviving momentum!"""
+    def _sync_optimizer_preserve_state(
+        self,
+        lr_mult: float = 1.0,
+        param_remap: Optional[Sequence[tuple[nn.Parameter, nn.Parameter]]] = None,
+    ) -> None:
+        """Update optimizer groups after mitosis/budding/apoptosis/surgery while preserving 100% of surviving momentum!"""
         eff_lr = self.base_lr * lr_mult
         if isinstance(self.optimizer, HybridMuonAdamW):
             sync_hybrid_muon_optimizer(
@@ -289,6 +306,7 @@ class CellularEvolutionEngine:
                 muon_lr_mult=0.5,
                 weight_decay=0.02,
                 group_lr_scales=self._compute_group_lr_scales(),
+                param_remap=param_remap,
             )
         else:
             self.optimizer = self._build_optimizer(lr_mult=lr_mult)
@@ -332,17 +350,31 @@ class CellularEvolutionEngine:
         else:
             mtp_loss = torch.zeros_like(lm_loss)
 
-        if out.jepa_target is not None:
-            p_n = F.normalize(out.jepa_pred.float(), dim=-1)
-            t_n = F.normalize(out.jepa_target.float().detach(), dim=-1)
+        # Thalamic Visual Gating: compute JEPA + VICReg ONLY on samples with active retinal input (`has_vision_mask`).
+        # When eyes are closed (pure language), NEVER run VICReg on dark retinas!
+        vis_mask = getattr(out, "has_vision_mask", None)
+        has_active_vis = (out.jepa_target is not None) and (vis_mask is None or bool(vis_mask.any().item()))
+        if has_active_vis and out.jepa_target is not None:
+            if vis_mask is not None and not bool(vis_mask.all().item()):
+                jp_p = out.jepa_pred[vis_mask].float()
+                jp_t = out.jepa_target[vis_mask].float().detach()
+                z = out.jepa_current[vis_mask].float()
+                gs_sub = out.gaussian_surprisal[vis_mask] if getattr(out, "gaussian_surprisal", None) is not None else None
+            else:
+                jp_p = out.jepa_pred.float()
+                jp_t = out.jepa_target.float().detach()
+                z = out.jepa_current.float()
+                gs_sub = getattr(out, "gaussian_surprisal", None)
+
+            p_n = F.normalize(jp_p, dim=-1)
+            t_n = F.normalize(jp_t, dim=-1)
             pred_loss = (1.0 - (p_n * t_n).sum(dim=-1)).mean()
 
             # Exact arXiv:1703.01732 Gaussian Dynamics NLL calibration (teaches calibrated variance sigma^2!)
-            if getattr(out, "gaussian_surprisal", None) is not None:
-                gauss_nll = out.gaussian_surprisal.mean().to(pred_loss.dtype).clamp(-2.0, 6.0)
+            if gs_sub is not None and gs_sub.numel() > 0:
+                gauss_nll = gs_sub.mean().to(pred_loss.dtype).clamp(-2.0, 6.0)
                 pred_loss = pred_loss + 0.20 * F.relu(gauss_nll + 1.0)
 
-            z = out.jepa_current.float()
             if z.shape[0] >= 4:
                 std = torch.sqrt(z.var(dim=0, unbiased=False) + 1e-4)
                 var_loss = F.relu(1.0 - std).mean()
@@ -388,7 +420,7 @@ class CellularEvolutionEngine:
             + 0.15 * hnet_ratio
             + 0.04 * niche_div
             + 0.03 * social_emp
-            + 0.02 * mem_emp
+            + 0.06 * mem_emp
             + 0.04 * eq_res
             + 0.04 * tissue_div
         )
@@ -415,19 +447,22 @@ class CellularEvolutionEngine:
     def train_step(self, epoch: str, batch_size: int, loops: Optional[int] = None) -> Dict[str, object]:
         self.organism.train()
         tissue = getattr(self.organism, "nca_tissue", None)
+        # Biological Hippocampal SWR Consolidation: 12.5% diverse awake-episode replay (never 1-sample clone loops!)
+        min_swr_batch = min(max(2, batch_size // 4), 8)
         use_replay = (
             tissue is not None
-            and len(self.tissue_replay_pool) >= 4
-            and (self.global_step % 4 == 3)
+            and (self.global_step % 8 == 7)
+            and self.tissue_replay_pool.count_eligible(tissue.num_tissue_cells) >= min_swr_batch
         )
         replay_b = (
             self.tissue_replay_pool.sample_batch(
-                batch_size=min(batch_size, 12),
+                batch_size=min(batch_size, 16),
                 num_cells=tissue.num_tissue_cells,
                 device=self.runtime.device,
                 rng=self.rng,
                 damage_prob=0.50,
                 damage_noise_std=0.14,
+                min_batch=min_swr_batch,
             )
             if (use_replay and tissue is not None)
             else None
@@ -483,6 +518,14 @@ class CellularEvolutionEngine:
             losses = self._compute_losses(out, target_ids, label_smoothing=lm_smooth)
             total_loss = losses["total"]
 
+            # Biological Synaptic Consolidation (Elastic Homeostatic Anchor on pretrained Mother Cell 0 trunk):
+            # Preserves Stage-1 English fluency directionally while allowing Attention to adapt cleanly to SFT prompts!
+            if self._synaptic_anchor:
+                syn_pen = torch.zeros((), device=self.runtime.device, dtype=total_loss.dtype)
+                for p_cur, p_ref in self._synaptic_anchor:
+                    syn_pen = syn_pen + (p_cur - p_ref).float().pow(2).mean().to(total_loss.dtype)
+                total_loss = total_loss + (0.04 / float(len(self._synaptic_anchor))) * syn_pen
+
             # Diachronic GOD-Contact Language Evolution (Proto -> Pidgin -> Creole -> English!)
             # Uses STRICTLY prompt-only concept bytes AND detached `token_emb` so pretrained English is never skewed!
             god_lvl = float(getattr(self.organism.fsq_bus, "god_contact_level", torch.tensor(0.0)).item())
@@ -534,35 +577,45 @@ class CellularEvolutionEngine:
         self.organism.update_jepa_target(momentum=0.98)
         self.global_step += 1
 
-        # Push converged tissue states into paired NCA Replay Pool (for Self-Healing & multi-horizon attractors!)
-        if tissue is not None and getattr(out, "tissue_streams_out", None) is not None:
+        # Complementary Learning Systems — AWAKE-ONLY Hippocampal Encoding:
+        # Push ONLY fresh awake episodes (`replay_b is None`); NEVER re-encode replayed consolidation echoes!
+        if replay_b is None and tissue is not None and getattr(out, "tissue_streams_out", None) is not None:
             self.tissue_replay_pool.push(
                 images, next_images, input_ids, target_ids, prompt_lens, out.tissue_streams_out, max_store=4
             )
 
-        # Track arXiv:1703.01732 k-step Learning Progress + Variational Empowerment & bud Episodic Spores!
+        # Unified Learning Progress (Visual Gaussian JEPA LP when eyes open; Linguistic Surprisal-Reduction LP when eyes closed!)
+        cur_lm_val = float(losses["lm"].item())
         lp_val = 0.0
         if getattr(out, "learning_progress", None) is not None:
             lp_val = float(out.learning_progress.mean().item())
-            diff = lp_val - self._lp_ema
-            self._lp_ema = 0.95 * self._lp_ema + 0.05 * lp_val
-            self._lp_var_ema = 0.95 * self._lp_var_ema + 0.05 * (diff * diff)
+        elif replay_b is None:
+            if self._lm_ema <= 0.0:
+                self._lm_ema = cur_lm_val
+                lp_val = 0.0
+            else:
+                lp_val = max(-1.0, min(1.0, self._lm_ema - cur_lm_val))
+                self._lm_ema = 0.98 * self._lm_ema + 0.02 * cur_lm_val
+        diff = lp_val - self._lp_ema
+        self._lp_ema = 0.95 * self._lp_ema + 0.05 * lp_val
+        self._lp_var_ema = 0.95 * self._lp_var_ema + 0.05 * (diff * diff)
         emp_mi_val = float(getattr(out, "social_emp_mi", 0.0)) + float(getattr(out, "mem_emp_mi", 0.0))
         self._emp_mi_ema = 0.95 * self._emp_mi_ema + 0.05 * emp_mi_val
 
-        # ZPD + Memory Empowerment gated Tier-3 Episodic Spore budding (sweet-spot ~15-30 high-value spores/epoch!)
-        if getattr(out, "spore_candidate", None) is not None and (self.global_step % 20 == 0):
+        # Biological Intrinsic Plasticity (Adaptive Welford Z-score) Tier-3 Episodic Spore budding on AWAKE steps ONLY!
+        if replay_b is None and getattr(out, "spore_candidate", None) is not None and (self.global_step % 15 == 1):
             sp_keys, sp_toks = out.spore_candidate
+            norm_emp = min(1.0, max(0.0, float(getattr(out, "mem_emp_mi", 0.0)) / 3.5))
             self.organism.spore_bank.maybe_bud_spore(
                 key_vec=sp_keys[0],
                 summary_tokens=sp_toks[0],
                 lp_score=max(0.0, lp_val),
-                emp_score=min(1.0, float(getattr(out, "mem_emp_mi", 0.0))),
+                emp_score=norm_emp,
                 step=self.global_step,
                 epoch=epoch,
                 cell_idx=out.active_cell_indices[0] if out.active_cell_indices else 0,
                 snippet=samples[0].prompt[:72] if samples else "",
-                gate_threshold=0.55,
+                gate_threshold=None,
             )
 
         step_fitness = float(torch.exp(-losses["lm"].detach()).clamp(0.0, 1.0).item())
@@ -1070,7 +1123,7 @@ class CellularEvolutionEngine:
                     verify_fn=_verify,
                     memory_hint=mem_hint,
                     loops=loops,
-                    include_broca=(trial_i == 0),
+                    include_broca=(trial_i == 0 and self.broca_loss_weight > 0.0),
                 )
                 gen = ref_out["final"]  # type: ignore[assignment]
                 was_passed = bool(ref_out["passed"])
@@ -1652,7 +1705,9 @@ class CellularEvolutionEngine:
         )
         if tissue is not None and goal_tissue > tissue.num_tissue_cells:
             needed_t = goal_tissue - tissue.num_tissue_cells
-            usable_t = max(needed_t, int(total_planned_steps * 0.72))
+            # Embryonic Morphogenesis: complete proliferation in first 40% while plasticity is high,
+            # leaving 60% of development for all K cells to specialize & mature together!
+            usable_t = max(needed_t, int(total_planned_steps * 0.40))
             stride_t = usable_t / needed_t
             scheduled_tissue_steps = [max(1, int(round((k + 0.5) * stride_t))) for k in range(needed_t)]
 
@@ -1754,8 +1809,11 @@ class CellularEvolutionEngine:
                     next_tissue_idx += 1
                     niche_lbl = tissue_niche_names[tissue.num_tissue_cells % len(tissue_niche_names)]
                     new_cid = self.organism.bud_nca_cell(specialty=niche_lbl)
-                    self._protect_mother(0)  # Protect pretrained Cell 0 English trunk at 0.15x LR!
-                    self._sync_optimizer_preserve_state(lr_mult=1.0)
+                    self._protect_mother(0)  # Protect pretrained Cell 0 English trunk!
+                    self._sync_optimizer_preserve_state(
+                        lr_mult=1.0,
+                        param_remap=getattr(tissue, "_last_bud_remap", None),
+                    )
                     tot_p = self.organism.parameter_breakdown()["organism_total"]
                     print(
                         f"  >>> [NCA TISSUE BUDDING {tissue.num_tissue_cells}/{goal_tissue}] "

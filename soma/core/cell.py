@@ -846,16 +846,19 @@ class LoopedCell(nn.Module):
         vis_summary = out_hidden[:, :vis_n, :].mean(dim=1)
         jepa_pred, jepa_logvar = self.predict_gaussian_dynamics(vis_summary)
 
-        # Strictly causal prompt-semantic + visual summary
+        # Strictly causal prompt-semantic + Thalamic visual-gated summary (0.0 visual bleed when eyes closed!)
+        vis_active = (x_in[:, :vis_n, :].detach().abs().amax(dim=(1, 2)) > 1e-4).to(out_hidden.dtype).unsqueeze(-1)
         if summary_token_idx is not None:
             pos = torch.arange(seqlen, device=out_hidden.device).unsqueeze(0)
             end_pos = summary_token_idx.long().clamp(min=vis_n, max=seqlen - 1).unsqueeze(1)
             eff_end = torch.where(end_pos > vis_n, end_pos - 1, end_pos)
             p_mask = ((pos >= vis_n) & (pos <= eff_end)).to(out_hidden.dtype).unsqueeze(-1)
             prompt_mean = (out_hidden * p_mask).sum(dim=1) / p_mask.sum(dim=1).clamp(min=1.0)
-            cell_summary = self.bus_out_proj(0.20 * vis_summary + 0.80 * prompt_mean)
+            vw = 0.20 * vis_active
+            cell_summary = self.bus_out_proj(vw * vis_summary + (1.0 - vw) * prompt_mean)
         else:
-            cell_summary = self.bus_out_proj(vis_summary)
+            txt_mean = out_hidden[:, vis_n:, :].mean(dim=1) if seqlen > vis_n else vis_summary
+            cell_summary = self.bus_out_proj(vis_active * vis_summary + (1.0 - vis_active) * txt_mean)
 
         conf_logits = self.confidence_head(out_hidden)  # (B, L, 1)
         if last_valid_idx is not None:

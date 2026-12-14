@@ -42,11 +42,11 @@ model:
 
 evolution:
   epochs: ["language"]
-  steps_per_epoch: 6000
+  steps_per_epoch: 10000
   batch_size: 48
   lr: 0.0006
-  mother_lr_scale: 0.15
-  shell_lr_scale: 0.25
+  mother_lr_scale: 0.40
+  shell_lr_scale: 0.50
   mutation_std: 0.012
   tournament_candidates: 3
   tournament_eval_steps: 6
