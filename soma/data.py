@@ -1,4 +1,4 @@
-"""SOMA v4.5 Hybrid Language + Reasoning Data Pipeline (0% Mid-Sentence Truncation, 0% Shortcut Leakage)."""
+"""SOMA v4.5 Hybrid Language + Reasoning Data Pipeline (Parquet-native + True Epoch Shuffling)."""
 
 from __future__ import annotations
 
@@ -118,7 +118,6 @@ def generate_verifiable_task(
         )
 
     if cat == "logic":
-        # Negative queries strictly ask about properties PRESENT in <CTX> on a separate entity's branch!
         entities = rng.sample(["Alex", "Maya", "Liam", "Nora", "Owen", "Zara", "Eli", "Tessa", "Kai", "Luna"], k=3)
         all_props = rng.sample(
             ["tall", "fast", "kind", "calm", "bright", "brave", "wise", "quick", "bold", "keen", "agile", "sharp"],
@@ -152,7 +151,6 @@ def generate_verifiable_task(
             reference_trace=tr,
         )
 
-    # True Multi-Hop Grounded <CTX> Chain: Person -> Node_1 -> ... -> Code
     n_hops = max(2, min(depth, 6))
     people = rng.sample(["Dr. Chen", "Prof. Patel", "Dr. Rossi", "Ms. Novak", "Mr. Sato", "Dr. Park"], k=3)
     nodes_pool = rng.sample(
@@ -233,7 +231,7 @@ def _clean_text(s: str) -> str:
 
 
 def _extract_human_chat_msgs(row: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
-    """Normalize diverse human dialogue datasets into clean ChatML turns."""
+    """Normalize Parquet-native human dialogue datasets (`no_robots`, `dailydialog`, `soda`, `smol-smoltalk`)."""
     if isinstance(row.get("messages"), list):
         msgs = [
             {"role": str(m.get("role", "")).lower(), "content": _clean_text(m.get("content", ""))}
@@ -242,12 +240,13 @@ def _extract_human_chat_msgs(row: Dict[str, Any]) -> Optional[List[Dict[str, str
         ]
         return msgs if len(msgs) >= 2 else None
 
-    if isinstance(row.get("dialog"), list) and len(row["dialog"]) >= 2:
-        turns = [_clean_text(u) for u in row["dialog"] if _clean_text(u)]
-        if len(turns) >= 2:
-            if len(turns) % 2 == 1:
-                turns = turns[:-1]
-            return [{"role": ("user" if i % 2 == 0 else "assistant"), "content": t} for i, t in enumerate(turns)]
+    for col in ("dialog", "dialogue", "utterances"):
+        if isinstance(row.get(col), list) and len(row[col]) >= 2:
+            turns = [_clean_text(u) for u in row[col] if _clean_text(u)]
+            if len(turns) >= 2:
+                if len(turns) % 2 == 1:
+                    turns = turns[:-1]
+                return [{"role": ("user" if i % 2 == 0 else "assistant"), "content": t} for i, t in enumerate(turns)]
 
     if isinstance(row.get("free_messages"), list) and isinstance(row.get("guided_messages"), list):
         msgs = []
@@ -274,7 +273,7 @@ def prepare_all_datasets(
     synthetic_only: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Prepare SOMA v4.5 Hybrid Pipeline: Diverse Pretrain + 65/35 Human Chat & Concise Think SFT + DPO/GSM8K."""
+    """Prepare SOMA v4.5 Hybrid Pipeline (100% Parquet-native HuggingFace Hub sources)."""
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
@@ -287,13 +286,13 @@ def prepare_all_datasets(
 
     from datasets import load_dataset  # type: ignore
 
-    # 1. Connect 4-pillar Pretrain Mix (FineWeb-Edu 40%, DCLM 30%, FineMath 15%, Code/Cosmo 15%)
+    # 1. Connect 4-pillar Parquet Pretrain Mix (FineWeb-Edu 40%, DCLM 30%, FineMath 15%, Cosmopedia 15%)
     sources: List[Tuple[str, float, Any]] = []
     source_specs = [
         ("fineweb-edu", 0.40, [("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup"), ("HuggingFaceFW/fineweb-edu", "sample-10BT")]),
-        ("dclm-prose", 0.30, [("mlfoundations/dclm-baseline-1.0", None), ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2")]),
+        ("dclm-prose", 0.30, [("HuggingFaceFW/dclm_100BT", None), ("mlfoundations/dclm-baseline-1.0-parquet", None), ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2")]),
         ("finemath", 0.15, [("HuggingFaceTB/finemath", "finemath-4plus"), ("HuggingFaceTB/finemath", "finemath-3plus")]),
-        ("code-edu", 0.15, [("HuggingFaceTB/smollm-corpus", "python-edu"), ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2")]),
+        ("cosmopedia", 0.15, [("HuggingFaceTB/smollm-corpus", "cosmopedia-v2")]),
     ]
     for label, weight, candidates in source_specs:
         for repo, cfg_name in candidates:
@@ -397,14 +396,14 @@ def prepare_all_datasets(
         stats["pretrain_train_tokens"] = packed_tr
         stats["pretrain_val_tokens"] = packed_va
 
-    # 3. Hybrid SFT: 65% Natural Human Chat (`no_think`) + 35% Concise Reasoning (`think`)
+    # 3. Hybrid SFT: 65% Parquet-native Human Chat (`no_think`) + 35% Concise Reasoning (`think`)
     if max_sft_convs > 0:
         chat_budget = int(max_sft_convs * 0.65)
         chat_streams = []
         for repo, split_name in (
             ("HuggingFaceH4/no_robots", "train"),
-            ("blended_skill_talk", "train"),
-            ("daily_dialog", "train"),
+            ("roskoN/dailydialog", "train"),
+            ("allenai/soda", "train"),
             ("HuggingFaceTB/smol-smoltalk", "train"),
         ):
             try:
@@ -607,7 +606,7 @@ def _prepare_synthetic_smoke_data(
 
 
 class PretrainMemmapLoader:
-    """Zero-copy uint16 pretrain loader with int16 GPU VRAM preload (50% less VRAM than int32)."""
+    """Zero-copy uint16 pretrain loader with int16 GPU VRAM preload & shuffled non-overlapping epochs."""
 
     def __init__(self, bin_path: Path, device: torch.device, preload_gpu: bool = False) -> None:
         self.bin_path = Path(bin_path)
@@ -616,24 +615,65 @@ class PretrainMemmapLoader:
         self.num_tokens = int(arr.shape[0])
         self._memmap = arr
         self._gpu_buf: Optional[torch.Tensor] = None
+        self._chunk_starts: Optional[np.ndarray] = None
+        self._chunk_seq_len: int = 0
+        self._chunk_pos: int = 0
         if preload_gpu and device.type == "cuda":
             self._gpu_buf = torch.from_numpy(np.array(arr, dtype=np.int16)).to(device)
 
-    def sample_batch(self, batch_size: int, seq_len: int, rng: random.Random) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _refill_epoch_chunks(self, seq_len: int, rng: random.Random) -> None:
         max_start = max(1, self.num_tokens - seq_len - 1)
-        if self._gpu_buf is not None:
-            starts = torch.randint(0, max_start, (batch_size,), device=self.device)
-            offs = torch.arange(seq_len + 1, device=self.device).unsqueeze(0)
-            chunk = self._gpu_buf[starts.unsqueeze(1) + offs].long()
-            return chunk[:, :-1], chunk[:, 1:]
-        starts_np = np.asarray([rng.randrange(0, max_start) for _ in range(batch_size)], dtype=np.int64)
+        offset = rng.randrange(0, min(seq_len, max_start)) if max_start > 1 else 0
+        starts = np.arange(offset, max_start, seq_len, dtype=np.int64)
+        if starts.size == 0:
+            starts = np.asarray([0], dtype=np.int64)
+        np.random.default_rng(rng.randrange(1 << 30)).shuffle(starts)
+        self._chunk_starts = starts
+        self._chunk_seq_len = seq_len
+        self._chunk_pos = 0
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        seq_len: int,
+        rng: random.Random,
+        without_replacement: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        max_start = max(1, self.num_tokens - seq_len - 1)
+        if without_replacement and max_start > seq_len:
+            picked: List[int] = []
+            while len(picked) < batch_size:
+                if (
+                    self._chunk_starts is None
+                    or self._chunk_seq_len != seq_len
+                    or self._chunk_pos >= len(self._chunk_starts)
+                ):
+                    self._refill_epoch_chunks(seq_len, rng)
+                assert self._chunk_starts is not None
+                take = min(batch_size - len(picked), len(self._chunk_starts) - self._chunk_pos)
+                picked.extend(self._chunk_starts[self._chunk_pos : self._chunk_pos + take].tolist())
+                self._chunk_pos += take
+            starts_np = np.asarray(picked, dtype=np.int64)
+            if self._gpu_buf is not None:
+                starts_t = torch.from_numpy(starts_np).to(self.device)
+                offs = torch.arange(seq_len + 1, device=self.device).unsqueeze(0)
+                chunk = self._gpu_buf[starts_t.unsqueeze(1) + offs].long()
+                return chunk[:, :-1], chunk[:, 1:]
+        else:
+            if self._gpu_buf is not None:
+                starts_t = torch.randint(0, max_start, (batch_size,), device=self.device)
+                offs = torch.arange(seq_len + 1, device=self.device).unsqueeze(0)
+                chunk = self._gpu_buf[starts_t.unsqueeze(1) + offs].long()
+                return chunk[:, :-1], chunk[:, 1:]
+            starts_np = np.asarray([rng.randrange(0, max_start) for _ in range(batch_size)], dtype=np.int64)
+
         rows = np.stack([self._memmap[s : s + seq_len + 1] for s in starts_np], axis=0).astype(np.int64)
         t = torch.from_numpy(rows).to(self.device)
         return t[:, :-1], t[:, 1:]
 
 
 class SFTConversationLoader:
-    """Hybrid SFT loader balancing natural human chat (`no_think`) & concise verifiable reasoning (`think`)."""
+    """Hybrid SFT loader with exact without-replacement epoch shuffling."""
 
     def __init__(
         self,
@@ -646,6 +686,8 @@ class SFTConversationLoader:
         self.max_seq_len = int(max_seq_len)
         self.include_verifiable_mix = float(include_verifiable_mix)
         self.encoded: List[Tuple[List[int], List[int]]] = []
+        self._order: List[int] = []
+        self._pos: int = 0
         if jsonl_path.exists():
             with jsonl_path.open("r", encoding="utf-8") as f:
                 for line in f:
@@ -667,11 +709,21 @@ class SFTConversationLoader:
     def __len__(self) -> int:
         return len(self.encoded)
 
+    def _next_encoded(self, rng: random.Random) -> Tuple[List[int], List[int]]:
+        if self._pos >= len(self._order):
+            self._order = list(range(len(self.encoded)))
+            rng.shuffle(self._order)
+            self._pos = 0
+        item = self.encoded[self._order[self._pos]]
+        self._pos += 1
+        return item
+
     def sample_batch(
         self,
         batch_size: int,
         device: torch.device,
         rng: random.Random,
+        without_replacement: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         pairs: List[Tuple[List[int], List[int]]] = []
         for _ in range(batch_size):
@@ -685,7 +737,7 @@ class SFTConversationLoader:
                     pairs.append(enc)
                     continue
             if self.encoded:
-                pairs.append(rng.choice(self.encoded))
+                pairs.append(self._next_encoded(rng) if without_replacement else rng.choice(self.encoded))
 
         max_l = max(len(p[0]) for p in pairs)
         pad_l = self.max_seq_len
@@ -703,9 +755,13 @@ class SFTConversationLoader:
 
 
 class DPOPreferenceLoader:
+    """DPO preference loader with exact without-replacement epoch shuffling."""
+
     def __init__(self, jsonl_path: Path, tokenizer: SingleDigitBPETokenizer, max_seq_len: int = 1024) -> None:
         self.pairs: List[Tuple[int, List[int], List[int]]] = []
         self.tokenizer = tokenizer
+        self._order: List[int] = []
+        self._pos: int = 0
         if jsonl_path.exists():
             with jsonl_path.open("r", encoding="utf-8") as f:
                 for line in f:
@@ -733,15 +789,26 @@ class DPOPreferenceLoader:
     def __len__(self) -> int:
         return len(self.pairs)
 
+    def _next_pair(self, rng: random.Random) -> Tuple[int, List[int], List[int]]:
+        if self._pos >= len(self._order):
+            self._order = list(range(len(self.pairs)))
+            rng.shuffle(self._order)
+            self._pos = 0
+        item = self.pairs[self._order[self._pos]]
+        self._pos += 1
+        return item
+
     def sample_batch(
         self,
         batch_size: int,
         device: torch.device,
         rng: random.Random,
+        without_replacement: bool = True,
     ) -> Optional[Dict[str, torch.Tensor]]:
         if not self.pairs:
             return None
-        picks = [rng.choice(self.pairs) for _ in range(min(batch_size, len(self.pairs)))]
+        n_pick = min(batch_size, len(self.pairs))
+        picks = [self._next_pair(rng) if without_replacement else rng.choice(self.pairs) for _ in range(n_pick)]
         pad_id = self.tokenizer.PAD_ID
         max_c = max(len(x[1]) for x in picks)
         max_r = max(len(x[2]) for x in picks)

@@ -1,10 +1,10 @@
-"""3-Loop Baldwin Cortical Engram Trainer for SOMA v4.5.
+"""3-Loop Baldwin Cortical Engram Trainer for SOMA v4.5 (Supports True Epochs & Steps).
 
   - Stage 1 (pretrain): K=1 Embryo + DeepSeek Engram (5x AdamW LR, wd=0.0, Tokenizer Compression)
-                        + Intra-Doc Causal Mask + fixed-seed validation.
+                        + Intra-Doc Causal Mask + Shuffled Non-Overlapping Epochs.
   - Stage 2 (evolve)  : K=1 -> 4 Tournament Mitosis + Aux-Loss-Free Bias Balancing + Outer-Loop NES
-                        on 4D Genome (incl. `engram_gain`) + protected Engram tables (0.15x LR).
-  - Stage 3 (align-rl): Frozen Engram tables + fixed Verifiable GRPO + fixed Sum-Margin RPO-DPO.
+                        on 4D Genome (incl. `engram_gain`) + Without-Replacement SFT Epochs.
+  - Stage 3 (align-rl): Frozen Engram tables + Verifiable GRPO + Sum-Margin RPO-DPO Epochs.
 """
 
 from __future__ import annotations
@@ -110,6 +110,7 @@ def run_pretrain(
     run_dir: Path,
     runtime: RuntimeDevice,
     steps: int = 14000,
+    epochs: float = 0.0,
     batch_size: int = 32,
     grad_accum: int = 4,
     seq_len: int = 1024,
@@ -131,6 +132,12 @@ def run_pretrain(
     tr_loader = PretrainMemmapLoader(Path(data_dir) / "pretrain_train.bin", runtime.device, preload_gpu=preload_gpu)
     va_loader = PretrainMemmapLoader(Path(data_dir) / "pretrain_val.bin", runtime.device, preload_gpu=preload_gpu)
     eff_seq = min(int(seq_len), int(model.cfg.max_seq_len), max(16, tr_loader.num_tokens - 2))
+    eff_acc = max(1, int(grad_accum))
+    steps_per_epoch = max(1, tr_loader.num_tokens // max(1, batch_size * eff_acc * eff_seq))
+    if epochs > 0.0:
+        steps = max(1, int(round(float(epochs) * steps_per_epoch)))
+    elif steps <= 0:
+        steps = steps_per_epoch
 
     opt = build_hybrid_muon_optimizer(
         model.named_parameters(),
@@ -151,8 +158,9 @@ def run_pretrain(
     print(
         f"\n[SOMA v4.5 | Stage 1 Pretrain] Device={runtime.description} | K={model.num_cells} | "
         f"{pb['total_params']:,} params (K={model.cfg.max_cells} cap={pb['projected_max_cells_params']:,}) | "
-        f"Engram={pb['deepseek_engram_memory']:,} (canon={n_canon:,}, lr={engram_lr_mult}x, wd=0) | "
-        f"train_toks={tr_loader.num_tokens:,} | seq={eff_seq} | bs={batch_size}x{grad_accum}",
+        f"Engram={pb['deepseek_engram_memory']:,} (canon={n_canon:,}, lr={engram_lr_mult}x, wd=0)\n"
+        f"  Schedule: {steps:,} steps ({steps / steps_per_epoch:.2f} epochs @ {steps_per_epoch:,} steps/epoch) | "
+        f"train_toks={tr_loader.num_tokens:,} | seq={eff_seq} | bs={batch_size}x{eff_acc}",
         flush=True,
     )
 
@@ -172,10 +180,9 @@ def run_pretrain(
         step_fp_acc = 0.0
         step_eg_acc = 0.0
         step_loops_used = 0
-        eff_acc = max(1, int(grad_accum))
 
         for _ in range(eff_acc):
-            inp, tgt = tr_loader.sample_batch(batch_size, eff_seq, rng)
+            inp, tgt = tr_loader.sample_batch(batch_size, eff_seq, rng, without_replacement=True)
             step_loops_used = _sample_train_loops(model, rng)
             with autocast_context(runtime):
                 out = model(
@@ -198,6 +205,7 @@ def run_pretrain(
         scaler.step(opt)
         scaler.update()
         last_lm = step_lm_acc
+        cur_epoch = step / float(steps_per_epoch)
 
         is_eval = (step == 1) or (step % max(1, eval_every) == 0) or (step == steps)
         if is_eval:
@@ -207,7 +215,7 @@ def run_pretrain(
             n_val = 4
             with torch.no_grad():
                 for _ in range(n_val):
-                    vi, vt = va_loader.sample_batch(min(batch_size, 32), eff_seq, val_rng)
+                    vi, vt = va_loader.sample_batch(min(batch_size, 32), eff_seq, val_rng, without_replacement=False)
                     with autocast_context(runtime):
                         vo = model(
                             vi,
@@ -223,6 +231,7 @@ def run_pretrain(
             ppl = math.exp(min(last_val, 20.0))
             rec = {
                 "step": step,
+                "epoch": round(cur_epoch, 3),
                 "lr": round(lr * mult, 6),
                 "train_lm": round(last_lm, 4),
                 "val_lm": round(last_val, 4),
@@ -235,13 +244,13 @@ def run_pretrain(
                 mf.write(json.dumps(rec) + "\n")
             bar.clear()
             print(
-                f"  step {step:5d}/{steps} | lm={last_lm:.4f} | val_lm={last_val:.4f} (ppl={ppl:.2f}) | "
-                f"fp={step_fp_acc:.4f} | engram_a={step_eg_acc:.3f} | lr={lr * mult:.5f}",
+                f"  step {step:5d}/{steps} (ep {cur_epoch:4.2f}) | lm={last_lm:.4f} | val_lm={last_val:.4f} "
+                f"(ppl={ppl:.2f}) | fp={step_fp_acc:.4f} | engram_a={step_eg_acc:.3f} | lr={lr * mult:.5f}",
                 flush=True,
             )
             if last_val < best_val:
                 best_val = last_val
-                meta_b = {"stage": "pretrain", "step": step, "val_lm": round(last_val, 4)}
+                meta_b = {"stage": "pretrain", "step": step, "epoch": round(cur_epoch, 3), "val_lm": round(last_val, 4)}
                 save_checkpoint(model, run_dir / "best", tokenizer=tokenizer, meta=meta_b)
                 save_checkpoint(model, run_dir, tokenizer=tokenizer, meta=meta_b)
         elif save_every > 0 and step % save_every == 0:
@@ -249,19 +258,19 @@ def run_pretrain(
                 model,
                 run_dir,
                 tokenizer=tokenizer,
-                meta={"stage": "pretrain", "step": step, "val_lm": round(last_val, 4)},
+                meta={"stage": "pretrain", "step": step, "epoch": round(cur_epoch, 3), "val_lm": round(last_val, 4)},
             )
 
-        bar.update(step, info=f"lm={last_lm:.3f} val={last_val:.3f} eg={step_eg_acc:.2f} L={step_loops_used}")
+        bar.update(step, info=f"ep={cur_epoch:.2f} lm={last_lm:.3f} val={last_val:.3f} eg={step_eg_acc:.2f} L={step_loops_used}")
 
     bar.close(keep_final=False)
     save_checkpoint(
         model,
         run_dir,
         tokenizer=tokenizer,
-        meta={"stage": "pretrain", "step": steps, "val_lm": round(last_val, 4)},
+        meta={"stage": "pretrain", "step": steps, "epoch": round(steps / float(steps_per_epoch), 3), "val_lm": round(last_val, 4)},
     )
-    return {"train_lm": last_lm, "val_lm": last_val, "best_val_lm": best_val}
+    return {"train_lm": last_lm, "val_lm": last_val, "best_val_lm": best_val, "steps": steps, "epochs": round(steps / float(steps_per_epoch), 3)}
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +284,7 @@ def run_evolution(
     run_dir: Path,
     runtime: RuntimeDevice,
     steps: int = 8000,
+    epochs: float = 0.0,
     batch_size: int = 16,
     grad_accum: int = 2,
     lr: float = 6.0e-4,
@@ -309,6 +319,13 @@ def run_evolution(
         include_verifiable_mix=0.10,
     )
 
+    eff_accum = max(1, int(grad_accum))
+    steps_per_epoch = max(1, math.ceil(max(len(sft_tr), 1) / float(batch_size * eff_accum)))
+    if epochs > 0.0:
+        steps = max(1, int(round(float(epochs) * steps_per_epoch)))
+    elif steps <= 0:
+        steps = 2 * steps_per_epoch
+
     anchor_pairs: List[Tuple[nn.Parameter, torch.Tensor]] = [
         (p, p.detach().clone())
         for name, p in model.named_parameters()
@@ -342,13 +359,12 @@ def run_evolution(
         mitosis_steps = [max(1, int(round((i + 0.5) * stride))) for i in range(needed_buds)]
     next_mit_i = 0
 
-    eff_accum = max(1, int(grad_accum))
     pb = model.parameter_breakdown()
     print(
         f"\n[SOMA v4.5 | Stage 2 Cortical Morphogenesis] Device={runtime.description} | "
-        f"Cells: {model.num_cells} -> {goal_k} | params={pb['total_params']:,} -> {pb['projected_max_cells_params']:,} | "
-        f"mother_lr={mother_lr_scale}x shell_lr={shell_lr_scale}x engram_tbl_lr={engram_table_lr_scale}x | "
-        f"sft_train={len(sft_tr):,} convs | sft_val={len(sft_va):,} convs",
+        f"Cells: {model.num_cells} -> {goal_k} | params={pb['total_params']:,} -> {pb['projected_max_cells_params']:,}\n"
+        f"  Schedule: {steps:,} steps ({steps / steps_per_epoch:.2f} epochs @ {steps_per_epoch:,} steps/epoch) | "
+        f"sft_train={len(sft_tr):,} | sft_val={len(sft_va):,} | bs={batch_size}x{eff_accum}",
         flush=True,
     )
 
@@ -383,7 +399,7 @@ def run_evolution(
                 tgt = replay_b["target_ids"]
                 init_st = replay_b["init_streams"]
             else:
-                inp, tgt = sft_tr.sample_batch(batch_size, runtime.device, rng)
+                inp, tgt = sft_tr.sample_batch(batch_size, runtime.device, rng, without_replacement=True)
                 init_st = None
 
             step_loops = _sample_train_loops(model, rng)
@@ -425,12 +441,11 @@ def run_evolution(
         scaler.step(opt)
         scaler.update()
         last_lm = step_lm_acc
+        cur_epoch = step / float(steps_per_epoch)
 
-        # Aux-Loss-Free Load Balancing (DeepSeek-V3 style) keeps all K cells alive around 1/K
         if last_alive_w is not None and last_inp is not None:
             model.update_alive_bias_balance(last_alive_w, last_inp, pad_id=tokenizer.PAD_ID, step_size=0.015)
 
-        # Biological ATP Metabolism & Periodic Apoptosis -> Rebirth
         allow_apop = apoptosis_every > 0 and (step % apoptosis_every == 0) and (step > steps * 0.45)
         if last_inp is not None:
             apop_rep = evo_engine.step_metabolism_and_apoptosis(
@@ -447,11 +462,12 @@ def run_evolution(
                 bar.clear()
                 print(f"  >>> [APOPTOSIS -> REBIRTH] {apop_rep.details}", flush=True)
 
-        # Progressive Tournament Mitosis (1 -> 2 -> ... -> K)
         while next_mit_i < len(mitosis_steps) and step >= mitosis_steps[next_mit_i] and model.num_cells < goal_k:
             bar.clear()
             next_mit_i += 1
-            vi, vt = sft_va.sample_batch(min(batch_size, 12), runtime.device, random.Random(54321 + step))
+            vi, vt = sft_va.sample_batch(
+                min(batch_size, 12), runtime.device, random.Random(54321 + step), without_replacement=False
+            )
             _, mit_rep = evo_engine.tournament_mitosis(
                 model,
                 vi,
@@ -482,7 +498,7 @@ def run_evolution(
                 model,
                 run_dir,
                 tokenizer=tokenizer,
-                meta={"stage": "evolve", "step": step, "num_cells": model.num_cells},
+                meta={"stage": "evolve", "step": step, "epoch": round(cur_epoch, 3), "num_cells": model.num_cells},
             )
             print(
                 f"  >>> [MITOSIS {model.num_cells}/{goal_k}] {mit_rep.details} | "
@@ -491,10 +507,11 @@ def run_evolution(
                 flush=True,
             )
 
-        # Backprop-Free Outer-Loop Antithetic NES on 4D Cortical Regulatory Genome
         if es_every > 0 and (step % es_every == 0) and model.num_cells >= 2:
             bar.clear()
-            vi, vt = sft_va.sample_batch(min(batch_size, 12), runtime.device, random.Random(67890 + step))
+            vi, vt = sft_va.sample_batch(
+                min(batch_size, 12), runtime.device, random.Random(67890 + step), without_replacement=False
+            )
             es_rep = evo_engine.evolve_cortical_genome_step(
                 model, vi, vt, loops=model.cfg.default_loops, pop_size=es_pop, sigma=es_sigma
             )
@@ -516,7 +533,7 @@ def run_evolution(
             n_v = 3
             with torch.no_grad():
                 for _ in range(n_v):
-                    vi, vt = sft_va.sample_batch(min(batch_size, 16), runtime.device, val_rng)
+                    vi, vt = sft_va.sample_batch(min(batch_size, 16), runtime.device, val_rng, without_replacement=False)
                     with autocast_context(runtime):
                         vo = model(
                             vi,
@@ -534,6 +551,7 @@ def run_evolution(
             atps = [round(float(v), 2) for v in model.cell_atp.detach().cpu().tolist()]
             rec = {
                 "step": step,
+                "epoch": round(cur_epoch, 3),
                 "num_cells": model.num_cells,
                 "train_lm": round(last_lm, 4),
                 "val_lm": round(last_val, 4),
@@ -548,14 +566,14 @@ def run_evolution(
                 mf.write(json.dumps(rec) + "\n")
             bar.clear()
             print(
-                f"  step {step:5d}/{steps} | K={model.num_cells} | lm={last_lm:.4f} | "
+                f"  step {step:5d}/{steps} (ep {cur_epoch:4.2f}) | K={model.num_cells} | lm={last_lm:.4f} | "
                 f"val_lm={last_val:.4f} (mid={mid_tot / n_v:.4f}) | fp={fp_tot / n_v:.4f} | "
                 f"I(X;C)={mi_tot / n_v:.3f} | alive={shares}",
                 flush=True,
             )
             if last_val < best_val and model.num_cells == goal_k:
                 best_val = last_val
-                meta_b = {"stage": "evolve", "step": step, "val_lm": round(last_val, 4)}
+                meta_b = {"stage": "evolve", "step": step, "epoch": round(cur_epoch, 3), "val_lm": round(last_val, 4)}
                 save_checkpoint(model, run_dir / "best", tokenizer=tokenizer, meta=meta_b)
                 save_checkpoint(model, run_dir, tokenizer=tokenizer, meta=meta_b)
         elif save_every > 0 and step % save_every == 0:
@@ -563,19 +581,38 @@ def run_evolution(
                 model,
                 run_dir,
                 tokenizer=tokenizer,
-                meta={"stage": "evolve", "step": step, "val_lm": round(last_val, 4), "num_cells": model.num_cells},
+                meta={
+                    "stage": "evolve",
+                    "step": step,
+                    "epoch": round(cur_epoch, 3),
+                    "val_lm": round(last_val, 4),
+                    "num_cells": model.num_cells,
+                },
             )
 
-        bar.update(step, info=f"K={model.num_cells} lm={last_lm:.3f} val={last_val:.3f} I={last_mi_xc:.2f}")
+        bar.update(step, info=f"ep={cur_epoch:.2f} K={model.num_cells} lm={last_lm:.3f} val={last_val:.3f} I={last_mi_xc:.2f}")
 
     bar.close(keep_final=False)
     save_checkpoint(
         model,
         run_dir,
         tokenizer=tokenizer,
-        meta={"stage": "evolve", "step": steps, "val_lm": round(last_val, 4), "es_commits": es_commits},
+        meta={
+            "stage": "evolve",
+            "step": steps,
+            "epoch": round(steps / float(steps_per_epoch), 3),
+            "val_lm": round(last_val, 4),
+            "es_commits": es_commits,
+        },
     )
-    return {"train_lm": last_lm, "val_lm": last_val, "num_cells": model.num_cells, "es_commits": es_commits}
+    return {
+        "train_lm": last_lm,
+        "val_lm": last_val,
+        "num_cells": model.num_cells,
+        "es_commits": es_commits,
+        "steps": steps,
+        "epochs": round(steps / float(steps_per_epoch), 3),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +648,7 @@ def run_align_rl(
     grpo_lr: float = 4.0e-5,
     grpo_kl_beta: float = 0.10,
     dpo_steps: int = 400,
+    dpo_epochs: float = 0.0,
     dpo_batch_size: int = 16,
     dpo_lr: float = 3.0e-5,
     dpo_beta: float = 0.12,
@@ -747,22 +785,25 @@ def run_align_rl(
             ref_model.load_state_dict(model.state_dict(), strict=True)
             ref_model.eval()
 
-        # 3B. Exact Sum-Margin RPO-Stabilized DPO
-        if dpo_steps > 0:
+        # 3B. Exact Sum-Margin RPO-Stabilized DPO (Supports Epochs or Steps)
+        if dpo_steps > 0 or dpo_epochs > 0.0:
             dpo_loader = DPOPreferenceLoader(
                 Path(data_dir) / "dpo_pairs.jsonl", tokenizer, max_seq_len=model.cfg.max_seq_len
             )
             if len(dpo_loader) > 0:
+                dpo_spe = max(1, math.ceil(len(dpo_loader) / float(max(1, dpo_batch_size))))
+                eff_dpo_steps = max(1, int(round(float(dpo_epochs) * dpo_spe))) if dpo_epochs > 0.0 else int(dpo_steps)
                 dpo_opt = torch.optim.AdamW(trainable_params, lr=dpo_lr, weight_decay=1e-4)
-                bar = LiveProgressBar("DPO ALIGN", total=dpo_steps)
+                bar = LiveProgressBar("DPO ALIGN", total=eff_dpo_steps)
                 acc_tot, loss_tot = 0.0, 0.0
                 print(
-                    f"\n[SOMA v4.5 | Stage 3B DPO Alignment] steps={dpo_steps} | pairs={len(dpo_loader):,} | "
-                    f"beta={dpo_beta:.2f} (sum-margin + RPO mean-NLL)",
+                    f"\n[SOMA v4.5 | Stage 3B DPO Alignment] {eff_dpo_steps:,} steps "
+                    f"({eff_dpo_steps / dpo_spe:.2f} epochs @ {dpo_spe:,} steps/epoch) | "
+                    f"pairs={len(dpo_loader):,} | beta={dpo_beta:.2f}",
                     flush=True,
                 )
-                for d_step in range(1, dpo_steps + 1):
-                    batch = dpo_loader.sample_batch(dpo_batch_size, runtime.device, rng)
+                for d_step in range(1, eff_dpo_steps + 1):
+                    batch = dpo_loader.sample_batch(dpo_batch_size, runtime.device, rng, without_replacement=True)
                     assert batch is not None
                     pl, c_ids, r_ids = batch["prompt_lens"], batch["chosen_ids"], batch["rejected_ids"]
 
@@ -797,10 +838,14 @@ def run_align_rl(
 
                     acc_tot += float((margin > 0).float().mean().item())
                     loss_tot += float(dpo_loss.item())
-                    bar.update(d_step, info=f"loss={loss_tot / d_step:.3f} pref_acc={100.0 * acc_tot / d_step:.1f}%")
+                    bar.update(
+                        d_step,
+                        info=f"ep={d_step / dpo_spe:.2f} loss={loss_tot / d_step:.3f} pref_acc={100.0 * acc_tot / d_step:.1f}%",
+                    )
                 bar.close(keep_final=True)
-                results["dpo_steps"] = dpo_steps
-                results["dpo_pref_acc"] = round(acc_tot / max(dpo_steps, 1), 4)
+                results["dpo_steps"] = eff_dpo_steps
+                results["dpo_epochs"] = round(eff_dpo_steps / float(dpo_spe), 3)
+                results["dpo_pref_acc"] = round(acc_tot / max(eff_dpo_steps, 1), 4)
             else:
                 print("[SOMA v4.5 | Stage 3B DPO] Skipped (no dpo_pairs.jsonl found).", flush=True)
     finally:

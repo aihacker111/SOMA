@@ -1,4 +1,4 @@
-"""SOMA v4.5 Unified CLI — Cortical Engram Morphogenesis LM (4,978,934 < 5M Hard Cap)."""
+"""SOMA v4.5 Unified CLI — Cortical Engram Morphogenesis LM (Supports --epochs and --steps)."""
 
 from __future__ import annotations
 
@@ -112,13 +112,22 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
     cfg.setdefault("model", {})["vocab_size"] = tok.vocab_size
     model = build_model_from_cfg(cfg)
 
+    if args.steps > 0:
+        eff_steps, eff_epochs = args.steps, 0.0
+    elif args.epochs > 0.0:
+        eff_steps, eff_epochs = 0, args.epochs
+    else:
+        eff_steps = int(p_cfg.get("steps", 14000))
+        eff_epochs = float(p_cfg.get("epochs", 0.0))
+
     res = run_pretrain(
         model=model,
         tokenizer=tok,
         data_dir=data_dir,
         run_dir=Path(args.run_dir),
         runtime=rt,
-        steps=args.steps or int(p_cfg.get("steps", 14000)),
+        steps=eff_steps,
+        epochs=eff_epochs,
         batch_size=args.batch_size or int(p_cfg.get("batch_size", 32)),
         grad_accum=args.grad_accum or int(p_cfg.get("grad_accum", 4)),
         seq_len=args.seq_len or int(p_cfg.get("seq_len", 1024)),
@@ -149,13 +158,22 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         cfg.setdefault("model", {})["vocab_size"] = tok.vocab_size
         model = build_model_from_cfg(cfg)
 
+    if args.steps > 0:
+        eff_steps, eff_epochs = args.steps, 0.0
+    elif args.epochs > 0.0:
+        eff_steps, eff_epochs = 0, args.epochs
+    else:
+        eff_steps = int(e_cfg.get("steps", 8000))
+        eff_epochs = float(e_cfg.get("epochs", 0.0))
+
     res = run_evolution(
         model=model,
         tokenizer=tok,
         data_dir=data_dir,
         run_dir=Path(args.run_dir),
         runtime=rt,
-        steps=args.steps or int(e_cfg.get("steps", 8000)),
+        steps=eff_steps,
+        epochs=eff_epochs,
         batch_size=args.batch_size or int(e_cfg.get("batch_size", 16)),
         grad_accum=args.grad_accum or int(e_cfg.get("grad_accum", 2)),
         lr=args.lr or float(e_cfg.get("lr", 6.0e-4)),
@@ -184,6 +202,14 @@ def cmd_align_rl(args: argparse.Namespace) -> None:
     model, _ = load_checkpoint(Path(args.resume), device=rt.device)
     tok = _load_tokenizer_for_run(Path(args.resume), data_dir, model.cfg.vocab_size)
 
+    if args.dpo_steps is not None:
+        eff_dpo_steps, eff_dpo_epochs = int(args.dpo_steps), 0.0
+    elif args.dpo_epochs > 0.0:
+        eff_dpo_steps, eff_dpo_epochs = 0, float(args.dpo_epochs)
+    else:
+        eff_dpo_steps = int(a_cfg.get("dpo_steps", 400))
+        eff_dpo_epochs = float(a_cfg.get("dpo_epochs", 0.0))
+
     res = run_align_rl(
         model=model,
         tokenizer=tok,
@@ -194,7 +220,8 @@ def cmd_align_rl(args: argparse.Namespace) -> None:
         grpo_group=args.grpo_group or int(a_cfg.get("grpo_group", 4)),
         grpo_lr=float(a_cfg.get("grpo_lr", 4.0e-5)),
         grpo_kl_beta=float(a_cfg.get("grpo_kl_beta", 0.10)),
-        dpo_steps=args.dpo_steps if args.dpo_steps is not None else int(a_cfg.get("dpo_steps", 400)),
+        dpo_steps=eff_dpo_steps,
+        dpo_epochs=eff_dpo_epochs,
         dpo_batch_size=args.dpo_batch_size or int(a_cfg.get("dpo_batch_size", 16)),
         dpo_lr=float(a_cfg.get("dpo_lr", 3.0e-5)),
         dpo_beta=float(a_cfg.get("dpo_beta", 0.12)),
@@ -245,7 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--seed", type=int, default=42)
     p_ins.set_defaults(func=cmd_inspect)
 
-    p_dat = sub.add_parser("prepare-data", help="Prepare Hybrid Chat + Reasoning dataset pipeline")
+    p_dat = sub.add_parser("prepare-data", help="Prepare Parquet-native Hybrid Chat + Reasoning datasets")
     p_dat.add_argument("--config", default="configs/micro_5m.yaml")
     p_dat.add_argument("--data-dir", default="data/v45")
     p_dat.add_argument("--vocab-size", type=int, default=0)
@@ -266,6 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--compile", action="store_true")
     p_pre.add_argument("--preload-gpu", action="store_true")
     p_pre.add_argument("--steps", type=int, default=0)
+    p_pre.add_argument("--epochs", type=float, default=0.0, help="Train by epochs (overrides YAML steps)")
     p_pre.add_argument("--batch-size", type=int, default=0)
     p_pre.add_argument("--grad-accum", type=int, default=0)
     p_pre.add_argument("--seq-len", type=int, default=0)
@@ -284,6 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo.add_argument("--device", default="auto")
     p_evo.add_argument("--amp", action="store_true")
     p_evo.add_argument("--steps", type=int, default=0)
+    p_evo.add_argument("--epochs", type=float, default=0.0, help="Train by epochs over SFT dataset")
     p_evo.add_argument("--batch-size", type=int, default=0)
     p_evo.add_argument("--grad-accum", type=int, default=0)
     p_evo.add_argument("--lr", type=float, default=0.0)
@@ -305,6 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rl.add_argument("--grpo-steps", type=int, default=None)
     p_rl.add_argument("--grpo-group", type=int, default=0)
     p_rl.add_argument("--dpo-steps", type=int, default=None)
+    p_rl.add_argument("--dpo-epochs", type=float, default=0.0, help="Train DPO by epochs over preference pairs")
     p_rl.add_argument("--dpo-batch-size", type=int, default=0)
     p_rl.add_argument("--loops", type=int, default=None)
     p_rl.add_argument("--seed", type=int, default=42)
