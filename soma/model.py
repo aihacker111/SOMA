@@ -1,4 +1,10 @@
-"""SOMA v4.5 — Cortical Engram Morphogenesis LM (4,509,575 at K=1 -> 4,978,934 < 5M at K=4)."""
+"""SOMA v4.5 — Cortical Engram Morphogenesis LM (4,509,575 at K=1 -> 4,978,934 < 5M at K=4).
+
+Memory-Reasoning Separation:
+  - Recurrent EqR Cortex (4..24+ loops): PURE semantic reasoning anchored on clean Prelude `x_pre`.
+  - DeepSeek Multi-Branch Engram: queried AFTER reasoning by each cell's converged hypothesis `y_k`
+    before Decentralized Alive Consensus -> Motor Coda (0 extra params, 100% strict causality).
+"""
 
 from __future__ import annotations
 
@@ -169,7 +175,7 @@ class SOMAOutput:
 
 
 class MultiBranchEngram(nn.Module):
-    """DeepSeek Conditional Memory (2026) adapted for SOMA's K-cell Cortical Sheet."""
+    """DeepSeek Conditional Memory (2026) queried post-reasoning by each cell's hypothesis `y_k`."""
 
     PRIMES_2G: Tuple[int, ...] = (6007, 6011, 6029)
     PRIMES_3G: Tuple[int, ...] = (11003, 11027, 11047)
@@ -254,29 +260,47 @@ class MultiBranchEngram(nn.Module):
         e = torch.cat(parts, dim=-1)
         return e * (input_ids != pad_id).to(e.dtype).unsqueeze(-1)
 
-    def forward(
+    def prepare_kv(
         self,
-        x_cells: torch.Tensor,
         input_ids: torch.Tensor,
-        engram_gain: torch.Tensor,
+        dtype: torch.dtype,
         pad_id: int = 0,
-    ) -> Tuple[torch.Tensor, float]:
-        dtype = x_cells.dtype
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute shared Value `v: (B, T, D)` and per-cell normalized Keys `k_all: (B, K, T, D)` once."""
         e = self._lookup_ngrams(input_ids, pad_id=pad_id).to(dtype)
         v = self.v_norm(self.v_proj(e))
-        k_all = torch.einsum("bte,ked->bktd", e, self.k_proj.to(dtype))
+        k_all = self.k_norm(torch.einsum("bte,ked->bktd", e, self.k_proj.to(dtype)))
+        return v, k_all
 
-        q_n = self.q_norm(x_cells)
-        k_n = self.k_norm(k_all)
+    def apply_gate(
+        self,
+        h_cells: torch.Tensor,
+        v: torch.Tensor,
+        k_all: torch.Tensor,
+        engram_gain: torch.Tensor,
+    ) -> Tuple[torch.Tensor, float]:
+        """Query precomputed Engram memory using reasoned cell states `h_cells: (B, K, T, D)`."""
+        dtype = h_cells.dtype
+        q_n = self.q_norm(h_cells)
         alpha = torch.sigmoid(
-            (q_n.float() * k_n.float()).sum(dim=-1, keepdim=True) / math.sqrt(float(self.d_model))
+            (q_n.float() * k_all.float()).sum(dim=-1, keepdim=True) / math.sqrt(float(self.d_model))
         ).to(dtype)
         delta = (
             engram_gain.to(dtype)
             * self.gamma.to(dtype).view(1, 1, 1, self.d_model)
             * (alpha * v.unsqueeze(1))
         )
-        return x_cells + delta, float(alpha.detach().float().mean().item())
+        return h_cells + delta, float(alpha.detach().float().mean().item())
+
+    def forward(
+        self,
+        h_cells: torch.Tensor,
+        input_ids: torch.Tensor,
+        engram_gain: torch.Tensor,
+        pad_id: int = 0,
+    ) -> Tuple[torch.Tensor, float]:
+        v, k_all = self.prepare_kv(input_ids, dtype=h_cells.dtype, pad_id=pad_id)
+        return self.apply_gate(h_cells, v, k_all, engram_gain)
 
     @torch.no_grad()
     def grow_cell(
@@ -502,7 +526,7 @@ class SOMAOrganism(nn.Module):
         self.coda = ShellBlock(c.d_model, c.n_heads, c.n_kv_heads, c.coda_mlp)
         self.final_norm = RMSNorm(c.d_model)
 
-        # 3. DeepSeek Multi-Branch Engram (placed AFTER Prelude)
+        # 3. DeepSeek Multi-Branch Engram (queried AFTER recurrent reasoning loops!)
         self.engram: Optional[MultiBranchEngram] = (
             MultiBranchEngram(c.vocab_size, c.d_model, init_cells=k0, head_dim=c.engram_head_dim)
             if c.use_engram
@@ -820,15 +844,17 @@ class SOMAOrganism(nn.Module):
         diff_gain = F.softplus(genes[:, 2] + 0.5413).view(1, k_cells, 1, 1)
         engram_gain = F.softplus(genes[:, 3] + 0.5413).view(1, k_cells, 1, 1)
 
-        # 2. DeepSeek Multi-Branch Engram Injection (RIGHT AFTER Prelude)
+        # 2. Precompute Engram KV once (strictly SEPARATED from recurrent reasoning anchors!)
+        engram_kv = (
+            self.engram.prepare_kv(input_ids, dtype=dtype, pad_id=pad_id)
+            if self.engram is not None
+            else None
+        )
         engram_gate_mean = 0.0
-        if self.engram is not None:
-            x_all, engram_gate_mean = self.engram(x_all, input_ids, engram_gain=engram_gain, pad_id=pad_id)
-
         anchors = self.inject_norm(self.input_inject(x_all))
         a_gate = torch.sigmoid(self.anchor_gate).to(dtype).view(1, 1, 1, self.d_model)
 
-        # 3. Initialize Dual Cellular State (z, y)
+        # 3. Initialize Dual Cellular State (z, y) strictly on clean contextualized Prelude
         if isinstance(init_noise_std, torch.Tensor):
             noise_scale: Optional[torch.Tensor] = init_noise_std.to(device=device, dtype=dtype).view(bsz, 1, 1, 1)
             has_noise = bool((noise_scale > 0).any().item())
@@ -1032,7 +1058,13 @@ class SOMAOrganism(nn.Module):
                 z = z * ko_m
                 y = y * ko_m
 
-            y_cons_s, alive_w_s = self._readout_consensus(y, forced_cell=forced_cell, live_mask=cur_live)
+            # Post-Reasoning Engram Readout: reasoned `y` queries specialized Engram memory cleanly!
+            if engram_kv is not None and self.engram is not None:
+                y_read, engram_gate_mean = self.engram.apply_gate(y, engram_kv[0], engram_kv[1], engram_gain)
+            else:
+                y_read = y
+
+            y_cons_s, alive_w_s = self._readout_consensus(y_read, forced_cell=forced_cell, live_mask=cur_live)
             lam_s = torch.sigmoid(self.exit_head(y_cons_s).float()).squeeze(-1).clamp(1e-4, 1.0 - 1e-4)
             if is_last:
                 p_s = rem_survival
