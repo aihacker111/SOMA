@@ -1,14 +1,4 @@
-"""Single-Digit 8K BPE Tokenizer with ChatML Multi-Turn Formatting (ZERO mid-sentence truncation!).
-
-Design principles:
-  1. Single-digit pre-tokenization (`0..9` NEVER merged into multi-digit tokens) for exact arithmetic & tracking.
-  2. Clean ChatML control tags (`<PAD>`, `<BOS>`, `<EOS>`, `<UNK>`, `<SYS>`, `<USER>`, `<ASST>`, `<END>`,
-     `<THINK>`, `</THINK>`, `<CTX>`, `</CTX>`).
-  3. Rust HuggingFace `tokenizers` backend when installed + exact single-digit pure-Python fallback so tests
-     and offline environments run seamlessly with zero `<UNK>` on ASCII English.
-  4. Native multi-turn ChatML encoder with strict assistant-only loss masking and length filtering (never
-     chops conversations mid-sentence!).
-"""
+"""Single-Digit 8K BPE Tokenizer with Multi-Turn ChatML & Hybrid Thinking History Stripping."""
 
 from __future__ import annotations
 
@@ -79,14 +69,12 @@ class SingleDigitBPETokenizer:
         vocab_size: Optional[int] = None,
         min_frequency: int = 2,
     ) -> None:
-        """Train Single-Digit BPE from an iterable of clean text strings."""
         target_v = int(vocab_size if vocab_size is not None else self.vocab_size)
         self.vocab_size = target_v
         try:
             from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers  # type: ignore
 
             tok = Tokenizer(models.BPE(unk_token="<UNK>"))
-            # Single-digit splitting BEFORE ByteLevel guarantees '0'..'9' are NEVER merged!
             tok.pre_tokenizer = pre_tokenizers.Sequence(
                 [
                     pre_tokenizers.Digits(individual_digits=True),
@@ -117,7 +105,6 @@ class SingleDigitBPETokenizer:
         vocab_size: Optional[int] = None,
         min_frequency: int = 2,
     ) -> None:
-        """Train Single-Digit BPE directly from UTF-8 text files (Rust fast path when available)."""
         target_v = int(vocab_size if vocab_size is not None else self.vocab_size)
         self.vocab_size = target_v
         try:
@@ -166,7 +153,6 @@ class SingleDigitBPETokenizer:
     def _train_py_fallback(self, texts: Iterable[str], target_v: int) -> None:
         self.backend = "py_subword"
         self._init_minimal_ascii_vocab()
-        # Only count non-digit wordpieces so digits '0'..'9' remain strictly single-token!
         word_counts: Counter[str] = Counter()
         word_re = re.compile(r"\s?[A-Za-z]{2,16}")
         for idx, line in enumerate(texts):
@@ -183,7 +169,6 @@ class SingleDigitBPETokenizer:
         self._max_tok_len = max(len(t) for t in self._token_to_id)
 
     def encode_raw(self, text: str) -> List[int]:
-        """Encode plain text (or text containing special tags) without adding BOS/EOS/PAD."""
         if not text:
             return []
         if self.backend == "hf_bpe" and self._hf_tok is not None:
@@ -204,7 +189,6 @@ class SingleDigitBPETokenizer:
                         break
                 if matched_sp:
                     continue
-            # Strictly keep every digit 0..9 as an individual token!
             if "0" <= ch <= "9":
                 ids.append(self._token_to_id.get(ch, self.UNK_ID))
                 i += 1
@@ -227,17 +211,15 @@ class SingleDigitBPETokenizer:
         return ids
 
     def encode_batch_raw(self, texts: Sequence[str]) -> List[List[int]]:
-        """Fast multi-threaded batch encoding via Rust `tokenizers` when available."""
         if self.backend == "hf_bpe" and self._hf_tok is not None:
             return [list(enc.ids) for enc in self._hf_tok.encode_batch(list(texts))]
         return [self.encode_raw(t) for t in texts]
 
     def decode(self, ids: Sequence[int], skip_special: bool = True) -> str:
-        """Decode token IDs cleanly, stopping at EOS or END when skip_special=True."""
         clean: List[int] = []
         for idx in ids:
             ii = int(idx)
-            if ii == self.EOS_ID:
+            if ii == self.EOS_ID or (skip_special and ii == self.END_ID):
                 break
             if ii in (self.PAD_ID, self.BOS_ID):
                 continue
@@ -250,19 +232,28 @@ class SingleDigitBPETokenizer:
             return self._hf_tok.decode(clean, skip_special_tokens=skip_special)
         return "".join(self._id_to_token.get(ii, "") for ii in clean)
 
+    @staticmethod
+    def strip_think_tags(text: str) -> str:
+        s = re.sub(r"<THINK>.*?</THINK>", "", str(text or ""), flags=re.DOTALL)
+        return s.replace("<THINK>", "").replace("</THINK>", "").strip()
+
+    @staticmethod
+    def split_think_and_answer(raw_text: str) -> Tuple[str, str]:
+        s = str(raw_text or "").strip()
+        if "<THINK>" in s and "</THINK>" in s:
+            pre, rest = s.split("<THINK>", 1)
+            think, ans = rest.split("</THINK>", 1)
+            return think.strip(), (pre + " " + ans).strip()
+        return "", s
+
     def encode_conversation(
         self,
         messages: Sequence[Dict[str, str]],
-        max_len: int = 512,
+        max_len: int = 1024,
         context: str = "",
         system_prompt: str = "",
+        strip_history_think: bool = True,
     ) -> Optional[Tuple[List[int], List[int]]]:
-        """
-        Encode a complete multi-turn conversation in ChatML format with strict assistant-only loss mask:
-            <BOS>[<SYS>sys<END>][<CTX>ctx</CTX>]<USER>u1<END><ASST>a1<END>...<EOS>
-        Returns `(input_ids, target_ids)` shifted by 1, or `None` if total length exceeds `max_len`
-        (NEVER truncates conversations mid-sentence!).
-        """
         full: List[int] = [self.BOS_ID]
         loss_mask: List[bool] = [False]
 
@@ -276,20 +267,31 @@ class SingleDigitBPETokenizer:
             full.extend([self.CTX_ID] + c_ids + [self.END_CTX_ID])
             loss_mask.extend([False] * (len(c_ids) + 2))
 
+        asst_indices = [
+            i
+            for i, m in enumerate(messages)
+            if str(m.get("role", "")).strip().lower() in ("assistant", "gpt", "model")
+        ]
+        last_asst_idx = asst_indices[-1] if asst_indices else -1
         has_asst = False
-        for msg in messages:
+
+        for i, msg in enumerate(messages):
             role = str(msg.get("role", "")).strip().lower()
             content = str(msg.get("content", "")).strip()
             if not content:
                 continue
-            c_ids = self.encode_raw(content)
             if role == "system":
+                c_ids = self.encode_raw(content)
                 full.extend([self.SYS_ID] + c_ids + [self.END_ID])
                 loss_mask.extend([False] * (len(c_ids) + 2))
             elif role in ("user", "human"):
+                c_ids = self.encode_raw(content)
                 full.extend([self.USER_ID] + c_ids + [self.END_ID])
                 loss_mask.extend([False] * (len(c_ids) + 2))
             elif role in ("assistant", "gpt", "model"):
+                if strip_history_think and i < last_asst_idx:
+                    content = self.strip_think_tags(content) or content
+                c_ids = self.encode_raw(content)
                 has_asst = True
                 full.append(self.ASST_ID)
                 loss_mask.append(False)
@@ -303,7 +305,6 @@ class SingleDigitBPETokenizer:
         full.append(self.EOS_ID)
         loss_mask.append(True)
 
-        # NEVER truncate mid-sentence! Filter cleanly if sequence exceeds context budget.
         if len(full) > max_len + 1:
             return None
 
@@ -316,9 +317,9 @@ class SingleDigitBPETokenizer:
         history: Sequence[Dict[str, str]],
         context: str = "",
         system_prompt: str = "",
-        max_prompt_tokens: int = 384,
+        max_prompt_tokens: int = 768,
+        strip_history_think: bool = True,
     ) -> List[int]:
-        """Build exact multi-turn ChatML prompt ending with `<ASST>`, dropping oldest full turns if needed."""
         prefix: List[int] = [self.BOS_ID]
         if system_prompt.strip():
             prefix.extend([self.SYS_ID] + self.encode_raw(system_prompt.strip()) + [self.END_ID])
@@ -337,9 +338,10 @@ class SingleDigitBPETokenizer:
                 tag = self.USER_ID
             else:
                 tag = self.ASST_ID
+                if strip_history_think:
+                    content = self.strip_think_tags(content) or content
             turn_chunks.append([tag] + self.encode_raw(content) + [self.END_ID])
 
-        # Keep as many complete recent turns as fit cleanly (never cut inside a turn!)
         budget = max(32, int(max_prompt_tokens) - len(prefix) - 1)
         kept: List[List[int]] = []
         used = 0
@@ -355,18 +357,9 @@ class SingleDigitBPETokenizer:
             out.extend(chunk)
         out.append(self.ASST_ID)
         if len(out) > max_prompt_tokens:
-            out = [self.BOS_ID] + out[-(max_prompt_tokens - 1) :]
+            keep_tail = max(16, max_prompt_tokens - len(prefix) - 1)
+            out = prefix + out[-(keep_tail + 1) :]
         return out
-
-    @staticmethod
-    def split_think_and_answer(raw_text: str) -> Tuple[str, str]:
-        """Extract optional `<THINK>...</THINK>` trace and final clean answer."""
-        s = raw_text.strip()
-        if "<THINK>" in s and "</THINK>" in s:
-            pre, rest = s.split("<THINK>", 1)
-            think, ans = rest.split("</THINK>", 1)
-            return think.strip(), (pre + " " + ans).strip()
-        return "", s
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

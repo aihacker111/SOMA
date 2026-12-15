@@ -1,22 +1,13 @@
-"""Biological Cortical Dynamics for SOMA v4:
-  1. `CorticalReplayPool` (arXiv:2609.36126): paired sample-state replay with symmetric self-healing damage.
-  2. `CorticalEvolutionEngine` (Backprop-Free Outer-Loop Evolution on the low-dim Cortical Genome):
-       - Tournament Mitosis (evaluates M mutated newborn daughters & selects highest fitness!)
-       - Antithetic Natural Evolution Strategies (NES) on the ~300-float regulatory genome
-         (`morphogen_dna`, `epigenetic_genes`, `alive_bias`) with atomic monotonic rollback!
-       - Biological ATP Metabolism + Apoptosis -> Rebirth for starved or redundant daughter cells!
-"""
+"""Biological Cortical Dynamics for SOMA v4.5: Replay Pool + Tournament Mitosis + 4D Genome NES."""
 
 from __future__ import annotations
 
-import copy
 import math
 import random
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-import torch.nn as nn
 
 from .device import RuntimeDevice, autocast_context
 from .model import SOMAOrganism
@@ -24,21 +15,15 @@ from .model import SOMAOrganism
 
 @dataclass
 class _ReplayEpisode:
-    input_ids: torch.Tensor   # (T,) CPU int64
-    target_ids: torch.Tensor  # (T,) CPU int64
-    z_fp16: torch.Tensor      # (K, T, D) CPU fp16
-    y_fp16: torch.Tensor      # (K, T, D) CPU fp16
+    input_ids: torch.Tensor
+    target_ids: torch.Tensor
+    z_fp16: torch.Tensor
+    y_fp16: torch.Tensor
     age: int = 0
 
 
 class CorticalReplayPool:
-    """
-    Paired Sample-State Replay Pool (arXiv:2609.36126):
-      - Stores recent converged cortical trajectories `(z, y)` paired with their exact `(input_ids, target_ids)`.
-      - Re-feeds saved states back into the cortex with symmetric self-healing damage (random daughter zeroing
-        or sparse token-state perturbation) so attractors remain rock-solid across 2T, 3T, 4T+ loops!
-      - 100% strictly paired -> ZERO cross-sample causal leakage!
-    """
+    """Paired Sample-State Replay Pool with symmetric self-healing damage."""
 
     def __init__(self, capacity: int = 64, max_age: int = 4) -> None:
         self.capacity = max(4, int(capacity))
@@ -52,9 +37,6 @@ class CorticalReplayPool:
     def clear(self) -> None:
         self._slots.clear()
         self._cursor = 0
-
-    def count_eligible(self, num_cells: int) -> int:
-        return sum(1 for sl in self._slots if sl.z_fp16.shape[0] == num_cells and sl.age < self.max_age)
 
     @torch.no_grad()
     def push(
@@ -93,7 +75,6 @@ class CorticalReplayPool:
         eligible = [sl for sl in self._slots if sl.z_fp16.shape[0] == num_cells and sl.age < self.max_age]
         if len(eligible) < max(2, min(batch_size, 4)):
             return None
-
         picks = [rng.choice(eligible) for _ in range(min(batch_size, len(eligible)))]
         max_t = max(int(p.input_ids.shape[0]) for p in picks)
         d_model = int(picks[0].z_fp16.shape[-1])
@@ -110,15 +91,13 @@ class CorticalReplayPool:
             tgt_t[i, :t_len] = ep.target_ids
             z_i = ep.z_fp16.float()
             y_i = ep.y_fp16.float()
-            # Symmetric Self-Healing Perturbation Damage (arXiv:2609.36126):
             if rng.random() < damage_prob:
                 if num_cells >= 3 and rng.random() < 0.5:
                     vic = rng.randint(1, num_cells - 1)
                     z_i[vic].zero_()
                     y_i[vic].zero_()
                 else:
-                    mask_keep = (torch.rand(num_cells, t_len, 1) >= 0.12).float()
-                    z_i = z_i * mask_keep
+                    z_i = z_i * (torch.rand(num_cells, t_len, 1) >= 0.12).float()
             z_t[i, :, :t_len, :] = z_i
             y_t[i, :, :t_len, :] = y_i
             ep.age += 1
@@ -137,15 +116,11 @@ class EvolutionReport:
     fitness_after: float
     committed: bool
     details: str
+    reborn_cell_idx: Optional[int] = None
 
 
 class CorticalEvolutionEngine:
-    """
-    Backprop-Free Outer-Loop Evolution on SOMA's low-dimensional Cortical Regulatory Genome:
-      - Genome = `[morphogen_dna (K*32), epigenetic_genes (K*3), alive_bias (K)]` (~288 floats for K=8!).
-      - Because dim(genome) ~ 288 << 4.86M, Antithetic NES & Tournament Mitosis converge with tiny variance
-        and ZERO vanishing gradient through 16-64 equilibrium loops!
-    """
+    """Backprop-Free Outer-Loop Evolution on the low-dim Cortical Genome (~148 floats at K=4)."""
 
     def __init__(self, runtime: RuntimeDevice, seed: int = 42) -> None:
         self.runtime = runtime
@@ -160,7 +135,6 @@ class CorticalEvolutionEngine:
         val_target_ids: torch.Tensor,
         loops: int,
     ) -> Dict[str, float]:
-        """Deterministic multi-objective biological fitness (higher is better)."""
         was_training = model.training
         model.eval()
         try:
@@ -215,20 +189,9 @@ class CorticalEvolutionEngine:
         label: Optional[str] = None,
         mutation_std: float = 0.025,
     ) -> Tuple[int, EvolutionReport]:
-        """
-        Natural-Selection Tournament Mitosis (`K -> K+1`):
-          - Selects highest-ATP healthy parent (or `C_0` when `K==1`).
-          - Spawns `num_candidates` distinct mutated newborn children via Exact Probability-Splitting Mitosis,
-            evaluates each candidate's multi-objective fitness, and commits the strongest survivor!
-        """
         if parent_idx is None:
-            if model.num_cells == 1:
-                parent_idx = 0
-            else:
-                parent_idx = int(model.cell_atp.argmax().item())
-
+            parent_idx = 0 if model.num_cells == 1 else int(model.cell_atp.argmax().item())
         fit_before = self.evaluate_fitness(model, val_input_ids, val_target_ids, loops)["fitness"]
-        # Bud once so parameter objects are allocated with exact `_last_bud_remap` for Zero-Amnesia optimizer sync!
         base_seed = self.rng.randint(1, 10_000_000)
         new_id = model.bud_cell(parent_idx=parent_idx, label=label, mutation_std=mutation_std, seed=base_seed)
         remap_saved = list(model._last_bud_remap)
@@ -260,7 +223,7 @@ class CorticalEvolutionEngine:
     @staticmethod
     def _snapshot_daughter_slice(model: SOMAOrganism, cid: int) -> Dict[str, torch.Tensor]:
         slot = cid - 1
-        return {
+        st = {
             "morph": model.morphogen_dna[cid].detach().clone(),
             "genes": model.epigenetic_genes[cid].detach().clone(),
             "bias": model.alive_bias[cid].detach().clone(),
@@ -269,6 +232,9 @@ class CorticalEvolutionEngine:
             "w1": model.d_niche_w1[slot].detach().clone(),
             "w3": model.d_niche_w3[slot].detach().clone(),
         }
+        if model.engram is not None:
+            st["engram_k"] = model.engram.k_proj[cid].detach().clone()
+        return st
 
     @staticmethod
     def _restore_daughter_slice(model: SOMAOrganism, cid: int, st: Dict[str, torch.Tensor]) -> None:
@@ -280,9 +246,12 @@ class CorticalEvolutionEngine:
         model.d_v_down[slot].copy_(st["vd"])
         model.d_niche_w1[slot].copy_(st["w1"])
         model.d_niche_w3[slot].copy_(st["w3"])
+        if model.engram is not None and "engram_k" in st:
+            model.engram.k_proj[cid].copy_(st["engram_k"])
 
     @staticmethod
     def _mutate_daughter_slice(model: SOMAOrganism, cid: int, parent_idx: int, std: float, seed: int) -> None:
+        """Mutate coherently AROUND parent's learned weights (never wipes parent subspace)."""
         slot = cid - 1
         dev = model.morphogen_dna.device
         dt = model.morphogen_dna.dtype
@@ -292,13 +261,29 @@ class CorticalEvolutionEngine:
         def _rn(shape: Tuple[int, ...], s: float) -> torch.Tensor:
             return torch.randn(shape, generator=gen, dtype=torch.float32).to(device=dev, dtype=dt) * s
 
-        model.morphogen_dna[cid].copy_(torch.nn.functional.normalize(_rn((model.cfg.morph_dim,), 1.0), dim=-1) * 0.5)
-        model.epigenetic_genes[cid].copy_(model.epigenetic_genes[parent_idx].detach() + _rn((3,), std))
-        base_scale = 0.04 / math.sqrt(float(model.d_model))
-        model.d_q_down[slot].copy_(_rn(model.d_q_down[slot].shape, base_scale))
-        model.d_v_down[slot].copy_(_rn(model.d_v_down[slot].shape, base_scale))
-        model.d_niche_w1[slot].copy_(_rn(model.d_niche_w1[slot].shape, base_scale))
-        model.d_niche_w3[slot].copy_(_rn(model.d_niche_w3[slot].shape, base_scale))
+        if parent_idx > 0:
+            ps = parent_idx - 1
+            mut_dna = model.morphogen_dna[parent_idx].detach() + _rn((model.cfg.morph_dim,), std * 4.0)
+            model.morphogen_dna[cid].copy_(torch.nn.functional.normalize(mut_dna, dim=-1) * 0.5)
+            model.d_q_down[slot].copy_(model.d_q_down[ps].detach() + _rn(model.d_q_down[slot].shape, std))
+            model.d_v_down[slot].copy_(model.d_v_down[ps].detach() + _rn(model.d_v_down[slot].shape, std))
+            model.d_niche_w1[slot].copy_(model.d_niche_w1[ps].detach() + _rn(model.d_niche_w1[slot].shape, std))
+            model.d_niche_w3[slot].copy_(model.d_niche_w3[ps].detach() + _rn(model.d_niche_w3[slot].shape, std))
+        else:
+            model.morphogen_dna[cid].copy_(
+                torch.nn.functional.normalize(_rn((model.cfg.morph_dim,), 1.0), dim=-1) * 0.5
+            )
+            base_s = 0.04 / math.sqrt(float(model.d_model))
+            model.d_q_down[slot].copy_(_rn(model.d_q_down[slot].shape, base_s))
+            model.d_v_down[slot].copy_(_rn(model.d_v_down[slot].shape, base_s))
+            model.d_niche_w1[slot].copy_(_rn(model.d_niche_w1[slot].shape, base_s))
+            model.d_niche_w3[slot].copy_(_rn(model.d_niche_w3[slot].shape, base_s))
+
+        model.epigenetic_genes[cid].copy_(model.epigenetic_genes[parent_idx].detach() + _rn((4,), std))
+        if model.engram is not None:
+            model.engram.k_proj[cid].copy_(
+                model.engram.k_proj[parent_idx].detach() + _rn(model.engram.k_proj[cid].shape, std * 0.25)
+            )
 
     @torch.no_grad()
     def evolve_cortical_genome_step(
@@ -311,18 +296,10 @@ class CorticalEvolutionEngine:
         sigma: float = 0.04,
         lr_es: float = 0.25,
     ) -> EvolutionReport:
-        """
-        Backprop-Free Antithetic Natural Evolution Strategies (NES) strictly on the ~288-float Cortical Genome:
-          `[morphogen_dna, epigenetic_genes, alive_bias]`.
-        Atomic monotonic commit: keeps the best of (ES update, top individual candidate) ONLY if it strictly beats
-        current fitness; otherwise rolls back cleanly!
-        """
         if model.num_cells < 2:
             return EvolutionReport("outer_es", 0.0, 0.0, False, "skipped (K < 2)")
-
         base_snap = self._snapshot_genome(model)
-        base_stats = self.evaluate_fitness(model, val_input_ids, val_target_ids, loops)
-        f_base = base_stats["fitness"]
+        f_base = self.evaluate_fitness(model, val_input_ids, val_target_ids, loops)["fitness"]
 
         n_pairs = max(1, int(pop_size) // 2)
         eps_list: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -348,7 +325,6 @@ class CorticalEvolutionEngine:
                     best_ind_fit = fc
                     best_ind_snap = (cand[0].clone(), cand[1].clone(), cand[2].clone())
 
-        # Compute standardized Antithetic NES update
         f_t = torch.tensor(fit_vals, dtype=torch.float32)
         std_f = float(f_t.std(unbiased=False).item())
         es_fit = -1e9
@@ -371,13 +347,20 @@ class CorticalEvolutionEngine:
             self._restore_genome(model, es_snap)
             es_fit = self.evaluate_fitness(model, val_input_ids, val_target_ids, loops)["fitness"]
 
-        # Monotonic Commit: pick winner between ES step and best elite individual, else rollback!
         if es_snap is not None and es_fit > max(f_base + 1e-5, best_ind_fit):
             self._restore_genome(model, es_snap)
-            rep = EvolutionReport("outer_es", round(f_base, 4), round(es_fit, 4), True, f"NES committed (+{es_fit - f_base:.4f})")
+            rep = EvolutionReport(
+                "outer_es", round(f_base, 4), round(es_fit, 4), True, f"NES committed (+{es_fit - f_base:.4f})"
+            )
         elif best_ind_snap is not None and best_ind_fit > f_base + 1e-5:
             self._restore_genome(model, best_ind_snap)
-            rep = EvolutionReport("outer_es", round(f_base, 4), round(best_ind_fit, 4), True, f"Elite committed (+{best_ind_fit - f_base:.4f})")
+            rep = EvolutionReport(
+                "outer_es",
+                round(f_base, 4),
+                round(best_ind_fit, 4),
+                True,
+                f"Elite committed (+{best_ind_fit - f_base:.4f})",
+            )
         else:
             self._restore_genome(model, base_snap)
             rep = EvolutionReport("outer_es", round(f_base, 4), round(f_base, 4), False, "rolled back (genome optimal)")
@@ -389,42 +372,51 @@ class CorticalEvolutionEngine:
         self,
         model: SOMAOrganism,
         alive_weights: Optional[torch.Tensor],
+        input_ids: torch.Tensor,
         lm_loss: float,
+        pad_id: int = 0,
         allow_apoptosis: bool = False,
     ) -> Optional[EvolutionReport]:
-        """Update biological ATP & alive EMAs; trigger Apoptosis -> Rebirth if any daughter is starved (< 2.5% share)."""
         k = model.num_cells
         if alive_weights is None or k < 2:
             return None
-        cur_shares = alive_weights.float().mean(dim=(0, 2)).to(model.cell_alive_ema.device)  # (K,)
+        valid = (input_ids != pad_id).float().to(alive_weights.device)
+        cur_shares = (
+            (alive_weights.float() * valid.unsqueeze(1)).sum(dim=(0, 2)) / valid.sum().clamp(min=1.0)
+        ).to(model.cell_alive_ema.device)
         model.cell_alive_ema.mul_(0.96).add_(0.04 * cur_shares)
 
-        # Biological ATP economy: earn energy proportional to share * exp(-lm_loss/3), pay gentle basal cost
         gain = (cur_shares * float(k)).clamp(max=2.0) * math.exp(-max(0.0, lm_loss) / 3.0) * 0.08
-        basal_cost = 0.03
-        model.cell_atp.add_(gain - basal_cost).clamp_(0.10, 2.50)
+        model.cell_atp.add_(gain - 0.03).clamp_(0.10, 2.50)
 
         if not allow_apoptosis or k < 3:
             return None
-
-        # Check daughters 1..K-1 only (Mother C_0 is protected)
         d_shares = model.cell_alive_ema[1:]
         d_atp = model.cell_atp[1:]
-        starved = [idx + 1 for idx in range(k - 1) if float(d_shares[idx].item()) < 0.025 or float(d_atp[idx].item()) < 0.30]
+        starved = [
+            i + 1
+            for i in range(k - 1)
+            if float(d_shares[i].item()) < 0.04 or float(d_atp[i].item()) < 0.30
+        ]
         if not starved:
             return None
-
         victim = starved[0]
         donor = int(model.cell_atp.argmax().item())
         if donor == victim:
             donor = 0
-        model.rebirth_cell(victim_idx=victim, donor_idx=donor, mutation_std=0.04, seed=self.rng.randint(1, 10_000_000))
+        model.rebirth_cell(
+            victim_idx=victim,
+            donor_idx=donor,
+            mutation_std=0.04,
+            seed=self.rng.randint(1, 10_000_000),
+        )
         rep = EvolutionReport(
             event="apoptosis_rebirth",
             fitness_before=0.0,
             fitness_after=0.0,
             committed=True,
             details=f"Starved C{victim} died -> reborn from high-ATP C{donor}",
+            reborn_cell_idx=victim,
         )
         self.history.append(rep)
         return rep

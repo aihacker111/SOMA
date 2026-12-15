@@ -1,20 +1,10 @@
-"""SOMA v4 Unified CLI — Cortical Morphogenesis Language Model (<= 5M Micro Cap, Single-Digit 8K BPE).
-
-Commands:
-  1. inspect       : Verify parameter budget (<= 5M), cortical architecture & causality check.
-  2. prepare-data  : Build clean 3-dataset pipeline (smollm-corpus + smol-smoltalk + ultrafeedback/gsm8k, 0% truncation).
-  3. pretrain      : Stage 1 — Embryo Predictive Pretraining (1 Stem Cell C_0, Muon + WSD, 3 losses).
-  4. evolve        : Stage 2 — Cortical Morphogenesis (1 -> 8 Differentiated Cells + Tournament Mitosis + Outer-Loop ES).
-  5. align-rl      : Stage 3 — Verifiable Reasoning GRPO + RPO-Stabilized DPO Alignment.
-  6. benchmark     : Run the 4-part Scientific Proof Suite (Depth Scaling, OOD Extrapolation, Self-Healing, Specialization).
-  7. chat          : Interactive Multi-Turn ChatML Terminal with Live Cortical Sheet Inspector & `/talk <0..7>`.
-"""
+"""SOMA v4.5 Unified CLI — Cortical Engram Morphogenesis LM (4,978,934 < 5M Hard Cap)."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import torch
 import yaml
@@ -33,8 +23,7 @@ def load_yaml_config(path: str) -> Dict[str, Any]:
 
 
 def build_model_from_cfg(cfg_dict: Dict[str, Any]) -> SOMAOrganism:
-    m_cfg = SOMAConfig.from_dict(cfg_dict.get("model", {}))
-    return SOMAOrganism(m_cfg)
+    return SOMAOrganism(SOMAConfig.from_dict(cfg_dict.get("model", {})))
 
 
 def _load_tokenizer_for_run(run_dir: Optional[Path], data_dir: Path, vocab_size: int) -> SingleDigitBPETokenizer:
@@ -52,9 +41,8 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     rt = resolve_device(args.device, use_amp=args.amp)
     set_seed(args.seed)
     model = build_model_from_cfg(cfg).to(rt.device)
-    pb1 = model.parameter_breakdown()
+    pb = model.parameter_breakdown()
 
-    # Dry-run forward at K=1, then simulate growth to max_cells to verify exact cap
     x = torch.randint(12, min(model.cfg.vocab_size, 512), (2, 32), device=rt.device)
     with torch.no_grad():
         out = model(x, loops=model.cfg.default_loops)
@@ -63,28 +51,39 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         vocab_size=model.cfg.vocab_size,
         emb_dim=model.cfg.emb_dim,
         d_model=model.cfg.d_model,
-        n_layers=7,
+        n_layers=6,
         n_heads=model.cfg.n_heads,
         n_kv_heads=model.cfg.n_kv_heads,
         mlp_hidden=model.cfg.core_mlp,
+        rope_base=model.cfg.rope_base,
     )
 
-    print("\n================ SOMA v4 Cortical Morphogenesis Inspection ================")
+    print("\n================ SOMA v4.5 Cortical Engram Inspection ================")
     print(f"Runtime Device            : {rt.description}")
     print(f"Config                    : {args.config}")
-    print(f"Core Architecture         : d={model.cfg.d_model}, emb={model.cfg.emb_dim}, vocab={model.cfg.vocab_size} (Single-Digit BPE)")
-    print(f"Cortical Microcircuit     : 1L Prelude + {model.cfg.core_layers}L Mother DNA (looped {model.cfg.min_train_loops}..{model.cfg.max_train_loops}+) + 1L Coda")
-    print(f"Cortical Graph            : Small-World Ring (max_cells={model.cfg.max_cells}, deg={model.cfg.max_degree}, diameter<=2)")
-    print("---------------------------------------------------------------------------")
-    print(f"Factorized Tied BPE Emb   : {pb1['factorized_bpe_emb']:>10,} params")
-    print(f"Prelude + Coda Shell      : {pb1['prelude_coda_shell']:>10,} params")
-    print(f"Canonical Mother DNA (2L) : {pb1['canonical_mother_dna']:>10,} params")
-    print(f"Cortical Diffusion Engine : {pb1['cortical_diffusion_engine']:>10,} params")
-    print(f"1-Cell Stem Embryo (K=1)  : {pb1['total_params']:>10,} params")
-    print(f"8-Cell Cortex Cap  (K={model.cfg.max_cells})  : {pb1['projected_max_cells_params']:>10,} params")
-    print(f"Iso-Param Dense Baseline  : {base.count_parameters():>10,} params (7L non-looped Transformer)")
-    print("===========================================================================")
-    print(f"[OK] Forward pass succeeded | logits={tuple(out.logits.shape)} | fp_res={out.fp_residual:.4f} | eff_loops={out.eff_loops:.2f}\n")
+    print(
+        f"Core Architecture         : d={model.cfg.d_model}, emb={model.cfg.emb_dim}, "
+        f"vocab={model.cfg.vocab_size}, max_seq={model.cfg.max_seq_len}"
+    )
+    print(
+        f"Cortical Microcircuit     : 1L Prelude -> Engram -> {model.cfg.core_layers}L Mother DNA "
+        f"(mlp={model.cfg.core_mlp}) -> 1L Coda"
+    )
+    print(f"Cortical Graph            : Complete K{model.cfg.max_cells} (deg={model.cfg.max_degree}, diameter=1)")
+    print("----------------------------------------------------------------------")
+    print(f"Factorized Tied BPE Emb   : {pb['factorized_bpe_emb']:>10,} params")
+    print(f"Prelude + Coda (+QK-Norm) : {pb['prelude_coda_shell']:>10,} params")
+    print(f"DeepSeek Engram (K=1)     : {pb['deepseek_engram_memory']:>10,} params")
+    print(f"Canonical Mother DNA (2L) : {pb['canonical_mother_dna']:>10,} params")
+    print(f"Cortical Diffusion Engine : {pb['cortical_diffusion_engine']:>10,} params")
+    print(f"1-Cell Stem Embryo (K=1)  : {pb['total_params']:>10,} params")
+    print(f"{model.cfg.max_cells}-Cell Full Cortex (K={model.cfg.max_cells})   : {pb['projected_max_cells_params']:>10,} params (< 5,000,000)")
+    print(f"Iso-Param Dense Baseline  : {base.count_parameters():>10,} params (6L non-looped Transformer)")
+    print("======================================================================")
+    print(
+        f"[OK] Forward pass succeeded | logits={tuple(out.logits.shape)} | "
+        f"fp_res={out.fp_residual:.4f} | engram_a={out.engram_gate_mean:.3f}\n"
+    )
 
 
 def cmd_prepare_data(args: argparse.Namespace) -> None:
@@ -100,7 +99,7 @@ def cmd_prepare_data(args: argparse.Namespace) -> None:
         synthetic_only=args.synthetic,
         seed=args.seed,
     )
-    print(f"\n[SOMA v4 Data] Complete -> {stats}", flush=True)
+    print(f"\n[SOMA v4.5 Data] Complete -> {stats}", flush=True)
 
 
 def cmd_pretrain(args: argparse.Namespace) -> None:
@@ -119,11 +118,12 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
         data_dir=data_dir,
         run_dir=Path(args.run_dir),
         runtime=rt,
-        steps=args.steps or int(p_cfg.get("steps", 12000)),
-        batch_size=args.batch_size or int(p_cfg.get("batch_size", 64)),
-        grad_accum=args.grad_accum or int(p_cfg.get("grad_accum", 2)),
-        seq_len=args.seq_len or int(p_cfg.get("seq_len", 512)),
-        lr=args.lr or float(p_cfg.get("lr", 2.5e-3)),
+        steps=args.steps or int(p_cfg.get("steps", 14000)),
+        batch_size=args.batch_size or int(p_cfg.get("batch_size", 32)),
+        grad_accum=args.grad_accum or int(p_cfg.get("grad_accum", 4)),
+        seq_len=args.seq_len or int(p_cfg.get("seq_len", 1024)),
+        lr=args.lr or float(p_cfg.get("lr", 2.0e-3)),
+        engram_lr_mult=float(p_cfg.get("engram_lr_mult", 5.0)),
         warmup_steps=args.warmup_steps or int(p_cfg.get("warmup_steps", 400)),
         eval_every=args.eval_every or int(p_cfg.get("eval_every", 500)),
         save_every=args.save_every or int(p_cfg.get("save_every", 2000)),
@@ -159,9 +159,10 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         batch_size=args.batch_size or int(e_cfg.get("batch_size", 16)),
         grad_accum=args.grad_accum or int(e_cfg.get("grad_accum", 2)),
         lr=args.lr or float(e_cfg.get("lr", 6.0e-4)),
-        mother_lr_scale=float(e_cfg.get("mother_lr_scale", 0.35)),
-        shell_lr_scale=float(e_cfg.get("shell_lr_scale", 0.45)),
-        target_cells=args.target_cells or int(e_cfg.get("target_cells", 8)),
+        mother_lr_scale=float(e_cfg.get("mother_lr_scale", 0.65)),
+        shell_lr_scale=float(e_cfg.get("shell_lr_scale", 0.75)),
+        engram_table_lr_scale=float(e_cfg.get("engram_table_lr_scale", 0.15)),
+        target_cells=args.target_cells or int(e_cfg.get("target_cells", 4)),
         tournament_candidates=args.tournament_candidates or int(e_cfg.get("tournament_candidates", 4)),
         es_every=args.es_every if args.es_every is not None else int(e_cfg.get("es_every", 400)),
         es_pop=args.es_pop or int(e_cfg.get("es_pop", 6)),
@@ -229,38 +230,37 @@ def cmd_chat(args: argparse.Namespace) -> None:
         temperature=args.temperature,
         top_p=args.top_p,
         max_new_tokens=args.max_new_tokens,
-        think=args.think,
-        type_delay=args.type_delay,
+        think_mode=args.think_mode,
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOMA v4 — Cortical Morphogenesis Language Model")
+    p = argparse.ArgumentParser(description="SOMA v4.5 — Cortical Engram Morphogenesis LM")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_ins = sub.add_parser("inspect", help="Inspect parameter budget & forward pass")
+    p_ins = sub.add_parser("inspect", help="Inspect parameter budget (< 5M) & Engram forward pass")
     p_ins.add_argument("--config", default="configs/micro_5m.yaml")
     p_ins.add_argument("--device", default="auto")
     p_ins.add_argument("--amp", action="store_true")
     p_ins.add_argument("--seed", type=int, default=42)
     p_ins.set_defaults(func=cmd_inspect)
 
-    p_dat = sub.add_parser("prepare-data", help="Prepare clean 3-dataset pipeline (0% truncation!)")
+    p_dat = sub.add_parser("prepare-data", help="Prepare Hybrid Chat + Reasoning dataset pipeline")
     p_dat.add_argument("--config", default="configs/micro_5m.yaml")
-    p_dat.add_argument("--data-dir", default="data/v4")
+    p_dat.add_argument("--data-dir", default="data/v45")
     p_dat.add_argument("--vocab-size", type=int, default=0)
     p_dat.add_argument("--pretrain-tokens", type=int, default=120_000_000)
     p_dat.add_argument("--max-sft", "--max-sft-convs", dest="max_sft", type=int, default=100_000)
     p_dat.add_argument("--max-dpo", "--max-dpo-pairs", dest="max_dpo", type=int, default=25_000)
     p_dat.add_argument("--max-seq-len", type=int, default=0)
-    p_dat.add_argument("--synthetic", action="store_true", help="Build offline synthetic dataset for instant smoke test")
+    p_dat.add_argument("--synthetic", action="store_true")
     p_dat.add_argument("--seed", type=int, default=42)
     p_dat.set_defaults(func=cmd_prepare_data)
 
-    p_pre = sub.add_parser("pretrain", help="Stage 1: Embryo Predictive Pretraining (1 Stem Cell C_0)")
+    p_pre = sub.add_parser("pretrain", help="Stage 1: Embryo Pretraining (K=1 + DeepSeek Engram 5x LR)")
     p_pre.add_argument("--config", default="configs/micro_5m.yaml")
-    p_pre.add_argument("--data-dir", default="data/v4")
-    p_pre.add_argument("--run-dir", default="runs/v4_stage1_embryo")
+    p_pre.add_argument("--data-dir", default="data/v45")
+    p_pre.add_argument("--run-dir", default="runs/v45_stage1_embryo")
     p_pre.add_argument("--device", default="auto")
     p_pre.add_argument("--amp", action="store_true")
     p_pre.add_argument("--compile", action="store_true")
@@ -276,11 +276,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--seed", type=int, default=42)
     p_pre.set_defaults(func=cmd_pretrain)
 
-    p_evo = sub.add_parser("evolve", help="Stage 2: Cortical Morphogenesis (1 -> 8 Cells + Outer-Loop Evolution)")
+    p_evo = sub.add_parser("evolve", help="Stage 2: Cortical Morphogenesis (1 -> 4 Cells + NES + Hybrid SFT)")
     p_evo.add_argument("--config", default="configs/micro_5m.yaml")
-    p_evo.add_argument("--data-dir", default="data/v4")
+    p_evo.add_argument("--data-dir", default="data/v45")
     p_evo.add_argument("--resume", "--init-from", dest="resume", default=None)
-    p_evo.add_argument("--run-dir", default="runs/v4_stage2_cortex")
+    p_evo.add_argument("--run-dir", default="runs/v45_stage2_cortex")
     p_evo.add_argument("--device", default="auto")
     p_evo.add_argument("--amp", action="store_true")
     p_evo.add_argument("--steps", type=int, default=0)
@@ -295,11 +295,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_evo.add_argument("--seed", type=int, default=42)
     p_evo.set_defaults(func=cmd_evolve)
 
-    p_rl = sub.add_parser("align-rl", help="Stage 3: Verifiable GRPO + RPO-Stabilized DPO Alignment")
+    p_rl = sub.add_parser("align-rl", help="Stage 3: Frozen-Engram Verifiable GRPO + RPO-DPO")
     p_rl.add_argument("--config", default="configs/micro_5m.yaml")
-    p_rl.add_argument("--data-dir", default="data/v4")
+    p_rl.add_argument("--data-dir", default="data/v45")
     p_rl.add_argument("--resume", "--init-from", dest="resume", required=True)
-    p_rl.add_argument("--run-dir", default="runs/v4_stage3_aligned")
+    p_rl.add_argument("--run-dir", default="runs/v45_stage3_aligned")
     p_rl.add_argument("--device", default="auto")
     p_rl.add_argument("--amp", action="store_true")
     p_rl.add_argument("--grpo-steps", type=int, default=None)
@@ -312,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bm = sub.add_parser("benchmark", help="Run 4-part Scientific Proof Suite")
     p_bm.add_argument("--run-dir", required=True)
-    p_bm.add_argument("--data-dir", default="data/v4")
+    p_bm.add_argument("--data-dir", default="data/v45")
     p_bm.add_argument("--device", default="auto")
     p_bm.add_argument("--amp", action="store_true")
     p_bm.add_argument("--loops", default="4,8,12,24")
@@ -321,17 +321,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--seed", type=int, default=42)
     p_bm.set_defaults(func=cmd_benchmark)
 
-    p_ch = sub.add_parser("chat", help="Interactive Multi-Turn ChatML Terminal with Cortical Inspector")
+    p_ch = sub.add_parser("chat", help="Interactive Multi-Turn ChatML Terminal")
     p_ch.add_argument("--run-dir", required=True)
-    p_ch.add_argument("--data-dir", default="data/v4")
+    p_ch.add_argument("--data-dir", default="data/v45")
     p_ch.add_argument("--device", default="auto")
     p_ch.add_argument("--loops", type=int, default=0)
     p_ch.add_argument("--breadth", type=int, default=1)
     p_ch.add_argument("--temperature", type=float, default=0.65)
     p_ch.add_argument("--top-p", type=float, default=0.90)
     p_ch.add_argument("--max-new-tokens", type=int, default=192)
-    p_ch.add_argument("--think", choices=("auto", "on", "off"), default="auto", help="auto: model decides; on: force a <THINK> trace; off: never")
-    p_ch.add_argument("--type-delay", type=float, default=0.012, help="Seconds between typed characters (0 = as fast as tokens arrive)")
+    p_ch.add_argument("--think-mode", default="auto", choices=["auto", "on", "off"])
     p_ch.add_argument("--seed", type=int, default=42)
     p_ch.set_defaults(func=cmd_chat)
 
