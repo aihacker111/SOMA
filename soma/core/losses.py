@@ -1,0 +1,70 @@
+"""Auxiliary objectives. Every statistic is averaged over real tokens only, never over padding."""
+
+from __future__ import annotations
+
+import math
+from typing import List, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+
+
+def token_cross_entropy(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Per-token cross entropy `(B, T)`; ignored targets (-100) contribute zero."""
+    return F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(), ignore_index=-100, reduction="none").view(
+        targets.shape
+    )
+
+
+def contraction_loss(
+    last_residual: torch.Tensor, mid_residual: Optional[torch.Tensor], tok_valid: torch.Tensor
+) -> torch.Tensor:
+    """Pull the recurrence towards a fixed point. Residuals are `(B, K, T)`."""
+    valid = tok_valid.unsqueeze(1)
+    denom = (valid.sum() * last_residual.shape[1]).clamp(min=1.0)
+    loss = (last_residual.pow(2) * valid).sum() / denom
+    if mid_residual is not None:
+        loss = loss + 0.5 * (F.relu(last_residual - mid_residual.detach()) * valid).sum() / denom
+    return loss
+
+
+def exit_entropy_loss(exit_probs: List[torch.Tensor], tok_valid: torch.Tensor) -> torch.Tensor:
+    """Keep the Ouro exit distribution from collapsing onto a single loop."""
+    if len(exit_probs) < 2:
+        return tok_valid.new_zeros(())
+    p = torch.stack(exit_probs, dim=-1).clamp(min=1e-6)
+    entropy = (-(p * p.log()).sum(dim=-1) * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
+    return (0.55 * math.log(len(exit_probs)) - entropy).clamp(min=0.0)
+
+
+def differentiation_loss(
+    alive_weights: torch.Tensor, y_cells: torch.Tensor, tok_valid: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Encourage cells to share the work while specializing. Returns `(loss, I(X; C))`.
+
+    0.5 * homeostatic log-barrier + 0.3 * context-cell mutual information + 0.2 * Notch-Delta repulsion.
+    """
+    k_cells = alive_weights.shape[1]
+    if k_cells < 2:
+        zero = tok_valid.new_zeros(())
+        return zero, zero
+
+    w = alive_weights.float()
+    n_tok = tok_valid.sum().clamp(min=1.0)
+    mean_w = ((w * tok_valid.unsqueeze(1)).sum(dim=(0, 2)) / n_tok).clamp(min=1e-6)
+    log_barrier = (-torch.log((k_cells * mean_w).clamp(min=1e-4)).mean()).clamp(min=0.0)
+
+    w_safe = w.clamp(min=1e-6)
+    marginal = -(mean_w * mean_w.log()).sum()
+    conditional = (-(w_safe * w_safe.log()).sum(dim=1) * tok_valid).sum() / n_tok
+    mutual_info = (marginal - conditional).clamp(min=0.0)
+    mi_loss = (0.55 * math.log(k_cells) - mutual_info).clamp(min=0.0)
+
+    weight = tok_valid[:, None, :, None]
+    profile = (y_cells.float() * weight).sum(dim=2) / tok_valid.sum(dim=1).clamp(min=1.0)[:, None, None]
+    profile = F.normalize(profile, dim=-1)
+    cosine = profile @ profile.transpose(1, 2)
+    off_diag = ~torch.eye(k_cells, dtype=torch.bool, device=w.device)
+    notch = F.relu(cosine - 0.80).pow(2)[:, off_diag].mean()
+
+    return 0.50 * log_barrier + 0.30 * mi_loss + 0.20 * notch, mutual_info.detach()

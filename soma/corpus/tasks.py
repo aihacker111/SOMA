@@ -1,0 +1,273 @@
+"""Programmatic tasks with exact answers: elementary math, tracking, logic, grounded chains and memory recall."""
+
+from __future__ import annotations
+
+import random
+import re
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from .tokenizer import SingleDigitBPETokenizer
+
+REASONING_CATEGORIES = ("var_track", "arithmetic", "logic", "grounded_ctx")
+TRAIN_CATEGORIES = ("elementary", *REASONING_CATEGORIES)
+_NUMERIC = {"elementary", "arithmetic", "var_track", "gsm8k"}
+
+_PEOPLE = ["Alex", "Maya", "Liam", "Nora", "Owen", "Zara", "Eli", "Tessa", "Kai", "Luna"]
+_PROPERTIES = [
+    "tall", "fast", "kind", "calm", "bright", "brave", "wise", "quick", "bold", "keen", "agile", "sharp",
+]
+_STAFF = ["Dr. Chen", "Prof. Patel", "Dr. Rossi", "Ms. Novak", "Mr. Sato", "Dr. Park"]
+_PLACES = [
+    "Team-A", "Team-B", "Team-C", "Oslo", "Kyoto", "Lima", "Bern", "Cairo", "Prague",
+    "Lab-1", "Lab-2", "Lab-3", "Vault-X", "Vault-Y", "Vault-Z", "Node-7", "Node-8", "Node-9",
+]
+
+
+@dataclass
+class VerifiableTask:
+    category: str
+    question: str
+    answer: str
+    context: str = ""
+    steps_depth: int = 1
+    reference_trace: str = ""
+
+    @property
+    def messages(self) -> List[Dict[str, str]]:
+        return [{"role": "user", "content": self.question}]
+
+    @property
+    def reference_reply(self) -> str:
+        return f"<THINK>{self.reference_trace}</THINK>The answer is {self.answer}."
+
+
+def _elementary(rng: random.Random, depth: int) -> VerifiableTask:
+    """One everyday sum, asked the way people ask it."""
+    op, word = rng.choice([("+", "plus"), ("+", "plus"), ("-", "minus"), ("*", "times")])
+    top = 10 if op == "*" or rng.random() < 0.7 else 50
+    a, b = rng.randint(0, top), rng.randint(0, top)
+    if op == "-" and b > a:
+        a, b = b, a
+    result = {"+": a + b, "-": a - b, "*": a * b}[op]
+    expr = rng.choice([f"{a} {op} {b}", f"{a} {op} {b}", f"{a}{op}{b}", f"{a} {word} {b}"])
+    template = rng.choice(
+        ["What's {}?", "What is {}?", "{} = ?", "{}", "Calculate {}.", "How much is {}?", "Can you work out {}?"]
+    )
+    question = template.format(expr)
+    if rng.random() < 0.35:
+        question = question.lower().rstrip("?. ")
+    return VerifiableTask("elementary", question, str(result), reference_trace=f"{a} {op} {b} = {result}")
+
+
+def _arithmetic(rng: random.Random, depth: int) -> VerifiableTask:
+    total = rng.randint(2, 25)
+    expr, trace = str(total), [str(total)]
+    for _ in range(depth):
+        op, value = rng.choice("+-"), rng.randint(1, 19)
+        total = total + value if op == "+" else total - value
+        expr += f" {op} {value}"
+        trace.append(f"{op}{value}={total}")
+    return VerifiableTask(
+        "arithmetic", f"Compute the exact result step by step: {expr}", str(total), "", depth, " ".join(trace)
+    )
+
+
+def _var_track(rng: random.Random, depth: int) -> VerifiableTask:
+    names = "abcdefghpqrs"[: depth + 1]
+    value = rng.randint(1, 9)
+    statements, trace = [f"{names[0]} = {value}"], [f"{names[0]}={value}"]
+    for prev, cur in zip(names, names[1:]):
+        op = rng.choice("+-*") if abs(value) <= 15 else rng.choice("+-")
+        k = rng.randint(1, 5 if op == "*" else 9)
+        result = {"+": value + k, "-": value - k, "*": value * k}[op]
+        statements.append(f"{cur} = {prev} {op} {k}")
+        trace.append(f"{cur}={value}{op}{k}={result}")
+        value = result
+    question = f"Track these steps carefully: {'; '.join(statements)}. What is {names[-1]}?"
+    return VerifiableTask("var_track", question, str(value), "", len(names) - 1, " -> ".join(trace))
+
+
+def _logic(rng: random.Random, depth: int) -> VerifiableTask:
+    """Two implication chains; the question ends one of them, so no single word gives the answer away."""
+    subject, other = rng.sample(_PEOPLE, k=2)
+    props = rng.sample(_PROPERTIES, k=min(depth + 4, len(_PROPERTIES)))
+    n_rules = min(depth, len(props) - 3)
+    chain, distractor = props[: n_rules + 1], props[n_rules + 1 :]
+    rules = [f"Everyone who is {a} is also {b}." for c in (chain, distractor) for a, b in zip(c, c[1:])]
+    rng.shuffle(rules)
+    if rng.random() < 0.5:
+        target, answer, trace = chain[-1], "Yes", " -> ".join(chain) + " => Yes"
+    else:
+        target, answer = distractor[-1], "No"
+        trace = f"{subject}: {' -> '.join(chain)}; {target} belongs to {other} => No"
+    return VerifiableTask(
+        "logic",
+        f"Based strictly on the rules, is {subject} {target}? Answer Yes or No.",
+        answer,
+        " ".join([f"{subject} is {chain[0]}.", f"{other} is {distractor[0]}.", *rules]),
+        n_rules,
+        trace,
+    )
+
+
+def _grounded_ctx(rng: random.Random, depth: int) -> VerifiableTask:
+    hops = max(2, min(depth, 6))
+    people = rng.sample(_STAFF, k=3)
+    nodes = iter(rng.sample(_PLACES, k=3 * (hops - 1)))
+    numbers = rng.sample(range(10, 100), k=3)
+    sentences, chains = [], []
+    for person, number in zip(people, numbers):
+        code = f"{rng.choice(['AX', 'BR', 'KT', 'MZ', 'VL'])}-{number}"
+        chain = [person, *(next(nodes) for _ in range(hops - 1)), code]
+        chains.append(chain)
+        sentences.append(f"{chain[0]} is assigned to {chain[1]}.")
+        sentences += [f"{a} links to {b}." for a, b in zip(chain[1:-2], chain[2:-1])]
+        sentences.append(f"{chain[-2]} uses project code {code}.")
+    rng.shuffle(sentences)
+    chain = rng.choice(chains)
+    return VerifiableTask(
+        "grounded_ctx",
+        f"Follow the chain in the context: what is {chain[0]}'s project code?",
+        chain[-1],
+        " ".join(sentences),
+        hops,
+        " -> ".join(chain),
+    )
+
+
+_GENERATORS: Dict[str, Callable[[random.Random, int], VerifiableTask]] = {
+    "elementary": _elementary,
+    "arithmetic": _arithmetic,
+    "var_track": _var_track,
+    "logic": _logic,
+    "grounded_ctx": _grounded_ctx,
+}
+
+
+def generate_verifiable_task(
+    rng: random.Random,
+    category: Optional[str] = None,
+    min_depth: int = 2,
+    max_depth: int = 4,
+    categories: Sequence[str] = REASONING_CATEGORIES,
+) -> VerifiableTask:
+    """Sample a task. Training uses depth 2..4; depth 5..7 is reserved for out-of-distribution tests."""
+    return _GENERATORS[category or rng.choice(categories)](rng, rng.randint(min_depth, max_depth))
+
+
+# ---------------------------------------------------------------------- memory recall
+
+_FACTS: Dict[str, Tuple[List[str], List[str], str, List[str]]] = {
+    # fact -> (how the user states it, how they ask later, reply, possible values)
+    "name": (
+        ["My name is {}.", "I'm {}.", "You can call me {}."],
+        ["What's my name?", "Do you remember my name?", "What is my name?"],
+        "Your name is {}.",
+        ["Minh", "Lan", "Anna", "Ben", "Tikael", "Sara", "David", "Linh", "Omar", "Yuki", "Elena", "Tom"],
+    ),
+    "pet": (
+        ["I have a {}.", "I live with my {}."],
+        ["What pet do I have?", "Do you remember my pet?"],
+        "You have a {}.",
+        ["cat", "dog", "rabbit", "parrot", "turtle", "hamster", "goldfish", "pony"],
+    ),
+    "color": (
+        ["My favorite color is {}.", "I really love the color {}."],
+        ["What's my favorite color?", "Which color do I like most?"],
+        "Your favorite color is {}.",
+        ["red", "blue", "green", "yellow", "purple", "orange", "pink", "black"],
+    ),
+    "city": (
+        ["I live in {}.", "I just moved to {}."],
+        ["Where do I live?", "Which city do I live in?"],
+        "You live in {}.",
+        ["Hanoi", "Paris", "Tokyo", "Lima", "Cairo", "Oslo", "Rome", "Delhi"],
+    ),
+    "number": (
+        ["My lucky number is {}.", "Please remember the number {}."],
+        ["What's my lucky number?", "Which number did I tell you?"],
+        "It is {}.",
+        [str(n) for n in range(10, 100)],
+    ),
+}
+_FILLER = [
+    ("It is a nice day today.", "It really is! Do you have any plans?"),
+    ("I had soup for lunch.", "That sounds warm and tasty."),
+    ("I am a bit tired.", "Maybe a short rest would help."),
+    ("I like walking in the park.", "Walking is a lovely way to relax."),
+    ("I was reading a book.", "Nice! Was it a good story?"),
+    ("The bus was late again.", "That is annoying. I hope you were not late."),
+    ("I want to learn to cook.", "Great idea. You could start with something simple."),
+]
+
+
+@dataclass
+class RecallDialogue:
+    past: List[Dict[str, str]]     # only available through memory
+    question: Dict[str, str]
+    answer: str
+    reply: str
+
+
+def generate_recall_dialogue(rng: random.Random, n_facts: int = 3, n_filler: int = 2) -> RecallDialogue:
+    """A conversation that states facts, moves on, and later asks for one of them."""
+    values = {kind: rng.choice(_FACTS[kind][3]) for kind in rng.sample(list(_FACTS), k=min(n_facts, len(_FACTS)))}
+    turns = [
+        (rng.choice(_FACTS[kind][0]).format(value), rng.choice(["Got it!", "Nice!", "Okay, I will remember that."]))
+        for kind, value in values.items()
+    ]
+    turns += rng.sample(_FILLER, k=min(n_filler, len(_FILLER)))
+    first, rest = turns[0], turns[1:]
+    rng.shuffle(rest)
+    past = [
+        {"role": role, "content": text}
+        for turn in (first, *rest)
+        for role, text in zip(("user", "assistant"), turn)
+    ]
+    kind = rng.choice(list(values))
+    return RecallDialogue(
+        past=past,
+        question={"role": "user", "content": rng.choice(_FACTS[kind][1])},
+        answer=values[kind],
+        reply=_FACTS[kind][2].format(values[kind]),
+    )
+
+
+# ---------------------------------------------------------------------- verification
+
+# A minus sign belongs to the number only when it does not follow another number ("5-3=2" -> 5, 3, 2)
+_NUMBER_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?")
+
+
+def _normalize_number(text: str) -> str:
+    text = text.replace(",", "").strip()
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def verify_reasoning_answer(pred_text: str, task: VerifiableTask) -> Tuple[bool, float]:
+    """Return `(correct, score)`, judging the final answer only and ignoring `<THINK>` text.
+
+    Numeric tasks give 0.25 when the right number is present but is not the conclusion.
+    """
+    pred = SingleDigitBPETokenizer.strip_think_tags(pred_text)
+    gold = task.answer.strip()
+    if not pred or not gold:
+        return False, 0.0
+
+    if task.category in _NUMERIC:
+        target = _normalize_number(gold)
+        numbers = [_normalize_number(n) for n in _NUMBER_RE.findall(re.sub(r"(?<=\d),(?=\d{3})", "", pred))]
+        if numbers and numbers[-1] == target:
+            return True, 1.0
+        return False, 0.25 if target in numbers else 0.0
+
+    if task.category == "logic":
+        said = set(re.findall(r"\b(yes|no)\b", pred.lower()))
+        correct = said == {gold.lower()}
+    else:  # a project code: quoting several codes is not an answer
+        codes = {c.upper() for c in re.findall(r"\b[A-Za-z]{2}-\d{2}\b", pred)}
+        correct = codes == {gold.upper()}
+    return correct, float(correct)

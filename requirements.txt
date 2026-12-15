@@ -1,6 +1,6 @@
-# SOMA v4 — Cortical Morphogenesis Language Model dependencies
+# SOMA v5 dependencies
 # Install PyTorch (CUDA or CPU) per https://pytorch.org/get-started/locally/
-torch>=2.2.0
+torch>=2.3.0
 numpy>=1.26.0
 pyyaml>=6.0.1
 tokenizers>=0.19.0

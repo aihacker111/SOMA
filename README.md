@@ -1,93 +1,96 @@
-# SOMA v4 — Cortical Morphogenesis Language Model
+# SOMA v5
 
-> **Can a `<= 5M` parameter multicellular Neural Cellular Automata + Equilibrium Looped Transformer grow from 1 embryonic cell into 8 differentiated cortical cells and reason beyond static LLMs?**
+A language model with fewer than 5,000,000 parameters that grows from one cell into four, thinks in loops, and
+keeps a memory it rewrites while it runs.
 
-SOMA v4 is a clean, mathematically verified, purely language-first architecture (~4.9K lines, down from 24K+ in legacy v3) unifying:
+```
+token ids ─► LanguageAdapter ─► Prelude ─► PlasticWorkingMemory ─► Cortex (loops × cells) ─► Coda ─► logits
+                                                  ▲   │
+                                  SOMAState ──────┘   └──────► SOMAState (next window, next turn)
+```
 
-- **Single-Digit 8K BPE Tokenizer** (`0..9` never merged into multi-digit tokens) + non-truncating multi-turn **ChatML** (`<USER>...<END><ASST>...<END>`).
-- **Cortical Morphogenesis (`1 -> 8` Differentiated Cells, `4.86M <= 5M` params):** 1L Prelude + 2L Canonical Mother DNA (Causal NCA + GQA FlashAttention + SwiGLU) + 7 Differentiated Daughters (Epigenetic Q/V Attention Lenses + Private Cytoplasmic SwiGLU Niches) connected via a symmetric **Small-World Ring Graph** ($\text{deg}=4$, diameter $=2$) with Reaction-Diffusion + Decentralized Per-Token Alive Consensus.
-- **3-Loop Baldwin Training:**
-  1. **Loop 1 (`pretrain`)**: Embryonic Stem Cell `C_0` on `HuggingFaceTB/smollm-corpus` (`Muon + WSD`, 3 losses).
-  2. **Loop 2 (`evolve`)**: `1 -> 8` Tournament Mitosis + Exact Probability-Splitting Birth + NCA Self-Healing Replay Pool + Backprop-Free Outer-Loop Antithetic NES (~288-float Cortical Genome) + ATP Apoptosis/Rebirth on `HuggingFaceTB/smol-smoltalk` (4 losses, 0% truncation).
-  3. **Loop 3 (`align-rl`)**: Verifiable Reasoning GRPO (GSM8K + programmatic VarTrack/Arithmetic/Logic/Grounded `<CTX>`, exact Step-0 `kl == 0.0`) + RPO-Stabilized DPO (`HuggingFaceH4/ultrafeedback_binarized`).
-- **4-Part Scientific Proof Suite (`benchmark`)**: Test-Time Depth Scaling ($4 \to 24+$ loops), OOD Reasoning Depth Extrapolation, Biological Self-Healing under Cell Lesion, and Emergent Cortical Specialization Heatmap.
+Everything between the two ends works on continuous streams `(B, T, D)`, so vision or voice can be added later by
+writing another adapter. [ARCHITECTURE.md](ARCHITECTURE.md) has the equations and the design decisions.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for full equations and parameter math.
+## Quick start
 
----
-
-## Quickstart
-
-### 1. Install Dependencies
 ```bash
 pip install -r requirements.txt
+pytest tests -q                         # about a minute on a CPU
+python3 main.py inspect --device cpu    # parameter budget and a forward pass
 ```
 
-### 2. Inspect Parameter Budget & Verify Math Tests
-```bash
-python3 main.py inspect --config configs/micro_5m.yaml --device cpu
-pytest tests/test_soma_v4.py -v
-```
+## Training
 
-### 3. Full H200 / CUDA Training Pipeline (Micro `<= 5M`)
-
-Or run all stages automatically via `bash scripts/train_soma_v4_h200.sh cuda:0 configs/micro_5m.yaml`, or step by step:
+`bash scripts/train_soma_v5.sh cuda:0` runs everything. Step by step:
 
 ```bash
-# Step 1: Prepare clean non-truncated 3-dataset pipeline (SmolLM-Corpus + SmolTalk + UltraFeedback + GSM8K)
-python3 main.py prepare-data \
-  --data-dir data/soma_v4_8k \
-  --vocab-size 8192 \
-  --max-seq-len 512 \
-  --pretrain-tokens 500000000 \
-  --max-sft-convs 120000 \
-  --max-dpo-pairs 20000
+# 1. Data. Use a new directory: the 8K tokenizer of earlier versions does not fit the parameter budget.
+python3 main.py prepare-data --data-dir data/soma_v5_3k
 
-# Step 2: Loop 1 — Embryonic Stem Cell Pretraining (K=1, GPU VRAM preloaded + block torch.compile)
-python3 main.py pretrain \
-  --config configs/micro_5m.yaml \
-  --data-dir data/soma_v4_8k \
-  --run-dir runs/soma_v4_micro5m/stage1_pretrain \
-  --device cuda:0 --amp --preload-gpu --compile \
-  --steps 12000 --batch-size 64 --grad-accum 2
+# 2. Does every component earn its parameters? Short runs, one part removed at a time.
+python3 main.py ablate --data-dir data/soma_v5_3k --device cuda:0 --amp
 
-# Step 3: Loop 2 — Cortical Morphogenesis (1 -> 8 Differentiated Cells + Outer-Loop Antithetic ES, ~5 GB VRAM!)
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 main.py evolve \
-  --config configs/micro_5m.yaml \
-  --data-dir data/soma_v4_8k \
-  --init-from runs/soma_v4_micro5m/stage1_pretrain \
-  --run-dir runs/soma_v4_micro5m/stage2_evolve \
-  --device cuda:0 --amp \
-  --steps 8000 --batch-size 16 --grad-accum 2 --target-cells 8 \
-  --tournament-candidates 4 --es-every 400 --es-pop 6
+# 3. Stage 1: language and memory, one cell
+python3 main.py pretrain --data-dir data/soma_v5_3k --run-dir runs/soma_v5/stage1 \
+  --device cuda:0 --amp --preload-gpu --compile
 
-# Step 4: Loop 3 — Verifiable GRPO + RPO-Stabilized DPO Alignment
-python3 main.py align-rl \
-  --config configs/micro_5m.yaml \
-  --data-dir data/soma_v4_8k \
-  --init-from runs/soma_v4_micro5m/stage2_evolve \
-  --run-dir runs/soma_v4_micro5m/stage3_aligned \
-  --device cuda:0 --amp \
-  --grpo-steps 150 --grpo-group 4 --dpo-steps 400 --dpo-batch-size 16
+# 4. Stage 2: growth from one to four cells, chat, reasoning and recall
+python3 main.py evolve --data-dir data/soma_v5_3k --init-from runs/soma_v5/stage1 \
+  --run-dir runs/soma_v5/stage2 --device cuda:0 --amp
 
-# Step 5: Scientific Proof Suite & Interactive Multi-Turn Chat
-python3 main.py benchmark --run-dir runs/soma_v4_micro5m/stage3_aligned --device cuda:0 --amp --num-tasks 40 --loops 4,8,12,24
-python3 main.py chat --run-dir runs/soma_v4_micro5m/stage3_aligned --device cuda:0 --loops 12 --breadth 4
+# 5. Stage 3: GRPO on verifiable tasks, then DPO
+python3 main.py align-rl --data-dir data/soma_v5_3k --init-from runs/soma_v5/stage2 \
+  --run-dir runs/soma_v5/stage3 --device cuda:0 --amp
+
+python3 main.py benchmark --run-dir runs/soma_v5/stage3 --device cuda:0 --amp
+python3 main.py chat --run-dir runs/soma_v5/stage3 --device cuda:0
 ```
 
-To scale up to the optional ~25M model using the exact same code & dataset, swap `--config configs/micro_5m.yaml` for `--config configs/sweetspot_27m.yaml`.
+* Settings live in `configs/soma_v5_5m.yaml`; a command line flag of the same name wins. Training length is either
+  `epochs` or `steps`, never both.
+* A run directory holds the **best** checkpoint. The most recent one is in its `last/` folder.
+* Watch `memory gain` in stage 1 (loss without minus loss with the previous window in memory) and `memory val` in
+  stage 2. If the gain stays at zero, the model is not using its memory.
 
----
+## Data
 
-## Repository Map
+| Source | Used for | License |
+|---|---|---|
+| TinyStories V2, TinyDialogues | pretraining | CDLA-Sharing-1.0, MIT |
+| TinyChat (`raincandy-u`), SODA | pretraining and chat | Apache-2.0, CC-BY-4.0 |
+| Cosmopedia v2, FineWeb-Edu | pretraining, growing share | ODC-BY |
+| no_robots | chat | **CC-BY-NC-4.0: non-commercial** |
+| OASST2 top-1 (English), GSM8K, Orca-Math | chat and worked math | Apache-2.0, MIT, MIT |
+| Generated tasks | sums, tracking, logic, grounded chains, memory recall | - |
 
-- `soma/tokenizer.py` — Single-Digit 8K BPE + Non-Truncating Multi-Turn ChatML
-- `soma/model.py` — Unified 2D Cortical Sheet (`SOMAOrganism`), 3-Channel Graph, Ouro + EqR Breadth, Probability-Splitting Mitosis
-- `soma/dynamics.py` — `CorticalReplayPool` + `CorticalEvolutionEngine` (Tournament Mitosis, Antithetic NES, ATP Apoptosis/Rebirth)
-- `soma/data.py` — Clean 3-Dataset Pipeline + Exact Programmatic Verifiable Reasoning Generator & Verifier
-- `soma/train.py` — 3-Loop Baldwin Trainer (`run_pretrain`, `run_evolution`, `run_align_rl`)
-- `soma/muon.py` — Batched Hybrid Muon + Fused AdamW with Zero-Amnesia Mitotic Momentum Inheritance
-- `soma/benchmark.py` — 4-Part Scientific Proof Suite + Iso-Param Dense Transformer Baseline
-- `soma/chat.py` — Multi-Turn ChatML Terminal UI (`/talk <0..7|all>`, `/loops`, `/breadth`, `/ctx`, `/stats`)
-- `main.py` — Unified 7-command CLI (`inspect`, `prepare-data`, `pretrain`, `evolve`, `align-rl`, `benchmark`, `chat`)
-- `tests/test_soma_v4.py` — Full mathematical & end-to-end verification suite
+Shares, fallbacks and extractors are in `soma/corpus/sources.py`. If a source cannot be opened, preparation stops
+and says why; `--allow-missing-sources` continues with the rest. For a commercial model, remove `no_robots`.
+
+## Repository
+
+```
+main.py                 entry point
+configs/                soma_v5_5m.yaml
+scripts/                train_soma_v5.sh
+soma/
+  cli.py                commands and flags
+  core/                 the organism
+    config.py             configuration and output types
+    primitives.py         norms, rotary positions, masks, attention
+    adapters.py           modality adapters (language today)
+    memory.py             fast weights, working-memory slots, SOMAState
+    cortex.py             shell block, recurrent layer, CTM synchronization
+    graph.py              cell graph, reaction-diffusion, alive consensus
+    organism.py           the full forward pass
+    losses.py             auxiliary objectives
+    morphogenesis.py      mitosis and rebirth
+    generation.py         decoding, breadth search, response scoring
+    checkpoint.py         save and load
+  corpus/               tokenizer, data sources, preparation, generated tasks, loaders
+  training/             optimizer, stages 1-3, replay, evolution
+  evaluation/           benchmark, plain-transformer reference, ablations
+  interface/            chat session and terminal
+  utils/                device and progress bar
+tests/
+```

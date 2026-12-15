@@ -1,0 +1,142 @@
+"""Stage 1: the stem cell learns language, and learns to use its memory across window boundaries."""
+
+from __future__ import annotations
+
+import math
+import random
+from pathlib import Path
+from typing import Any, Dict
+
+import torch
+import torch.nn as nn
+
+from ..core import SOMAOrganism
+from ..corpus.loaders import PretrainLoader
+from ..corpus.prepare import PRETRAIN_TRAIN, PRETRAIN_VAL
+from ..corpus.tokenizer import SingleDigitBPETokenizer
+from ..utils import LiveProgressBar, RuntimeDevice, autocast_context
+from .common import (
+    EVAL_SEED, RunRecorder, make_scaler, mean, require_finite, resolve_steps, run_batch, sample_train_loops,
+    wsd_multiplier,
+)
+from .optim import build_optimizer
+
+_EVAL_BATCHES = 4
+
+
+def _compile_blocks(model: SOMAOrganism) -> None:
+    """Compile fixed-shape blocks one by one: compiling the whole loop would recompile for every depth."""
+    model.prelude = torch.compile(model.prelude)
+    model.coda = torch.compile(model.coda)
+    for i, layer in enumerate(model.core_layers):
+        model.core_layers[i] = torch.compile(layer)
+
+
+@torch.no_grad()
+def evaluate_lm(
+    model: SOMAOrganism, loader: PretrainLoader, runtime: RuntimeDevice, batch_size: int
+) -> Dict[str, float]:
+    """Held-out loss on the same windows, without and with the preceding window in memory."""
+    was_training = model.training
+    model.eval()
+    losses = {}
+    for name, with_context in (("val_lm", False), ("val_lm_memory", True)):
+        rng = random.Random(EVAL_SEED)
+        values = []
+        for _ in range(_EVAL_BATCHES):
+            batch = loader.random_batch(batch_size, rng, with_context)
+            with autocast_context(runtime):
+                values.append(float(run_batch(model, batch, packed=True).final_lm_loss))
+        losses[name] = mean(values)
+    model.train(was_training)
+    return losses
+
+
+def run_pretrain(
+    model: SOMAOrganism,
+    tokenizer: SingleDigitBPETokenizer,
+    data_dir: Path,
+    run_dir: Path,
+    runtime: RuntimeDevice,
+    steps: int = 0,
+    epochs: float = 0.0,
+    batch_size: int = 32,
+    grad_accum: int = 4,
+    seq_len: int = 512,
+    lr: float = 2.0e-3,
+    warmup_steps: int = 400,
+    carry_prob: float = 0.5,
+    eval_every: int = 500,
+    save_every: int = 2000,
+    preload_gpu: bool = False,
+    use_compile: bool = False,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """`carry_prob` is the share of micro-batches that read the preceding window through memory."""
+    rng = random.Random(seed)
+    model.to(runtime.device)
+    seq_len = min(seq_len, model.cfg.max_seq_len)
+    train = PretrainLoader(Path(data_dir) / PRETRAIN_TRAIN, seq_len, runtime.device, preload_gpu)
+    val = PretrainLoader(Path(data_dir) / PRETRAIN_VAL, seq_len, runtime.device, preload_gpu)
+    steps_per_epoch = max(1, train.windows_per_epoch // (batch_size * grad_accum))
+    steps = resolve_steps(steps, epochs, steps_per_epoch)
+
+    optimizer = build_optimizer(model, lr=lr, weight_decay=0.04)
+    scaler = make_scaler(runtime)
+    print(
+        f"\n[SOMA v5 | Stage 1 Pretrain] {runtime.description} | K={model.num_cells} | "
+        f"{model.count_parameters():,} params\n"
+        f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {train.num_tokens:,} tokens | "
+        f"seq={train.seq_len} bs={batch_size}x{grad_accum} carry={carry_prob:.0%}",
+        flush=True,
+    )
+    bar = LiveProgressBar("PRETRAIN", total=steps)
+    recorder = RunRecorder("pretrain", run_dir, model, tokenizer, bar)
+    if use_compile and runtime.mode == "cuda":
+        _compile_blocks(model)
+
+    scores: Dict[str, float] = {}
+    train_lm = 0.0
+    model.train()
+    for step in range(1, steps + 1):
+        step_lr = lr * wsd_multiplier(step, steps, warmup_steps)
+        optimizer.set_lr(step_lr)
+        optimizer.zero_grad(set_to_none=True)
+        lm_values, residuals, surprise = [], [], []
+        for _ in range(grad_accum):
+            batch = train.next_batch(batch_size, rng, with_context=rng.random() < carry_prob)
+            with autocast_context(runtime):
+                out = run_batch(model, batch, packed=True, loops=sample_train_loops(model, rng))
+                loss = out.lm_loss + 0.05 * out.eq_loss + 0.02 * out.exit_ent_loss
+            scaler.scale(loss / grad_accum).backward()
+            lm_values.append(out.final_lm_loss.item())
+            residuals.append(out.fp_residual)
+            surprise.append(out.surprise_lr)
+        train_lm = mean(lm_values)
+        require_finite(train_lm, step)
+        scaler.unscale_(optimizer)
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+
+        if step == 1 or step == steps or step % max(1, eval_every) == 0:
+            scores = evaluate_lm(model, val, runtime, min(batch_size, 32))
+            gain = scores["val_lm"] - scores["val_lm_memory"]
+            recorder.log(
+                {
+                    "step": step, "epoch": step / steps_per_epoch, "lr": step_lr, "train_lm": train_lm, **scores,
+                    "memory_gain": gain, "fp_residual": mean(residuals), "surprise_lr": mean(surprise),
+                    "tokens_seen": step * batch_size * grad_accum * train.seq_len,
+                }
+            )
+            recorder.say(
+                f"step {step:5d}/{steps} | lm={train_lm:.4f} | val={scores['val_lm']:.4f} "
+                f"(ppl={math.exp(min(scores['val_lm'], 20)):.1f}) | memory gain={gain:+.4f} | "
+                f"fp={mean(residuals):.4f} | write={mean(surprise):.3f}"
+            )
+            recorder.save_if_best(step, mean(scores.values()), **scores)
+        if step == steps or (save_every > 0 and step % save_every == 0):
+            recorder.save_last(step)
+        bar.update(step, info=f"lm={train_lm:.3f} val={scores.get('val_lm', 0.0):.3f}")
+    bar.close()
+    return {"train_lm": train_lm, **scores, "best": recorder.best, "steps": steps}

@@ -1,62 +1,103 @@
-# SOMA v4 — Cortical Morphogenesis Language Model (`<= 5M` Micro Default)
+# SOMA v5 architecture
 
-SOMA v4 replaces monolithic static Transformers with a **single unified biological principle**:
-a language model grows from **1 Embryonic Stem Cell (`C_0`)** into an **8-cell Differentiated Cortical Sheet (`C_0 .. C_7`)** that thinks via **Neural Cellular Automata (NCA) + Equilibrium Looped Transformers (EqR / Ouro)** under a **3-Loop Baldwin Training** regime (Predictive Embryo → Morphogenesis + Outer-Loop Evolution → Verifiable RL).
+## 1. Forward pass
 
----
+For a window of tokens `x` and the memory `S` of everything before it:
 
-## 1. Core Unified Equation (2D Cortical Sheet `K cells × T tokens`)
+1. **Adapter and prelude.** `h = Prelude(Embed(x))`. The embedding is tied to the output and has the full model
+   width, so there is no softmax bottleneck.
+2. **Plastic working memory.** `h, S' = Memory(h, S)`
+   * *Fast weights* (8,192 values, rewritten at every token):
+     `W_t = a_t W_{t-1} + b_t (v_t - a_t W_{t-1} k_t) k_t^T`, `o_t = W_t q_t`.
+     A token writes the difference between its value and what memory already predicts for its key. The recurrence is
+     evaluated exactly in chunks of 32 with a triangular solve, always in float32.
+   * *Slots* (12 registers): a chunk reads what earlier chunks wrote, then a gate decides what to write or keep.
+3. **Recurrent cortex.** Each cell `k` holds a latent `z_k` and a hypothesis `y_k`. One loop:
+   * re-inject the input: `h = Norm(z_k + g * inject(x_k))`;
+   * exchange with neighbours at the same token (reaction-diffusion on the cell graph);
+   * two shared layers: causal local filter, attention with private low-rank lenses, the relational branch, and
+     SwiGLU with a private niche in the last layer;
+   * `z_k <- Norm(h + NLM(last 6 states of z_k))` and `y_k <- Norm(y_k + g_y W_y z_k)`. `h` already contains
+     `z_k`, so this is a plain residual step at full strength (see section 6).
+4. **Readout.** Pairwise synchronization of neurons over loops modulates `y_k`; the cells vote per token; the coda
+   and the tied embedding produce logits. A learned exit gate weights the losses of the last loops.
 
-Given input token sequence $x \in \{0, \dots, V-1\}^T$ (Single-Digit 8K BPE):
+The **relational branch** matches tokens by content but returns only *where* the match is (its values are functions
+of position). It therefore tells roles apart from the names that fill them.
 
-1. **Sensory Prelude (1L Causal Transformer):**
-   $$x_{\text{pre}} = \text{Prelude}(\text{EmbProj}(\text{TokEmb}(x))) \in \mathbb{R}^{T \times D}$$
-2. **Initialize Dual-State Cortical Sheet (TRM Latent + Hypothesis Streams):**
-   $$z_k^{(0)} = x_{\text{pre}} + \text{persona}_k + \epsilon_k, \qquad y_k^{(0)} = x_{\text{pre}} \qquad (k = 0 \dots K-1)$$
-3. **Recurrent Equilibrium Loop ($s = 1 \dots L_{\text{test}}$, trained on $L \in [4, 16]$, extrapolated to $24\text{--}64+$):**
-   - **Input Re-Injection (Fixed-Point Anchoring):**
-     $$\tilde{z}_k = z_k^{(s-1)} + \sigma(g_{\text{anc}}) \odot \text{Norm}(W_{\text{in}} x_{\text{pre}})$$
-   - **Channel 2 — Horizontal Inter-Cell Cortical Reaction-Diffusion (Small-World Ring Graph $\mathcal{G}_K$, $\text{deg} \le 4$, diameter $\le 2$):**
-     $$u_k = W_m \tilde{z}_k + m_k^{\text{DNA}}, \qquad \alpha_{k \to j}(i) = \text{softmax}_{j \in \mathcal{N}(k)}\!\left(\frac{\langle W_q u_k[i], W_k u_j[i]\rangle}{\sqrt{d_m}}\right)$$
-     $$\Delta_{\text{diff}}(k, i) = \sum_{j \in \mathcal{N}(k)} \alpha_{k \to j}(i)\,(\tilde{z}_j[i] - \tilde{z}_k[i]), \qquad \hat{z}_k = \tilde{z}_k + g_{\text{diff}}(k)\,\text{PercProj}\!\left([\text{Norm}(\tilde{z}_k); \text{Norm}(\Delta_{\text{diff}})]\right)$$
-     where $\text{PercProj}$ is **zero-initialized** for exact zero-disruption birth.
-   - **Channel 1 — Intra-Cell Strictly-Causal Cortical Microcircuit (2-Layer Canonical Mother DNA + Per-Daughter Epigenetic Q/V Lenses & Private SwiGLU Niche):**
-     - Local causal NCA depthwise Conv ($k=3$) + causal neighbor gradient $\hat{z}_i - \hat{z}_{i-1}$
-     - 2-layer Sandwich-RMSNorm Causal GQA FlashAttention + batched `torch.bmm` per-daughter Epigenetic Q/V Attention Lenses (rank $r=16$) + Private Cytoplasmic SwiGLU Niche ($288$). Two full causal attention layers per loop guarantee Anthropic's **2-Layer Induction Head** theorem for exact copying, arithmetic carry, and grounded `<CTX>` lookup.
-   - **Symmetric Async Firing ($p=0.85$) & Symmetric Self-Healing Knockout ($p=0.20$ across ANY daughter $1 \dots K-1$ — zero odd-cell bias!):**
-     $$z_k^{(s)} = z_k^{(s-1)} + u_{k,i}\,(z_k^{\text{new}} - z_k^{(s-1)}), \qquad y_k^{(s)} = \text{Norm}\!\left(y_k^{(s-1)} + \sigma(g_y)\odot W_y z_k^{(s)}\right)$$
-4. **Channel 3 — Decentralized Per-Token Alive Consensus + Motor Coda + Ouro Adaptive Exit:**
-   $$w_k(i) = \text{softmax}_k\!\left(\text{AliveHead}([y_k^{(s)}[i]; m_k^{\text{live}}[i]]) + b_k^{\text{alive}}\right), \qquad y_{\text{out}}[i] = \sum_{k=0}^{K-1} w_k(i)\,y_k^{(s)}[i]$$
-   $$\text{logits} = \text{TokEmb}^\top \text{EmbProj}^\top \text{Norm}(\text{Coda}(x_{\text{pre}} + g_{\text{out}}\odot (y_{\text{out}} - x_{\text{pre}})))$$
+## 2. Parameters (`configs/soma_v5_5m.yaml`)
 
----
-
-## 2. Exact Parameter Budget (`configs/micro_5m.yaml` — Strictly `<= 5,000,000`)
-
-| Component | Params (`K=1`) | Params (`K=8`) |
+| Component | K = 1 | K = 4 |
 |---|---:|---:|
-| Factorized Tied Single-Digit 8K BPE (`8192×96 -> 256`) | `811,264` | `811,264` |
-| Sensory Prelude (1L) + Motor Coda (1L) | `919,552` | `919,552` |
-| Canonical Mother DNA (2L NCA + GQA + SwiGLU + Dual-State + Ouro) | `1,252,097` | `1,252,097` |
-| Shared Cortical Reaction-Diffusion Engine | `142,113` | `142,113` |
-| Differentiated Cells (`C_0` + 7 Daughters: Lenses + Private Niche + DNA) | `36` | `1,736,736` |
-| **Total Trainable Parameters** | **`3,125,062`** | **`4,861,762 <= 5,000,000`** |
+| Language adapter (3,072 x 256, tied) | 786,688 | 786,688 |
+| Prelude and coda | 1,116,288 | 1,116,288 |
+| Plastic working memory | 664,080 | 664,080 |
+| Mother DNA and CTM | 1,829,249 | 1,829,249 |
+| Cell-to-cell engine | 142,113 | 142,113 |
+| Differentiated cells | 37 | 395,668 |
+| **Total** | **4,538,455** | **4,934,086** |
 
-Optional scaled sweet-spot (`configs/sweetspot_27m.yaml`): `13,211,206` (`K=1`) → `24,970,562` (`K=8`).
+`param_cap` is checked when a model is built, at its final number of cells.
 
----
+## 3. Memory across windows and turns
 
-## 3. Mathematical Guarantees (Verified in `tests/test_soma_v4.py`)
+`SOMAState` always describes the text *before* the current window. This rule keeps every token in exactly one place:
 
-1. **Zero Future Leakage (`diff < 1e-5`):** Strict causal padding, causal SDPA, token-local diffusion, and fixed-point local idling preserve bit-exact causality across all $K$ cells and $L$ loops.
-2. **Exact Zero-Disruption & Probability-Splitting Mitosis (`diff < 1e-4`):**
-   - $K=1 \to 2$: newborn starts with zeroed projection matrices + zeroed `perc_proj` $\implies \Delta\text{logits} \equiv 0$.
-   - $K \ge 2 \to K+1$: splitting parent's `alive_bias` by $-\ln 2$ satisfies $e^{b_p - \ln 2} + e^{b_p - \ln 2} = e^{b_p}$, preserving exact softmax shares of all siblings, paired with **Zero-Amnesia Optimizer Momentum Inheritance**.
-3. **Symmetric Differentiation Loss (Zero Dead-Cell Collapse):**
-   $$\mathcal{L}_{\text{diff}} = 0.60\,\underbrace{\max\!\left(0, -\frac{1}{K}\sum_k \log(K\bar{w}_k)\right)}_{\text{Homeostatic Log-Barrier}} + 0.25\,\underbrace{\max\!\left(0, 0.55\ln K - I(X; C)\right)}_{\text{Context-Cell Mutual Information}} + 0.15\,\underbrace{\text{NotchDelta}}_{\text{Sibling Orthogonality}}$$
-4. **Backprop-Free Outer-Loop Evolution (Antithetic NES):** Operates strictly on the low-dimensional Cortical Regulatory Genome (`[morphogen_dna, epigenetic_genes, alive_bias]`, ~288 floats at $K=8$) with atomic monotonic validation rollback — completely immune to BPTT vanishing gradients.
-5. **Exact Step-0 GRPO Alignment (`KL == 0.0`):** Alignment zeroes all stochastic masks (`eq_noise=0, fire=1, ko=0, early_exit=0`) so policy `train()` matches frozen reference `eval()` bit-for-bit at step 0, guarded by Schulman k3 KL + safety threshold.
-6. **Clean Non-Truncating 3-Dataset Pipeline:**
-   - Stage 1: `HuggingFaceTB/smollm-corpus` (`fineweb-edu-dedup` 75% + `cosmopedia-v2` 25%) packed `<BOS> doc <EOS>` into `uint16` memmap (`--preload-gpu`).
-   - Stage 2: `HuggingFaceTB/smol-smoltalk` strictly filtered `<= 512` BPE tokens (**0% mid-sentence truncation**, assistant-only loss mask).
-   - Stage 3: `openai/gsm8k` + exact programmatic Variable Tracking / Arithmetic / Logic / Grounded `<CTX>` tasks (Verifiable GRPO) + `HuggingFaceH4/ultrafeedback_binarized` (RPO-Stabilized DPO).
+* **Chat.** Recent turns stay in the attention window. When it is full, the oldest turns are written to memory with
+  `encode_memory` (adapter, prelude and memory only, no loops) and leave the window.
+* **Training does the same thing.** Memory carried between windows is useless unless the model has practised it: in a
+  small experiment, recall from the previous window was 95-97% when training carried the state and 3.7% (chance:
+  3.1%) when it did not. Stage 1 therefore gives half of its batches the preceding window through memory, with
+  gradients. Stage 2 cuts conversations at a turn boundary and adds generated "do you remember?" dialogues.
+* **Packed documents are isolated.** In stage 1 a window holds several documents. Attention, local filter, fast
+  weights and slots all reset at `<BOS>`.
+
+## 4. Training
+
+1. **Pretrain** (one cell). Muon for matrices, AdamW for the rest. The corpus is packed from child-level stories to
+   broader text; the first epoch keeps that order.
+2. **Evolve** (one to four cells).
+   * *Mitosis*: a tournament of mutated newborns. A child of the mother starts identical to her; a child of a daughter
+     shares its parent's vote. Optimizer moments of existing cells are kept.
+   * *Genome*: antithetic evolution strategies on 148 regulatory values, committed only when fitness improves.
+   * *Apoptosis*: only the weakest daughter, only below 16% of a fair share, and never in the last 20% of training.
+   * Selection uses one half of the held-out chats and reporting uses the other.
+3. **Align.** GRPO on tasks with exact answers, then DPO. All noise is switched off, so the policy equals its
+   reference at step 0.
+
+## 5. Choosing between replies
+
+With `--breadth N`, N latent initializations each write a full reply. Likelihood or convergence alone prefers stock
+answers, so the score combines mean log-likelihood, varentropy (instability of the uncertainty), the fixed-point
+residual, whether the reply finished, and a penalty for being much shorter than its siblings.
+
+## 6. What has been measured
+
+Tests establish the mechanics: exact fast-weight math, causality, document isolation, unchanged output at birth, the
+parameter count, and memory that can be trained. Whether a component improves language is a separate question, and
+the answer so far comes from a small study: 1.27M parameters, `d_model` 128, one cell, 700 steps of 12 x 128 tokens
+of dialogue, books and news, on a CPU. Validation loss in nats per token, lower is better:
+
+| Model | Seed 0 | Seed 1 |
+|---|---:|---:|
+| Plain transformer, same size | 3.831 | 3.806 |
+| SOMA, v4.5 recurrence (4-10 loops, gradient through 4, step damped twice) | 3.979 | - |
+| ... step no longer damped | 3.922 | - |
+| ... and no noise | 3.907 | - |
+| ... and gradient through every loop | 3.847 | - |
+| ... and 4 loops only | 3.832 | 3.827 |
+| **SOMA as configured now** (2-6 loops, full gradient, with noise) | **3.857** | **3.840** |
+| SOMA as configured now, previous window in memory | 3.834 | 3.819 |
+
+Reading:
+
+* The old recurrence was the weak point. Every layer was scaled by `1 / sqrt(loops)` and so was the update around
+  them, so a loop moved the state by about `1 / loops`; and the loops before the last four received no gradient.
+* With that repaired, SOMA is close to the transformer but not ahead of it, and a step costs 3-4 times as much.
+* The previous window in memory lowers the loss by about 0.02. The transformer row has no such context.
+* Before the repair, removing CTM, the relational branch, slots or fast weights changed the loss by at most 0.01,
+  which is too small to tell from chance. These ablations have not been repeated since.
+* One configuration at one small size. Four cells, long training and reasoning tasks were not part of it.
+
+`main.py ablate` repeats this study at full size on the real data. Run it before a long training run, and drop the
+parts that do not pay for themselves.

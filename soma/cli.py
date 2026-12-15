@@ -1,0 +1,252 @@
+"""Command line interface. Settings come from the YAML config; a flag given on the command line wins."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import torch
+import yaml
+
+from .core import SOMAConfig, SOMAOrganism, load_checkpoint
+from .core.generation import THINK_MODES
+from .corpus.prepare import load_tokenizer, prepare_all_datasets, prepare_smoke_dataset
+from .utils import resolve_device, set_seed
+
+DEFAULT_CONFIG = "configs/soma_v5_5m.yaml"
+DEFAULT_DATA = "data/soma_v5_3k"
+
+
+def load_config(path: str) -> Dict[str, Any]:
+    return yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+
+
+def stage_settings(config: Dict[str, Any], stage: str, args: argparse.Namespace) -> Dict[str, Any]:
+    """YAML section of a stage, overridden by every flag the user actually passed."""
+    settings = dict(config.get(stage, {}))
+    flags = {k: v for k, v in vars(args).items() if k in args.overrides and v is not None}
+    for length in ("", "dpo_"):  # steps and epochs are alternatives: a flag for one cancels the other
+        steps, epochs = f"{length}steps", f"{length}epochs"
+        if steps in flags or epochs in flags:
+            settings.pop(steps, None)
+            settings.pop(epochs, None)
+    return {**settings, **flags}
+
+
+def model_config(config: Dict[str, Any], vocab_size: Optional[int] = None) -> SOMAConfig:
+    values = dict(config.get("model", {}))
+    if vocab_size is not None:
+        values["vocab_size"] = vocab_size
+    return SOMAConfig.from_dict(values)
+
+
+# ---------------------------------------------------------------------- commands
+
+def cmd_inspect(args: argparse.Namespace) -> None:
+    from .evaluation import TransformerBaseline
+
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    model = SOMAOrganism(model_config(load_config(args.config))).to(runtime.device)
+    cfg, parts = model.cfg, model.parameter_breakdown()
+    ids = torch.randint(12, min(cfg.vocab_size, 512), (2, 32), device=runtime.device)
+    with torch.no_grad():
+        out = model(ids)
+
+    print(f"\nSOMA v5 | {args.config} | {runtime.description}")
+    print(f"  width={cfg.d_model} vocab={cfg.vocab_size} window={cfg.max_seq_len} loops={cfg.default_loops}")
+    for name in (
+        "language_adapter", "prelude_coda_shell", "plastic_memory", "mother_dna_and_ctm", "cortical_engine",
+        "differentiated_cells",
+    ):
+        print(f"  {name:24s}{parts[name]:>12,}")
+    total, grown = parts["total_params"], parts["projected_max_cells_params"]
+    print(f"  {f'total at K={model.num_cells}':24s}{total:>12,}")
+    cap = f"(cap {cfg.param_cap:,}, {cfg.param_cap - grown:,} free)" if cfg.param_cap else ""
+    print(f"  {f'total at K={cfg.max_cells}':24s}{grown:>12,}  {cap}")
+    baseline = TransformerBaseline.matching(cfg, grown)
+    print(f"  {'transformer reference':24s}{baseline.count_parameters():>12,}  ({len(baseline.layers)} layers)")
+    print(f"  forward pass ok: logits {tuple(out.logits.shape)}, residual {out.fp_residual:.4f}\n")
+
+
+def cmd_prepare_data(args: argparse.Namespace) -> None:
+    cfg = model_config(load_config(args.config))
+    if args.smoke:
+        manifest = prepare_smoke_dataset(Path(args.data_dir), min(cfg.vocab_size, 1024), cfg.max_seq_len, args.seed)
+    else:
+        manifest = prepare_all_datasets(
+            Path(args.data_dir), cfg.vocab_size, args.pretrain_tokens, args.max_sft_convs, args.max_dpo_pairs,
+            cfg.max_seq_len, args.allow_missing_sources, args.seed,
+        )
+    print(f"\nData ready in {args.data_dir}: {manifest}")
+
+
+def cmd_pretrain(args: argparse.Namespace) -> None:
+    from .training import run_pretrain
+
+    config = load_config(args.config)
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    tokenizer = load_tokenizer(Path(args.data_dir))
+    model = SOMAOrganism(model_config(config, tokenizer.vocab_size))
+    result = run_pretrain(
+        model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
+        preload_gpu=args.preload_gpu, use_compile=args.compile, **stage_settings(config, "pretrain", args),
+    )
+    print(f"\nStage 1 done: {result}\nBest checkpoint: {args.run_dir}")
+
+
+def cmd_evolve(args: argparse.Namespace) -> None:
+    from .training import run_evolution
+
+    config = load_config(args.config)
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+    tokenizer = load_tokenizer(Path(args.init_from))
+    result = run_evolution(
+        model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
+        **stage_settings(config, "evolve", args),
+    )
+    print(f"\nStage 2 done: {result}\nBest checkpoint: {args.run_dir}")
+
+
+def cmd_align_rl(args: argparse.Namespace) -> None:
+    from .training import run_align_rl
+
+    config = load_config(args.config)
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+    tokenizer = load_tokenizer(Path(args.init_from))
+    result = run_align_rl(
+        model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
+        **stage_settings(config, "align_rl", args),
+    )
+    print(f"\nStage 3 done: {result}\nCheckpoint: {args.run_dir}")
+
+
+def cmd_benchmark(args: argparse.Namespace) -> None:
+    from .evaluation import run_benchmark
+
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    run_dir = Path(args.run_dir)
+    model, _ = load_checkpoint(run_dir, runtime.device)
+    run_benchmark(
+        model, load_tokenizer(run_dir), runtime, args.num_tasks, [int(n) for n in args.loops.split(",")],
+        Path(args.out) if args.out else run_dir / "benchmark.json",
+    )
+
+
+def cmd_ablate(args: argparse.Namespace) -> None:
+    from .evaluation import run_ablation
+    from .evaluation.ablation import BASELINE, VARIANTS
+
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    cfg = model_config(load_config(args.config), load_tokenizer(Path(args.data_dir)).vocab_size)
+    run_ablation(
+        cfg, Path(args.data_dir), runtime, args.variants.split(",") if args.variants else [*VARIANTS, BASELINE],
+        args.steps, args.batch_size, args.seq_len, args.lr, seeds=range(args.seeds), out_path=Path(args.out),
+    )
+    print(f"\nSaved {args.out}")
+
+
+def cmd_chat(args: argparse.Namespace) -> None:
+    from .interface import ChatSettings, run_terminal_chat
+
+    runtime = resolve_device(args.device)
+    set_seed(args.seed)
+    model, _ = load_checkpoint(Path(args.run_dir), runtime.device)
+    settings = ChatSettings(
+        loops=args.loops or model.cfg.default_loops, breadth=args.breadth, temperature=args.temperature,
+        top_p=args.top_p, max_new_tokens=args.max_new_tokens, think_mode=args.think,
+    )
+    run_terminal_chat(model, load_tokenizer(Path(args.run_dir)), settings, args.type_delay)
+
+
+# ---------------------------------------------------------------------- parser
+
+def _add_overrides(parser: argparse.ArgumentParser, **types: type) -> None:
+    """Flags that override a YAML value of the same name. They default to None, meaning "not given"."""
+    for name, kind in types.items():
+        parser.add_argument(f"--{name.replace('_', '-')}", type=kind, default=None, help="overrides the config")
+    parser.set_defaults(overrides=tuple(types))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="main.py", description="SOMA v5: train, evaluate and chat.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def command(name: str, func, help_text: str, config: bool = False, data: bool = False, amp: bool = True):
+        p = commands.add_parser(name, help=help_text)
+        p.set_defaults(func=func)
+        p.add_argument("--device", default="auto", help="auto, cpu, mps, cuda or cuda:<index>")
+        p.add_argument("--seed", type=int, default=42)
+        if amp:
+            p.add_argument("--amp", action="store_true", help="mixed precision on CUDA")
+        if config:
+            p.add_argument("--config", default=DEFAULT_CONFIG)
+        if data:
+            p.add_argument("--data-dir", default=DEFAULT_DATA)
+        return p
+
+    command("inspect", cmd_inspect, "show the parameter budget and test a forward pass", config=True)
+
+    p = command("prepare-data", cmd_prepare_data, "download and pack the training data", config=True, data=True, amp=False)
+    p.add_argument("--pretrain-tokens", type=int, default=300_000_000)
+    p.add_argument("--max-sft-convs", type=int, default=120_000)
+    p.add_argument("--max-dpo-pairs", type=int, default=20_000)
+    p.add_argument("--allow-missing-sources", action="store_true", help="continue when a source cannot be opened")
+    p.add_argument("--smoke", action="store_true", help="tiny offline dataset for testing")
+
+    p = command("pretrain", cmd_pretrain, "stage 1: language and memory, one cell", config=True, data=True)
+    p.add_argument("--run-dir", default="runs/v5_stage1_embryo")
+    p.add_argument("--compile", action="store_true", help="torch.compile the fixed-shape blocks (CUDA)")
+    p.add_argument("--preload-gpu", action="store_true", help="keep the token file in GPU memory")
+    _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, seq_len=int, lr=float,
+                   warmup_steps=int, carry_prob=float, eval_every=int, save_every=int)
+
+    p = command("evolve", cmd_evolve, "stage 2: growth to several cells and chat", config=True, data=True)
+    p.add_argument("--init-from", required=True, help="stage 1 run directory")
+    p.add_argument("--run-dir", default="runs/v5_stage2_cortex")
+    _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, lr=float, target_cells=int,
+                   tournament_candidates=int, es_every=int, es_pop=int, apoptosis_every=int, carry_prob=float,
+                   task_mix=float, recall_mix=float, eval_every=int, save_every=int)
+
+    p = command("align-rl", cmd_align_rl, "stage 3: GRPO on verifiable tasks, then DPO", config=True, data=True)
+    p.add_argument("--init-from", required=True, help="stage 2 run directory")
+    p.add_argument("--run-dir", default="runs/v5_stage3_aligned")
+    _add_overrides(p, grpo_steps=int, grpo_group=int, dpo_steps=int, dpo_epochs=float, dpo_batch_size=int, loops=int)
+
+    p = command("benchmark", cmd_benchmark, "reasoning, memory, lesion and specialization tests")
+    p.add_argument("--run-dir", required=True)
+    p.add_argument("--loops", default="4,8,12,24")
+    p.add_argument("--num-tasks", type=int, default=100)
+    p.add_argument("--out", default="")
+
+    p = command("ablate", cmd_ablate, "train short runs with one component removed at a time", config=True, data=True)
+    p.add_argument("--variants", default="", help="comma separated; default: all plus the plain transformer")
+    p.add_argument("--steps", type=int, default=2000)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--seq-len", type=int, default=256)
+    p.add_argument("--lr", type=float, default=2.0e-3)
+    p.add_argument("--seeds", type=int, default=2, help="number of seeds per variant")
+    p.add_argument("--out", default="runs/v5_ablation.json")
+
+    p = command("chat", cmd_chat, "talk to a trained model", amp=False)
+    p.add_argument("--run-dir", required=True)
+    p.add_argument("--loops", type=int, default=0)
+    p.add_argument("--breadth", type=int, default=1, help="replies explored per message (1 streams live)")
+    p.add_argument("--temperature", type=float, default=0.65)
+    p.add_argument("--top-p", type=float, default=0.90)
+    p.add_argument("--max-new-tokens", type=int, default=192)
+    p.add_argument("--think", choices=THINK_MODES, default="auto")
+    p.add_argument("--type-delay", type=float, default=0.012, help="seconds per typed character")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    args = build_parser().parse_args(argv)
+    args.func(args)

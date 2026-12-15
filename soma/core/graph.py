@@ -1,0 +1,118 @@
+"""Inter-cell communication: cortical graph, reaction-diffusion and the per-token alive consensus."""
+
+from __future__ import annotations
+
+import math
+from typing import Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .primitives import RMSNorm
+
+_BLOCKED = -1e4
+
+
+def build_cortical_graph(num_cells: int, max_degree: int = 3) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Vertex-symmetric undirected graph as `(neighbor_idx, neighbor_mask)`, both (K, degree).
+
+    Up to `max_degree + 1` cells the graph is complete (K=4, degree 3 -> diameter 1); beyond that it is a
+    small-world ring lattice.
+    """
+    k = max(1, int(num_cells))
+    degree = max(1, int(max_degree))
+    idx = torch.zeros((k, degree), dtype=torch.long)
+    mask = torch.zeros((k, degree), dtype=torch.bool)
+    if k == 1:
+        return idx, mask
+
+    if k - 1 <= degree:
+        offsets = list(range(1, k))
+    else:
+        far = max(2, k // 2 - 1) if k >= 6 else 2
+        offsets = list(dict.fromkeys(off % k for off in (-1, 1, -far, far, *range(2, k))))[:degree]
+    for cell in range(k):
+        for slot, off in enumerate(offsets):
+            idx[cell, slot] = (cell + off) % k
+            mask[cell, slot] = True
+    return idx, mask
+
+
+def make_orthogonal_dna(k: int, dim: int, seed: int = 1337) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    q, _ = torch.linalg.qr(torch.randn(max(k, dim), dim, generator=gen))
+    return F.normalize(q[:k], dim=-1) * 0.5
+
+
+class CorticalEngine(nn.Module):
+    """Weights shared by all cells for talking to neighbours and for voting on the output."""
+
+    def __init__(self, d_model: int, morph_dim: int) -> None:
+        super().__init__()
+        self.scale = 1.0 / math.sqrt(morph_dim)
+        self.morph_proj = nn.Linear(d_model, morph_dim, bias=False)
+        self.morph_q = nn.Linear(morph_dim, morph_dim, bias=False)
+        self.morph_k = nn.Linear(morph_dim, morph_dim, bias=False)
+        self.perc_norm = RMSNorm(d_model)
+        self.perc_proj = nn.Linear(2 * d_model, d_model, bias=False)
+        self.alive_head = nn.Linear(d_model + morph_dim, 1)
+
+        nn.init.normal_(self.morph_proj.weight, mean=0.0, std=0.02)
+        nn.init.orthogonal_(self.morph_q.weight)
+        nn.init.orthogonal_(self.morph_k.weight)
+        nn.init.zeros_(self.perc_proj.weight)  # a newborn cell changes nothing until this is trained
+        nn.init.normal_(self.alive_head.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.alive_head.bias)
+
+    def _identity(self, x: torch.Tensor, dna: torch.Tensor) -> torch.Tensor:
+        return self.morph_proj(x) + dna.to(x.dtype)[None, :, None, :]
+
+    def diffuse(
+        self,
+        z: torch.Tensor,
+        dna: torch.Tensor,
+        diff_gain: torch.Tensor,
+        neighbor_idx: torch.Tensor,
+        neighbor_mask: torch.Tensor,
+        live_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Same-token reaction-diffusion over the graph. Returns `(z, affinity (B, K, degree))`."""
+        if live_mask is not None:
+            neighbor_mask = neighbor_mask & live_mask[neighbor_idx] & live_mask.unsqueeze(1)
+        edge_mask = neighbor_mask[None, :, :, None]
+
+        u = self._identity(z, dna)
+        key_nb = self.morph_k(u)[:, neighbor_idx]  # (B, K, degree, T, M)
+        z_nb = z[:, neighbor_idx]                  # (B, K, degree, T, D)
+        scores = (self.morph_q(u).unsqueeze(2) * key_nb).sum(dim=-1) * self.scale
+        affinity = F.softmax(scores.float().masked_fill(~edge_mask, _BLOCKED), dim=2).to(z.dtype) * edge_mask
+
+        laplacian = (affinity.unsqueeze(-1) * (z_nb - z.unsqueeze(2))).sum(dim=2)
+        message = self.perc_proj(torch.cat([self.perc_norm(z), self.perc_norm(laplacian)], dim=-1))
+        if live_mask is not None:
+            message = message * live_mask[None, :, None, None]
+        return z + diff_gain.to(z.dtype) * message, affinity.mean(dim=-1).detach()
+
+    def consensus(
+        self,
+        y: torch.Tensor,
+        dna: torch.Tensor,
+        alive_bias: torch.Tensor,
+        forced_cell: Optional[int] = None,
+        live_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Per-token weighted vote over cells. Returns `(y_out (B, T, D), alive_weights (B, K, T))`."""
+        bsz, k_cells, seq_len, _ = y.shape
+        if k_cells == 1:
+            return y[:, 0], y.new_ones((bsz, 1, seq_len))
+        if forced_cell is not None:
+            weights = y.new_zeros((bsz, k_cells, seq_len))
+            weights[:, forced_cell] = 1.0
+        else:
+            logits = self.alive_head(torch.cat([y, self._identity(y, dna)], dim=-1)).squeeze(-1).float()
+            logits = logits + alive_bias.float()[None, :, None]
+            if live_mask is not None:
+                logits = logits.masked_fill(~live_mask[None, :, None], _BLOCKED)
+            weights = F.softmax(logits, dim=1).to(y.dtype)
+        return (weights.unsqueeze(-1) * y).sum(dim=1), weights

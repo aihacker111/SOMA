@@ -1,14 +1,7 @@
-"""SOMA v4 — Cortical Morphogenesis Language Model (1 Stem Cell -> 8 Differentiated Cortical Cells)."""
+"""SOMA v5: a multicellular, looped language model under 5M parameters that keeps learning while it runs."""
 
-from .model import SOMAConfig, SOMAOrganism, SOMAOutput, load_checkpoint, save_checkpoint
-from .tokenizer import SPECIAL_TOKENS, SingleDigitBPETokenizer
+from .core import SOMAConfig, SOMAOrganism, SOMAOutput, SOMAState, load_checkpoint, save_checkpoint
 
-__all__ = [
-    "SOMAConfig",
-    "SOMAOrganism",
-    "SOMAOutput",
-    "SingleDigitBPETokenizer",
-    "SPECIAL_TOKENS",
-    "save_checkpoint",
-    "load_checkpoint",
-]
+__version__ = "5.0.0"
+
+__all__ = ["SOMAConfig", "SOMAOrganism", "SOMAOutput", "SOMAState", "load_checkpoint", "save_checkpoint"]
