@@ -22,7 +22,7 @@ import contextlib
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -1240,15 +1240,26 @@ class SOMAOrganism(nn.Module):
         forced_cell: Optional[int] = None,
         stop_ids: Sequence[int] = (2, 7),  # <EOS>, <END>
         pad_id: int = 0,
+        ban_ids: Sequence[int] = (),
+        on_token: Optional[Callable[[int, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
-        """Autoregressive BPE generation with EqR Breadth Scaling on step 0 & clean cortical telemetry."""
+        """
+        Autoregressive BPE generation with EqR Breadth Scaling on step 0 & clean cortical telemetry.
+          - `on_token(token_id, first_meta)` fires as soon as each token is sampled (live streaming).
+          - `ban_ids` are never sampled (e.g. `<THINK>` when thinking is switched off).
+          - Returned `stop_id` is the stop token that ended generation, or `None` if `max_new_tokens` was hit.
+        """
         was_training = self.training
         self.eval()
         device = next(self.parameters()).device
         seq = list(prompt_ids)
         prompt_len = len(seq)
         stop_set = set(int(s) for s in stop_ids)
+        # Structural tags the assistant must never emit. Stop tokens (<END>/<EOS>) and <THINK> MUST stay
+        # sampleable: SFT teaches the model to close every reply with <END> and open its reasoning with <THINK>.
+        forbidden = ({pad_id, 1, 3, 4, 5, 6, 7} - stop_set) | set(int(b) for b in ban_ids)
         first_meta: Dict[str, Any] = {}
+        stop_id: Optional[int] = None
 
         try:
             for step_i in range(max_new_tokens):
@@ -1270,7 +1281,7 @@ class SOMAOrganism(nn.Module):
                     }
 
                 logits = out.logits[0, -1].float().clone()
-                for forbidden_id in (pad_id, 1, 3, 4, 5, 6, 7, 8):
+                for forbidden_id in forbidden:
                     if 0 <= forbidden_id < logits.shape[0]:
                         logits[forbidden_id] = float("-inf")
                 if step_i == 0:
@@ -1298,8 +1309,11 @@ class SOMAOrganism(nn.Module):
                     nxt = int(sorted_i[int(torch.multinomial(sorted_p, 1).item())].item())
 
                 if nxt in stop_set:
+                    stop_id = nxt
                     break
                 seq.append(nxt)
+                if on_token is not None:
+                    on_token(nxt, first_meta)
         finally:
             if was_training:
                 self.train()
@@ -1307,6 +1321,7 @@ class SOMAOrganism(nn.Module):
         return {
             "gen_ids": seq[prompt_len:],
             "full_ids": seq,
+            "stop_id": stop_id,
             **first_meta,
         }
 

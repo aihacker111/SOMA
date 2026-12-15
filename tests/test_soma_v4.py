@@ -11,6 +11,7 @@ import torch
 import yaml
 
 from soma.benchmark import StandardTransformerBaseline, run_scientific_proof_suite
+from soma.chat import _StreamPrinter, stream_reply
 from soma.data import generate_verifiable_task, prepare_all_datasets, verify_reasoning_answer
 from soma.device import resolve_device, set_seed
 from soma.dynamics import CorticalEvolutionEngine, CorticalReplayPool
@@ -357,3 +358,70 @@ def test_full_end_to_end_3loop_baldwin_pipeline_and_weights_only_ckpt(tmp_path: 
     rep = run_scientific_proof_suite(m_final, tok, rt, out_path=r3 / "proof.json", num_tasks=4, loop_schedule=(4, 6))
     assert (r3 / "proof.json").exists()
     assert len(rep["emergent_specialization"]) == 5
+
+
+def _scripted_model(tok: SingleDigitBPETokenizer, script: list, prompt_len: int) -> SOMAOrganism:
+    """Real `generate()` loop, but logits put all mass on `script[position]` (the runner-up is an ordinary letter)."""
+    model = SOMAOrganism(_tiny_cfg(vocab_size=tok.vocab_size)).eval()
+    real_forward = model.forward
+    filler = tok.encode_raw("z")[0]
+
+    def forward(inp, **kw):
+        out = real_forward(inp, **kw)
+        out.logits = torch.full_like(out.logits, -20.0)
+        out.logits[..., filler] = 0.0
+        pos = inp.shape[1] - prompt_len
+        if pos < len(script):
+            out.logits[..., script[pos]] = 20.0
+        return out
+
+    model.forward = forward
+    return model
+
+
+def _small_tok() -> SingleDigitBPETokenizer:
+    tok = SingleDigitBPETokenizer(vocab_size=400)
+    tok.train_from_iterator(["Hello! How can I help? 1 + 1 = 2 The answer is 2."] * 20, vocab_size=400, min_frequency=1)
+    return tok
+
+
+def test_generate_stops_at_end_and_can_think() -> None:
+    """Regression: <END>/<THINK> used to be banned, so replies never stopped and never showed reasoning."""
+    tok = _small_tok()
+    prompt = tok.format_chat_prompt([{"role": "user", "content": "Hello!"}])
+    script = [tok.THINK_ID] + tok.encode_raw("1 + 1 = 2") + [tok.END_THINK_ID] + tok.encode_raw("The answer is 2.") + [tok.END_ID]
+    seen = []
+    out = _scripted_model(tok, script, len(prompt)).generate(prompt, max_new_tokens=60, temperature=0.0, on_token=lambda t, _m: seen.append(t))
+    assert out["gen_ids"] == script[:-1] and out["stop_id"] == tok.END_ID
+    assert seen == out["gen_ids"], "every token must be streamed exactly once, in order"
+    cut = _scripted_model(tok, script, len(prompt)).generate(prompt, max_new_tokens=3, temperature=0.0)
+    assert cut["stop_id"] is None and len(cut["gen_ids"]) == 3
+
+
+def test_chat_streams_thinking_then_answer(capsys) -> None:
+    """Chat shows the <THINK> trace first, then the answer, never leaks tags, and handles every think mode."""
+    tok = _small_tok()
+    prompt = tok.format_chat_prompt([{"role": "user", "content": "Hello!"}])
+    trace, answer = tok.encode_raw("1 + 1 = 2"), tok.encode_raw("The answer is 2. é")
+    closed = trace + [tok.END_THINK_ID] + answer + [tok.END_ID]
+    cases = {
+        "auto": ([tok.THINK_ID] + closed, "1 + 1 = 2", "The answer is 2. é"),
+        "on": ([tok.THINK_ID] + closed, "1 + 1 = 2", "The answer is 2. é"),
+        "off": (answer + [tok.END_ID], "", "The answer is 2. é"),
+    }
+    for mode, (script, want_think, want_answer) in cases.items():
+        model = _scripted_model(tok, script, len(prompt))
+        pr = _StreamPrinter(model, tok, breadth=1, context="", type_delay=0.0)
+        think, ans = stream_reply(model, tok, prompt, pr, think_mode=mode, max_new_tokens=60, temperature=0.0)
+        shown = capsys.readouterr().out
+        assert (think, ans) == (want_think, want_answer), mode
+        assert "THINK>" not in shown and "<END>" not in shown and "\ufffd" not in shown
+        assert ("Thinking" in shown) == bool(want_think)
+        if want_think:
+            assert shown.index(want_think) < shown.index("SOMA Says") < shown.index(want_answer)
+
+    # A trace that never closes is cut at its budget and an answer still follows
+    model = _scripted_model(tok, [tok.THINK_ID] + trace * 40, len(prompt))
+    pr = _StreamPrinter(model, tok, breadth=1, context="", type_delay=0.0)
+    think, ans = stream_reply(model, tok, prompt, pr, think_mode="on", max_new_tokens=40, temperature=0.0)
+    assert think and ans

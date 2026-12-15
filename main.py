@@ -229,6 +229,8 @@ def cmd_chat(args: argparse.Namespace) -> None:
         temperature=args.temperature,
         top_p=args.top_p,
         max_new_tokens=args.max_new_tokens,
+        think=args.think,
+        type_delay=args.type_delay,
     )
 
 
@@ -328,6 +330,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--temperature", type=float, default=0.65)
     p_ch.add_argument("--top-p", type=float, default=0.90)
     p_ch.add_argument("--max-new-tokens", type=int, default=192)
+    p_ch.add_argument("--think", choices=("auto", "on", "off"), default="auto", help="auto: model decides; on: force a <THINK> trace; off: never")
+    p_ch.add_argument("--type-delay", type=float, default=0.012, help="Seconds between typed characters (0 = as fast as tokens arrive)")
     p_ch.add_argument("--seed", type=int, default=42)
     p_ch.set_defaults(func=cmd_chat)
 
