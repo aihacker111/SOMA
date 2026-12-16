@@ -163,8 +163,8 @@ def _evaluate_reasoning(
     model.eval()
     losses = []
     for start in range(0, len(rows_x), 16):
-        x = pad_rows(rows_x[start : start + 16], tokenizer.PAD_ID, runtime.device)
-        y = pad_rows(rows_y[start : start + 16], IGNORE_INDEX, runtime.device)
+        x = pad_rows(rows_x[start : start + 16], tokenizer.PAD_ID, runtime.device, width=max_len)
+        y = pad_rows(rows_y[start : start + 16], IGNORE_INDEX, runtime.device, width=max_len)
         with autocast_context(runtime):
             if isinstance(model, TransformerBaseline):
                 out = model(x, y, use_doc_mask=False)
@@ -180,6 +180,8 @@ def train_variant(
     lr: float, carry_prob: float, seed: int, eval_batches: int = 16, use_compile: bool = False,
 ) -> Dict[str, Any]:
     """Train one variant. The batch sequence depends only on `seed`, so every variant sees the same text."""
+    if use_compile and runtime.mode == "cuda":
+        torch._dynamo.reset()
     set_seed(seed)
     model = build_variant(name, cfg).to(runtime.device)
     params = model.count_parameters()
