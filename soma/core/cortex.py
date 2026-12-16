@@ -500,10 +500,13 @@ class RelationalCorticalLayer(nn.Module):
             xi_d, gate_d, beta_d = daughters.niche_dam
             niche, niche_e = _daughter_niche_dam(h_d, xi_d, gate_d, beta_d, daughters.niche_gain, self.dam_mode)
             ffn = self._add_to_daughters(ffn, niche)
-            if return_energy and cell_energy is not None:
+            if return_energy:
                 gate_strength = torch.tanh(gate_d).float().abs().mean(dim=-1)[:, None]
                 niche_e_bkt = (niche_e * gate_strength).view(k_cells - 1, bsz, seq_len).transpose(0, 1)
-                cell_energy = torch.cat([cell_energy[:, :1], cell_energy[:, 1:] + niche_e_bkt], dim=1)
+                if cell_energy is None:
+                    cell_energy = torch.cat([niche_e_bkt.new_zeros((bsz, 1, seq_len)), niche_e_bkt], dim=1)
+                else:
+                    cell_energy = torch.cat([cell_energy[:, :1], cell_energy[:, 1:] + niche_e_bkt], dim=1)
 
         return z + self.ffn_post_norm(ffn), cell_energy
 

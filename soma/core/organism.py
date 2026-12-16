@@ -343,7 +343,7 @@ class SOMAOrganism(nn.Module):
             else percept.attn_mask
         )
         step_cap = 0 if self.step_emb is None else max(0, min(self.step_emb.shape[0], c.max_train_loops) - 1)
-        need_cell_energy = k_cells > 1 and self.core_layers[-1].ffn_type in ("hybrid_dam", "hetero_dam", "mh_gdam")
+        need_cell_energy = k_cells > 1
 
         if init_noise_std is None:
             init_noise_std = c.eq_noise_std if training else 0.0
@@ -367,13 +367,15 @@ class SOMAOrganism(nn.Module):
                 )
             cell_energy: Optional[torch.Tensor] = None
             for idx, (layer, private) in enumerate(zip(self.core_layers, daughters)):
-                want_e = need_cell_energy and (idx == n_core - 1)
+                want_e = need_cell_energy and (
+                    layer.ffn_type in ("hybrid_dam", "hetero_dam", "mh_gdam") or idx == n_core - 1
+                )
                 h, e_layer = layer(
                     h, percept.cos, percept.sin, private, attn_mask_k, percept.doc_starts, tok_valid,
                     return_energy=want_e,
                 )
-                if want_e:
-                    cell_energy = e_layer
+                if e_layer is not None:
+                    cell_energy = e_layer if cell_energy is None else (cell_energy + e_layer)
             # Iterative Episodic Epanechnikov LSR2 readout inside every loop (0.0 outside ball!)
             if self.memory.episodic is not None and self.ep_loop_gate is not None and percept.ep_bank is not None:
                 ep_delta, _ = self.memory.episodic.read_lsr2(h, percept.ep_bank, percept.ep_read_mask)

@@ -24,10 +24,10 @@ model:
 
   # Cortical core (looped): Selective GQA (+0 params) + Hybrid LSE/LSR2 DenseAM FFN (3x prototypes vs SwiGLU)
   core_layers: 3
-  core_mlp: 960
+  core_mlp: 928
   core_memories: 2816
-  ffn_type: hybrid_dam
-  dam_mode: hybrid
+  ffn_type: sandwich
+  dam_mode: lse
   rel_heads: 2
   niche_mlp: 128
   niche_memories: 384
