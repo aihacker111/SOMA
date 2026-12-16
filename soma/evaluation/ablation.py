@@ -33,6 +33,9 @@ VARIANTS: Dict[str, Dict[str, Any]] = {
     "swiglu_v51": {"ffn_type": "swiglu", "use_selective_attn": False, "use_episodic": False},  # SOMA v5.1 ref
     "hetero_dam": {"ffn_type": "hetero_dam", "dam_mode": "hybrid"},   # Hetero-DAM (LSE+LSR2, M=1408, Muon)
     "hetero_lse": {"ffn_type": "hetero_dam", "dam_mode": "lse"},      # Hetero-DAM (pure LSE, M=1408, Muon)
+    "mh_gdam": {"ffn_type": "mh_gdam", "dam_mode": "hybrid"},         # Unified 4-Head Gated Hybrid LSE+LSR2 (13,824 protos!)
+    "mh_glse": {"ffn_type": "mh_gdam", "dam_mode": "lse"},            # Unified 4-Head Gated Pure LSE
+    "sandwich": {"ffn_type": "sandwich", "core_mlp": 928, "dam_mode": "lse"},  # SwiGLU -> Hetero-LSE -> SwiGLU
     "swiglu_sel": {"ffn_type": "swiglu", "core_mlp": 928, "use_selective_attn": True},  # Champion <= 5M @ K=4
     "single_loop": {"default_loops": 1, "min_train_loops": 1, "max_train_loops": 1},
     "no_memory": {"use_fast_weights": False, "use_episodic": False, "use_slots": False},

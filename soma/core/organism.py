@@ -73,17 +73,22 @@ class SOMAOrganism(nn.Module):
         )
         self.coda = ShellBlock(d, c.n_heads, c.n_kv_heads, c.coda_mlp)
 
-        # Mother DNA: looped Selective-GQA + Hybrid LSE/LSR2 DenseAM layers
+        # Mother DNA: looped Selective-GQA + DenseAM / Sandwich layers
+        def _layer_ffn(idx: int) -> str:
+            if c.ffn_type == "sandwich":
+                return "hetero_dam" if idx == c.core_layers // 2 else "swiglu"
+            return c.ffn_type
+
         self.core_layers = nn.ModuleList(
             RelationalCorticalLayer(
                 d, c.n_heads, c.n_kv_heads, c.core_mlp, c.rel_heads,
                 use_relational=c.use_relational,
                 use_selective_attn=c.use_selective_attn,
-                ffn_type=c.ffn_type,
+                ffn_type=_layer_ffn(i),
                 n_memories=c.core_memories,
                 dam_mode=c.dam_mode,
             )
-            for _ in range(c.core_layers)
+            for i in range(c.core_layers)
         )
         self.ctm = CTMSynchronization(d, c.ctm_history, c.ctm_sync_pairs) if c.use_ctm else None
         self.step_emb = (
@@ -338,7 +343,7 @@ class SOMAOrganism(nn.Module):
             else percept.attn_mask
         )
         step_cap = 0 if self.step_emb is None else max(0, min(self.step_emb.shape[0], c.max_train_loops) - 1)
-        need_cell_energy = k_cells > 1 and c.ffn_type in ("hybrid_dam", "hetero_dam")
+        need_cell_energy = k_cells > 1 and self.core_layers[-1].ffn_type in ("hybrid_dam", "hetero_dam", "mh_gdam")
 
         if init_noise_std is None:
             init_noise_std = c.eq_noise_std if training else 0.0

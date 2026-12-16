@@ -161,6 +161,99 @@ class HeteroDAMFFN(nn.Module):
         return out, energy
 
 
+class MHGatedDAMFFN(nn.Module):
+    """Unified Multi-Head Gated Hybrid DenseAM FFN (arXiv:2506.10801 + SwiGLU bilinear gating).
+
+    Splits d_model into H_m=4 independent DenseAM energy heads (d_h=64, M_h=1152 -> 4,608 prototypes/layer,
+    13,824 across 3 core layers at identical 721K params/layer!), each with its own multi-scale LSE +
+    compact-support Epanechnikov LSR2 temperatures, fused through a SwiGLU-style bilinear input gate.
+    """
+
+    def __init__(
+        self, d_model: int, n_memories_per_head: int = 1152, n_mem_heads: int = 4, mode: str = "hybrid"
+    ) -> None:
+        super().__init__()
+        if d_model % n_mem_heads != 0:
+            raise ValueError("d_model must be divisible by n_mem_heads")
+        if mode not in ("hybrid", "lse", "lsr"):
+            raise ValueError(f"dam_mode must be 'hybrid', 'lse' or 'lsr', got {mode!r}")
+        self.d_model = d_model
+        self.n_mem_heads = n_mem_heads
+        self.head_dim = d_model // n_mem_heads
+        self.m_per_head = n_memories_per_head
+        self.mode = mode
+
+        # ParameterList of 2D (M_h, d_h) matrices -> each head gets independent Muon orthogonalization!
+        scale = 1.0 / math.sqrt(self.head_dim)
+        self.xi_key = nn.ParameterList(
+            [nn.Parameter(torch.randn(n_memories_per_head, self.head_dim) * scale) for _ in range(n_mem_heads)]
+        )
+        self.xi_val = nn.ParameterList(
+            [nn.Parameter(torch.randn(n_memories_per_head, self.head_dim) * scale) for _ in range(n_mem_heads)]
+        )
+        self.w_gate = nn.Linear(d_model, d_model, bias=False)
+        self.w_out = nn.Linear(d_model, d_model, bias=False)
+
+        # Multi-scale per-head temperatures: smooth contextual heads + sharp exact-attractor heads
+        inv_sp = lambda vals: torch.tensor([math.log(math.expm1(max(v, 1e-4))) for v in vals], dtype=torch.float32)
+        b_lse = torch.linspace(0.75 * math.sqrt(self.head_dim), 1.75 * math.sqrt(self.head_dim), n_mem_heads).tolist()
+        b_lsr = torch.linspace(1.15, 1.65, n_mem_heads).tolist()
+        self.raw_beta_lse = nn.Parameter(inv_sp(b_lse))
+        self.raw_beta_lsr = nn.Parameter(inv_sp(b_lsr))
+        self.raw_alpha_lse = nn.Parameter(inv_sp([0.7] * n_mem_heads))
+        self.raw_alpha_lsr = nn.Parameter(inv_sp([0.7] * n_mem_heads))
+        self.raw_eta = nn.Parameter(torch.zeros(d_model))
+
+    def forward(self, u: torch.Tensor, return_energy: bool = False) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        lead = u.shape[:-1]
+        dtype = u.dtype
+        u_flat = u.reshape(-1, self.d_model)                          # (N, D)
+        u_h = u_flat.view(-1, self.n_mem_heads, self.head_dim).transpose(0, 1)  # (Hm, N, Dh)
+
+        k_raw = torch.stack(list(self.xi_key), dim=0)                 # (Hm, Mh, Dh)
+        v_mat = torch.stack(list(self.xi_val), dim=0).to(dtype)       # (Hm, Mh, Dh)
+        k_u = unit_rms(k_raw.float())
+
+        dot = torch.bmm(u_h, k_u.to(dtype).transpose(1, 2)).float()   # (Hm, N, Mh)
+        u_sq = u_h.float().pow(2).sum(dim=-1, keepdim=True)           # (Hm, N, 1)
+        k_sq = k_u.pow(2).sum(dim=-1).unsqueeze(1)                    # (Hm, 1, Mh)
+        d_bar = ((u_sq + k_sq) * 0.5 - dot).clamp(min=0.0) / self.head_dim
+
+        w_tot = None
+        energy = None
+
+        if self.mode in ("hybrid", "lse"):
+            beta_e = F.softplus(self.raw_beta_lse).float().clamp(min=0.5, max=128.0)[:, None, None]
+            alpha_e = F.softplus(self.raw_alpha_lse).float()[:, None, None]
+            logits_e = (beta_e / self.head_dim) * (dot - 0.5 * k_sq)
+            p_lse = F.softmax(logits_e, dim=-1)
+            w_tot = alpha_e * p_lse
+            if return_energy:
+                energy = -alpha_e.squeeze(-1) * (self.head_dim / beta_e.squeeze(-1)) * torch.logsumexp(
+                    -beta_e * d_bar, dim=-1
+                )
+
+        if self.mode in ("hybrid", "lsr"):
+            beta_r = F.softplus(self.raw_beta_lsr).float().clamp(min=0.25, max=32.0)[:, None, None]
+            alpha_r = F.softplus(self.raw_alpha_lsr).float()[:, None, None]
+            r = F.relu(1.0 - beta_r * d_bar)                          # EXACT 0.0 outside per-head Epanechnikov ball!
+            denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
+            w_lsr = r / denom
+            w_tot = alpha_r * w_lsr if w_tot is None else w_tot + alpha_r * w_lsr
+            if return_energy:
+                e_lsr = -alpha_r.squeeze(-1) * (self.head_dim / (2.0 * beta_r.squeeze(-1))) * torch.log(
+                    denom.squeeze(-1)
+                )
+                energy = e_lsr if energy is None else energy + e_lsr
+
+        retrieved = torch.bmm(w_tot.to(dtype), v_mat)                 # (Hm, N, Dh)
+        r_cat = retrieved.transpose(0, 1).reshape(*lead, self.d_model)
+        # Bilinear SwiGLU gate + cross-head mixing
+        out = F.softplus(self.raw_eta).to(dtype) * (F.silu(self.w_gate(u)) * self.w_out(r_cat))
+        out_e = None if energy is None else energy.sum(dim=0).view(*lead)
+        return out, out_e
+
+
 def _daughter_niche_dam(
     h_d: torch.Tensor,
     xi: torch.Tensor,
@@ -288,8 +381,8 @@ class RelationalCorticalLayer(nn.Module):
         super().__init__()
         if d_model % n_heads or n_heads % n_kv_heads:
             raise ValueError("d_model must be divisible by n_heads, and n_heads by n_kv_heads")
-        if ffn_type not in ("hybrid_dam", "hetero_dam", "swiglu"):
-            raise ValueError(f"ffn_type must be 'hybrid_dam', 'hetero_dam' or 'swiglu', got {ffn_type!r}")
+        if ffn_type not in ("hybrid_dam", "hetero_dam", "mh_gdam", "swiglu"):
+            raise ValueError(f"Unknown ffn_type={ffn_type!r}")
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
         self.use_selective_attn = bool(use_selective_attn)
@@ -320,6 +413,9 @@ class RelationalCorticalLayer(nn.Module):
             self.ffn = HybridDAMFFN(d_model, n_memories=n_memories, mode=dam_mode)
         elif ffn_type == "hetero_dam":
             self.ffn = HeteroDAMFFN(d_model, n_memories=max(64, n_memories // 2), mode=dam_mode)
+        elif ffn_type == "mh_gdam":
+            m_h = max(64, (n_memories - 2 * d_model) // 2)
+            self.ffn = MHGatedDAMFFN(d_model, n_memories_per_head=m_h, n_mem_heads=4, mode=dam_mode)
         else:
             self.ffn = SwiGLU(d_model, mlp_hidden)
         self.ffn_post_norm = RMSNorm(d_model)
@@ -394,7 +490,7 @@ class RelationalCorticalLayer(nn.Module):
 
         h = self.ffn_pre_norm(z)
         cell_energy: Optional[torch.Tensor] = None
-        if self.ffn_type in ("hybrid_dam", "hetero_dam"):
+        if self.ffn_type in ("hybrid_dam", "hetero_dam", "mh_gdam"):
             ffn, cell_energy = self.ffn(h, return_energy=return_energy)
         else:
             ffn = self.ffn(h)
