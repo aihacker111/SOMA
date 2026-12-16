@@ -103,9 +103,11 @@ def test_full_pipeline_from_the_command_line(tmp_path, monkeypatch, capsys):
     report = json.loads((runs / "s3" / "benchmark.json").read_text())
     assert set(report["memory_recall"]) == {"with_memory", "without_memory"} and len(report["specialization"]) == 5
 
-    main(["ablate", *with_data, "--variants", "full,no_memory,transformer", "--steps", "2", "--batch-size", "2",
+    main(["ablate", *with_data, "--variants", "full,no_memory,single_loop,transformer", "--steps", "2", "--batch-size", "2",
           "--seq-len", "32", "--seeds", "1", "--out", str(runs / "ablation.json")])
-    assert len(json.loads((runs / "ablation.json").read_text())) == 3
+    rows = {row["variant"]: row for row in json.loads((runs / "ablation.json").read_text())}
+    assert len(rows) == 4
+    assert rows["no_memory"]["val_lm_context"] is None and rows["transformer"]["val_lm_context"] is not None
 
     lines = iter(["Hi!", "/stats", "What's 1 + 1?", "/quit"])
     monkeypatch.setattr(builtins, "input", lambda _: next(lines))

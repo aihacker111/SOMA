@@ -25,12 +25,12 @@ def shipped_config() -> dict:
 
 def test_shipped_config_has_the_documented_size():
     model = SOMAOrganism(SOMAConfig.from_dict(shipped_config()))
-    assert model.count_parameters() == 4_538_455
-    assert model.projected_parameters_at(4) == 4_934_086
+    assert model.count_parameters() == 4_457_559
+    assert model.projected_parameters_at(4) == 4_853_190
     while model.num_cells < 4:
         bud_cell(model)
     parts = model.parameter_breakdown()
-    assert model.count_parameters() == 4_934_086 == sum(list(parts.values())[:6])
+    assert model.count_parameters() == 4_853_190 == sum(list(parts.values())[:6])
     reference = TransformerBaseline.matching(model.cfg, model.count_parameters())
     assert abs(reference.count_parameters() / model.count_parameters() - 1) < 0.01
 

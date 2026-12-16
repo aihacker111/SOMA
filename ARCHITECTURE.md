@@ -17,9 +17,9 @@ For a window of tokens `x` and the memory `S` of everything before it:
    * exchange with neighbours at the same token (reaction-diffusion on the cell graph);
    * two shared layers: causal local filter, attention with private low-rank lenses, the relational branch, and
      SwiGLU with a private niche in the last layer;
-   * `z_k <- Norm(h + NLM(last 6 states of z_k))` and `y_k <- Norm(y_k + g_y W_y z_k)`. `h` already contains
+   * `z_k <- Norm(h + NLM(last 6 states of z_k))`, where the NLM term belongs to CTM (off by default), and `y_k <- Norm(y_k + g_y W_y z_k)`. `h` already contains
      `z_k`, so this is a plain residual step at full strength (see section 6).
-4. **Readout.** Pairwise synchronization of neurons over loops modulates `y_k`; the cells vote per token; the coda
+4. **Readout.** With CTM on, pairwise synchronization of neurons over loops modulates `y_k`. The cells vote per token; the coda
    and the tied embedding produce logits. A learned exit gate weights the losses of the last loops.
 
 The **relational branch** matches tokens by content but returns only *where* the match is (its values are functions
@@ -32,10 +32,13 @@ of position). It therefore tells roles apart from the names that fill them.
 | Language adapter (3,072 x 256, tied) | 786,688 | 786,688 |
 | Prelude and coda | 1,116,288 | 1,116,288 |
 | Plastic working memory | 664,080 | 664,080 |
-| Mother DNA and CTM | 1,829,249 | 1,829,249 |
+| Mother DNA | 1,748,353 | 1,748,353 |
 | Cell-to-cell engine | 142,113 | 142,113 |
 | Differentiated cells | 37 | 395,668 |
-| **Total** | **4,538,455** | **4,934,086** |
+| **Total** | **4,457,559** | **4,853,190** |
+
+CTM (`use_ctm`) is off by default and would add 80,896 parameters: over two seeds at full size, removing it changed
+the loss by +0.003 and -0.005.
 
 `param_cap` is checked when a model is built, at its final number of cells.
 

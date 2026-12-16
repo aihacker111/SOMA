@@ -1,4 +1,4 @@
-# SOMA v5: one stem cell (4,538,455 parameters) grows into four (4,934,086), under a hard cap of 5,000,000.
+# SOMA v5: one stem cell (4,457,559 parameters) grows into four (4,853,190), under a hard cap of 5,000,000.
 model:
   vocab_size: 3072          # single-digit BPE; small enough for emb_dim == d_model
   d_model: 256
@@ -20,6 +20,7 @@ model:
   niche_mlp: 128
   lens_rank: 20
   morph_dim: 32
+  use_ctm: false            # no measurable gain over two seeds of `ablate`; costs 80,896 parameters
   ctm_history: 6
   ctm_sync_pairs: 256
   max_cells: 4              # complete graph, diameter 1

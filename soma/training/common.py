@@ -39,7 +39,7 @@ def resolve_steps(steps: int, epochs: float, steps_per_epoch: int) -> int:
 
 def sample_train_loops(model: SOMAOrganism, rng: random.Random) -> int:
     """30% shallow passes, mostly covered by back-propagation, and 70% over the full depth range."""
-    lo, hi = max(2, model.cfg.min_train_loops), max(2, model.cfg.min_train_loops, model.cfg.max_train_loops)
+    lo, hi = model.cfg.min_train_loops, max(model.cfg.min_train_loops, model.cfg.max_train_loops)
     if rng.random() < 0.30:
         hi = min(hi, max(lo, model.cfg.bptt_loops + 2))
     return rng.randint(lo, hi)

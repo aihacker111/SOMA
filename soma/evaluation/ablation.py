@@ -22,13 +22,14 @@ from .baseline import TransformerBaseline
 
 Model = Union[SOMAOrganism, TransformerBaseline]
 
-VARIANTS: Dict[str, Dict[str, bool]] = {
+VARIANTS: Dict[str, Dict[str, Any]] = {
     "full": {},
     "no_fast_weights": {"use_fast_weights": False},
     "no_slots": {"use_slots": False},
     "no_memory": {"use_fast_weights": False, "use_slots": False},
     "no_relational": {"use_relational": False},
     "no_ctm": {"use_ctm": False},
+    "single_loop": {"default_loops": 1, "min_train_loops": 1, "max_train_loops": 1},
 }
 BASELINE = "transformer"
 
@@ -42,7 +43,11 @@ def build_variant(name: str, cfg: SOMAConfig) -> Model:
 def _loss(model: Model, batch, loops: Optional[int] = None):
     """Return `(training objective, next-token loss)`."""
     if isinstance(model, TransformerBaseline):
-        loss = model(batch.inputs, batch.targets, use_doc_mask=True).final_lm_loss
+        inputs, targets = batch.inputs, batch.targets
+        if batch.context is not None:  # SOMA reads this window through memory; the transformer simply attends to it
+            inputs = torch.cat([batch.context, inputs], dim=1)
+            targets = torch.cat([torch.full_like(batch.context, -100), targets], dim=1)
+        loss = model(inputs, targets, use_doc_mask=True).final_lm_loss
         return loss, loss
     out = run_batch(model, batch, packed=True, loops=loops)
     return out.lm_loss + 0.05 * out.eq_loss + 0.02 * out.exit_ent_loss, out.final_lm_loss
@@ -90,13 +95,13 @@ def train_variant(
     seconds = (time.perf_counter() - start) / steps
     bar.close()
     val_lm = _evaluate(model, val, runtime, False, eval_batches)
-    has_memory = isinstance(model, SOMAOrganism) and (model.cfg.use_fast_weights or model.cfg.use_slots)
+    reads_context = isinstance(model, TransformerBaseline) or model.cfg.use_fast_weights or model.cfg.use_slots
     return {
         "variant": name,
         "seed": seed,
         "params": model.count_parameters(),
         "val_lm": round(val_lm, 4),
-        "val_lm_memory": round(_evaluate(model, val, runtime, True, eval_batches), 4) if has_memory else None,
+        "val_lm_context": round(_evaluate(model, val, runtime, True, eval_batches), 4) if reads_context else None,
         "seconds_per_step": round(seconds, 3),
     }
 
@@ -114,10 +119,10 @@ def run_ablation(
         for name in variants:
             row = train_variant(name, cfg, data_dir, runtime, steps, batch_size, seq_len, lr, carry_prob, seed)
             rows.append(row)
-            memory = "-" if row["val_lm_memory"] is None else f"{row['val_lm_memory']:.4f}"
+            context = "-" if row["val_lm_context"] is None else f"{row['val_lm_context']:.4f}"
             print(
                 f"  {name:16s} seed={seed} | {row['params']:>9,} params | val={row['val_lm']:.4f} | "
-                f"val with memory={memory:>7s} | {row['seconds_per_step']:.3f} s/step",
+                f"val with context={context:>7s} | {row['seconds_per_step']:.3f} s/step",
                 flush=True,
             )
             if out_path is not None:  # written after every run, so an interrupted study keeps its results
