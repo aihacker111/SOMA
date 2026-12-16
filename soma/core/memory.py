@@ -142,10 +142,11 @@ class GatedDeltaFastWeights(nn.Module):
 
         # Multi-scale log-spaced half-lives across heads: fast local heads + slow cross-window heads
         with torch.no_grad():
+            lo, hi = max(2.0, float(min_halflife)), max(4.0, float(max_halflife))
             if n_heads == 1:
-                half_lives = torch.tensor([math.sqrt(min_halflife * max_halflife)])
+                half_lives = torch.tensor([math.sqrt(lo * hi)], dtype=torch.float32)
             else:
-                half_lives = torch.geomspace(max(2.0, float(min_halflife)), max(4.0, float(max_halflife)), n_heads)
+                half_lives = torch.exp(torch.linspace(math.log(lo), math.log(hi), n_heads, dtype=torch.float32))
             target_alpha = torch.exp(math.log(0.5) / half_lives).clamp(1e-4, 1.0 - 1e-4)
             self.alpha_proj.bias.copy_(torch.log(target_alpha / (1.0 - target_alpha)))
 
