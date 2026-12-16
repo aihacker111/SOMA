@@ -31,7 +31,9 @@ VARIANTS: Dict[str, Dict[str, Any]] = {
     "lsr_only": {"dam_mode": "lsr"},                                  # pure Epanechnikov LSR2
     "no_episodic": {"use_episodic": False},                           # ablate Episodic LSR2 bank
     "swiglu_v51": {"ffn_type": "swiglu", "use_selective_attn": False, "use_episodic": False},  # SOMA v5.1 ref
-    "swiglu_sel": {"ffn_type": "swiglu", "use_selective_attn": True}, # SwiGLU + Selective + Episodic
+    "hetero_dam": {"ffn_type": "hetero_dam", "dam_mode": "hybrid"},   # Hetero-DAM (LSE+LSR2, M=1408, Muon)
+    "hetero_lse": {"ffn_type": "hetero_dam", "dam_mode": "lse"},      # Hetero-DAM (pure LSE, M=1408, Muon)
+    "swiglu_sel": {"ffn_type": "swiglu", "core_mlp": 928, "use_selective_attn": True},  # Champion <= 5M @ K=4
     "single_loop": {"default_loops": 1, "min_train_loops": 1, "max_train_loops": 1},
     "no_memory": {"use_fast_weights": False, "use_episodic": False, "use_slots": False},
 }

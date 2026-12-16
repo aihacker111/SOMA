@@ -23,10 +23,10 @@ _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ),
 )
 # Prototype dictionaries (.xi, tok_emb) use AdamW so sparse row updates never smear across prototypes
-_NEVER_MUON = ("tok_emb", "step_emb", "d_persona", ".xi", *GENOME_TENSORS)
+_NEVER_MUON = ("tok_emb", "step_emb", "d_persona", *GENOME_TENSORS)
 _NO_DECAY = (
     "init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "nca_kernel",
-    ".xi", "d_niche_xi", "raw_beta", "raw_alpha", "raw_eta", "d_niche_beta",
+    ".ffn.xi", ".xi_key", "d_niche_xi", "raw_beta", "raw_alpha", "raw_eta", "d_niche_beta",
     *GENOME_TENSORS,
 )
 

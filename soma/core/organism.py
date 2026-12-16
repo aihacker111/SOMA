@@ -338,7 +338,7 @@ class SOMAOrganism(nn.Module):
             else percept.attn_mask
         )
         step_cap = 0 if self.step_emb is None else max(0, min(self.step_emb.shape[0], c.max_train_loops) - 1)
-        need_cell_energy = k_cells > 1 and c.ffn_type == "hybrid_dam"
+        need_cell_energy = k_cells > 1 and c.ffn_type in ("hybrid_dam", "hetero_dam")
 
         if init_noise_std is None:
             init_noise_std = c.eq_noise_std if training else 0.0
