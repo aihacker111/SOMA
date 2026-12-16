@@ -137,10 +137,10 @@ def _evaluate_reasoning(
     depth: Tuple[int, int],
     max_len: int,
     loops: Optional[int] = None,
-    num_tasks: int = 48,
+    num_tasks: int = 96,
     seed: int = 999,
 ) -> Optional[float]:
-    """Answer-only cross-entropy on synthetic multi-step reasoning tasks (exact pretraining document format)."""
+    """Cross-entropy on full reasoning trace + answer given only context + question (exact pretrain format)."""
     rng = random.Random(seed)
     rows_x: List[List[int]] = []
     rows_y: List[List[int]] = []
@@ -148,10 +148,11 @@ def _evaluate_reasoning(
     while len(rows_x) < num_tasks and attempts < num_tasks * 4:
         attempts += 1
         task = generate_verifiable_task(rng, min_depth=depth[0], max_depth=depth[1], categories=REASONING_CATEGORIES)
-        prefix_lines = [task.context, f"Question: {task.question}", task.reference_trace]
-        prefix = "\n".join(line for line in prefix_lines if line) + "\nAnswer: "
+        prefix_lines = [task.context, f"Question: {task.question}"]
+        prefix = "\n".join(line for line in prefix_lines if line) + "\n"
+        solution = f"{task.reference_trace}\nAnswer: {task.answer}"
         p_ids = [tokenizer.BOS_ID, *tokenizer.encode_raw(prefix)]
-        a_ids = [*tokenizer.encode_raw(task.answer), tokenizer.EOS_ID]
+        a_ids = [*tokenizer.encode_raw(solution), tokenizer.EOS_ID]
         full = p_ids + a_ids
         if len(full) - 1 > max_len:
             continue

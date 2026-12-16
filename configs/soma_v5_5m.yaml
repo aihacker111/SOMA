@@ -9,7 +9,7 @@ model:
   coda_mlp: 256
 
   # Plastic working memory (multi-scale Conv-Gated DeltaNet)
-  mem_heads: 4              # 8 x 32 x 32 = 8,192 fast weights, log-spaced half-lives 8..512 tokens
+  mem_heads: 8              # 8 x 32 x 32 = 8,192 fast weights, log-spaced half-lives 8..512 tokens
   mem_slots: 12
   mem_slot_dim: 128
   mem_chunk_size: 32
