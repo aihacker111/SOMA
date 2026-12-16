@@ -1,4 +1,4 @@
-"""Inter-cell communication: cortical graph, reaction-diffusion and the per-token alive consensus."""
+"""Inter-cell communication: cortical graph, reaction-diffusion and energy-guided alive consensus."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def make_orthogonal_dna(k: int, dim: int, seed: int = 1337) -> torch.Tensor:
 
 
 class CorticalEngine(nn.Module):
-    """Weights shared by all cells for nonlinear reaction-diffusion and for voting on the output."""
+    """Weights shared by all cells for nonlinear reaction-diffusion and energy-guided voting."""
 
     def __init__(self, d_model: int, morph_dim: int) -> None:
         super().__init__()
@@ -55,12 +55,14 @@ class CorticalEngine(nn.Module):
         self.perc_down = nn.Linear(2 * d_model, perc_hidden, bias=False)
         self.perc_up = nn.Linear(perc_hidden, d_model, bias=False)
         self.alive_head = nn.Linear(d_model + morph_dim, 1)
+        # Learnable weight on negative cell energy (-E_k): starts at 0.0 for exact newborn invariance
+        self.energy_vote_scale = nn.Parameter(torch.zeros(()))
 
         nn.init.normal_(self.morph_proj.weight, mean=0.0, std=0.02)
         nn.init.orthogonal_(self.morph_q.weight)
         nn.init.orthogonal_(self.morph_k.weight)
         nn.init.normal_(self.perc_down.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.perc_up.weight)  # exact newborn invariance until trained
+        nn.init.zeros_(self.perc_up.weight)
         nn.init.normal_(self.alive_head.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.alive_head.bias)
 
@@ -76,14 +78,13 @@ class CorticalEngine(nn.Module):
         neighbor_mask: torch.Tensor,
         live_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Same-token reaction-diffusion over the graph. Returns `(z, affinity (B, K, degree))`."""
         if live_mask is not None:
             neighbor_mask = neighbor_mask & live_mask[neighbor_idx] & live_mask.unsqueeze(1)
         edge_mask = neighbor_mask[None, :, :, None]
 
         u = self._identity(z, dna)
-        key_nb = self.morph_k(u)[:, neighbor_idx]  # (B, K, degree, T, M)
-        z_nb = z[:, neighbor_idx]                  # (B, K, degree, T, D)
+        key_nb = self.morph_k(u)[:, neighbor_idx]
+        z_nb = z[:, neighbor_idx]
         scores = (self.morph_q(u).unsqueeze(2) * key_nb).sum(dim=-1) * self.scale
         affinity = F.softmax(scores.float().masked_fill(~edge_mask, _BLOCKED), dim=2).to(z.dtype) * edge_mask
 
@@ -101,8 +102,9 @@ class CorticalEngine(nn.Module):
         alive_bias: torch.Tensor,
         forced_cell: Optional[int] = None,
         live_mask: Optional[torch.Tensor] = None,
+        cell_energy: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Per-token weighted vote over cells. Returns `(y_out (B, T, D), alive_weights (B, K, T))`."""
+        """Per-token weighted vote over cells, optionally guided by lower DenseAM energy (-E_k)."""
         bsz, k_cells, seq_len, _ = y.shape
         if k_cells == 1:
             return y[:, 0], y.new_ones((bsz, 1, seq_len))
@@ -112,6 +114,11 @@ class CorticalEngine(nn.Module):
         else:
             logits = self.alive_head(torch.cat([y, self._identity(y, dna)], dim=-1)).squeeze(-1).float()
             logits = logits + alive_bias.float()[None, :, None]
+            if cell_energy is not None:
+                # Lower energy -> deeper attractor basin -> higher specialist confidence
+                e = cell_energy.float()
+                e_norm = (e - e.mean(dim=1, keepdim=True)) / (e.std(dim=1, keepdim=True, unbiased=False) + 1e-4)
+                logits = logits - torch.tanh(self.energy_vote_scale.float()) * e_norm
             if live_mask is not None:
                 logits = logits.masked_fill(~live_mask[None, :, None], _BLOCKED)
             weights = F.softmax(logits, dim=1).to(y.dtype)

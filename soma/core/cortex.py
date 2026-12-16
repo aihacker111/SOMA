@@ -1,4 +1,4 @@
-"""Cortical computation blocks: shell transformer block, recurrent mother layer and CTM synchronization."""
+"""Cortical blocks: ShellBlock, Hybrid LSE+Epanechnikov LSR2 DenseAM FFN, Selective GQA layer & CTM."""
 
 from __future__ import annotations
 
@@ -9,16 +9,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .primitives import RMSNorm, apply_rope, causal_attention, merge_heads, split_heads, unit_rms
+from .primitives import (
+    RMSNorm, apply_rope, causal_attention, merge_heads, selective_causal_attention, split_heads, unit_rms,
+)
 
 
 class DaughterWeights(NamedTuple):
-    """Private weights of daughter cells `1..K-1` for one layer. The leading dimension is the daughter."""
+    """Private weights of daughter cells `1..K-1` for one layer. Leading dimension is the daughter."""
 
     q_lens: Tuple[torch.Tensor, torch.Tensor]
     v_lens: Tuple[torch.Tensor, torch.Tensor]
     lens_gain: torch.Tensor
-    niche: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    niche_dam: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]  # (xi, gate, raw_beta)
     niche_gain: torch.Tensor
 
 
@@ -31,6 +33,122 @@ class SwiGLU(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
+
+
+class HybridDAMFFN(nn.Module):
+    """Parametric Hybrid LSE + Epanechnikov LSR2 Dense Associative Memory FFN (arXiv:2506.10801).
+
+    Computes the exact preconditioned negative gradient of:
+        E_mem(u; Xi) = alpha_e * E_LSE(u; Xi) + alpha_r * E_LSR2(u; Xi)
+    with a single weight-tied prototype matrix `xi: (M, d)` -> 3x more prototypes than SwiGLU at equal params,
+    and only 2 GEMMs instead of 3.
+    """
+
+    def __init__(self, d_model: int, n_memories: int = 2816, mode: str = "hybrid") -> None:
+        super().__init__()
+        if mode not in ("hybrid", "lse", "lsr"):
+            raise ValueError(f"dam_mode must be 'hybrid', 'lse' or 'lsr', got {mode!r}")
+        self.d_model = d_model
+        self.n_memories = n_memories
+        self.mode = mode
+
+        # Unit-RMS prototypes Xi: ||xi_mu||_2 = sqrt(d), so orthogonal mean squared distance bar_D ~ 1.0
+        xi = F.normalize(torch.randn(n_memories, d_model), dim=-1) * math.sqrt(d_model)
+        self.xi = nn.Parameter(xi)
+
+        inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
+        self.raw_beta_lse = nn.Parameter(torch.tensor(inv_sp(4.0)))
+        self.raw_beta_lsr = nn.Parameter(torch.tensor(inv_sp(1.15)))  # active for cosine > ~0.13
+        self.raw_alpha_lse = nn.Parameter(torch.tensor(inv_sp(0.7)))
+        self.raw_alpha_lsr = nn.Parameter(torch.tensor(inv_sp(0.7)))
+        self.raw_eta = nn.Parameter(torch.zeros(d_model))             # positive per-channel step size
+
+    def forward(self, u: torch.Tensor, return_energy: bool = False) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        dtype = u.dtype
+        xi_d = self.xi.to(dtype)
+        dot = (u @ xi_d.t()).float()                                  # (..., M)
+        u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)             # (..., 1)
+        xi_sq = self.xi.float().pow(2).sum(dim=-1)                    # (M,)
+        d_bar = ((u_sq + xi_sq) * 0.5 - dot).clamp(min=0.0) / self.d_model
+
+        w_tot = None
+        s_tot = None
+        energy = None
+
+        if self.mode in ("hybrid", "lse"):
+            beta_e = F.softplus(self.raw_beta_lse).float().clamp(min=0.25, max=32.0)
+            alpha_e = F.softplus(self.raw_alpha_lse).float()
+            # u_sq cancels identically inside softmax over M
+            logits_e = (beta_e / self.d_model) * (dot - 0.5 * xi_sq)
+            p_lse = F.softmax(logits_e, dim=-1)
+            w_tot = alpha_e * p_lse
+            s_tot = alpha_e.expand_as(u_sq)
+            if return_energy:
+                energy = -alpha_e * (self.d_model / beta_e) * torch.logsumexp(-beta_e * d_bar, dim=-1)
+
+        if self.mode in ("hybrid", "lsr"):
+            beta_r = F.softplus(self.raw_beta_lsr).float().clamp(min=0.25, max=16.0)
+            alpha_r = F.softplus(self.raw_alpha_lsr).float()
+            r = F.relu(1.0 - beta_r * d_bar)                          # EXACT 0.0 outside Epanechnikov ball!
+            denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
+            w_lsr = r / denom
+            w_tot = alpha_r * w_lsr if w_tot is None else w_tot + alpha_r * w_lsr
+            s_lsr = alpha_r * w_lsr.sum(dim=-1, keepdim=True)
+            s_tot = s_lsr if s_tot is None else s_tot + s_lsr
+            if return_energy:
+                e_lsr = -alpha_r * (self.d_model / (2.0 * beta_r)) * torch.log(denom.squeeze(-1))
+                energy = e_lsr if energy is None else energy + e_lsr
+
+        # Single fused GEMM for the combined LSE + LSR2 readout
+        delta = w_tot.to(dtype) @ xi_d - s_tot.to(dtype) * u
+        out = F.softplus(self.raw_eta).to(dtype) * delta
+        return out, energy
+
+
+def _daughter_niche_dam(
+    h_d: torch.Tensor,
+    xi: torch.Tensor,
+    gate: torch.Tensor,
+    raw_beta: torch.Tensor,
+    gain: torch.Tensor,
+    mode: str,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-daughter specialized DenseAM bank (K-1, N_tok, D) -> `(delta, niche_energy (K-1, N_tok))`."""
+    dtype = h_d.dtype
+    dim = h_d.shape[-1]
+    xi_d = xi.to(dtype)                                               # (K-1, M_n, D)
+    dot = torch.bmm(h_d, xi_d.transpose(1, 2)).float()                # (K-1, N_tok, M_n)
+    u_sq = h_d.float().pow(2).sum(dim=-1, keepdim=True)               # (K-1, N_tok, 1)
+    xi_sq = xi.float().pow(2).sum(dim=-1).unsqueeze(1)                # (K-1, 1, M_n)
+    d_bar = ((u_sq + xi_sq) * 0.5 - dot).clamp(min=0.0) / dim
+
+    beta_e = F.softplus(raw_beta[:, 0]).float().clamp(min=0.25, max=32.0)[:, None, None]
+    beta_r = F.softplus(raw_beta[:, 1]).float().clamp(min=0.25, max=16.0)[:, None, None]
+
+    w_tot = None
+    s_tot = None
+    energy = torch.zeros_like(u_sq.squeeze(-1))
+
+    if mode in ("hybrid", "lse"):
+        logits_e = (beta_e / dim) * (dot - 0.5 * xi_sq)
+        p_lse = F.softmax(logits_e, dim=-1)
+        w_tot = p_lse
+        s_tot = torch.ones_like(u_sq)
+        energy = energy - (dim / beta_e.squeeze(-1)) * torch.logsumexp(-beta_e * d_bar, dim=-1)
+
+    if mode in ("hybrid", "lsr"):
+        r = F.relu(1.0 - beta_r * d_bar)
+        denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
+        w_lsr = r / denom
+        w_tot = w_lsr if w_tot is None else (0.5 * w_tot + 0.5 * w_lsr)
+        s_lsr = w_lsr.sum(dim=-1, keepdim=True)
+        s_tot = s_lsr if s_tot is None else (0.5 * s_tot + 0.5 * s_lsr)
+        energy = energy - (dim / (2.0 * beta_r.squeeze(-1))) * torch.log(denom.squeeze(-1))
+
+    delta = torch.bmm(w_tot.to(dtype), xi_d) - s_tot.to(dtype) * h_d
+    # `gate` starts at exact 0.0 -> exact newborn invariance when budding from mother
+    out = delta * (torch.tanh(gate).to(dtype).unsqueeze(1) * gain.to(dtype))
+    return out, energy
 
 
 class ShellBlock(nn.Module):
@@ -72,7 +190,7 @@ class ShellBlock(nn.Module):
 
 
 class RelationalAttention(nn.Module):
-    """Attention whose values carry position only: it reports *where* a match is, never *what* it was."""
+    """Attention whose values carry position only: reports *where* a match is, never *what* it was."""
 
     def __init__(self, d_model: int, rel_heads: int, head_dim: int) -> None:
         super().__init__()
@@ -89,14 +207,14 @@ class RelationalAttention(nn.Module):
     ) -> torch.Tensor:
         q = apply_rope(unit_rms(split_heads(self.q_proj(h), self.rel_heads).float()).to(h.dtype), cos, sin)
         k = apply_rope(unit_rms(split_heads(self.k_proj(h), self.rel_heads).float()).to(h.dtype), cos, sin)
-        position = torch.cat([cos, sin], dim=-1).squeeze(1)  # (1, T, head_dim)
+        position = torch.cat([cos, sin], dim=-1).squeeze(1)
         roles = split_heads(self.role_proj(position), self.rel_heads).expand(h.shape[0], -1, -1, -1)
         out = self.o_proj(merge_heads(causal_attention(q, k, roles.to(h.dtype), attn_mask)))
         return torch.tanh(self.gate).to(h.dtype) * out
 
 
 class RelationalCorticalLayer(nn.Module):
-    """Mother-cell layer shared by all cells: local causal perception, GQA, optional relational branch, SwiGLU."""
+    """Mother-cell looped layer: local perception, Selective Causal GQA, and Hybrid DAM-FFN (or SwiGLU)."""
 
     def __init__(
         self,
@@ -106,20 +224,30 @@ class RelationalCorticalLayer(nn.Module):
         mlp_hidden: int,
         rel_heads: int = 2,
         use_relational: bool = False,
+        use_selective_attn: bool = True,
+        ffn_type: str = "hybrid_dam",
+        n_memories: int = 2816,
+        dam_mode: str = "hybrid",
     ) -> None:
         super().__init__()
         if d_model % n_heads or n_heads % n_kv_heads:
             raise ValueError("d_model must be divisible by n_heads, and n_heads by n_kv_heads")
+        if ffn_type not in ("hybrid_dam", "swiglu"):
+            raise ValueError(f"ffn_type must be 'hybrid_dam' or 'swiglu', got {ffn_type!r}")
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
+        self.use_selective_attn = bool(use_selective_attn)
+        self.ffn_type = ffn_type
+        self.dam_mode = dam_mode
+
         head_dim = d_model // n_heads
         kv_dim = n_kv_heads * head_dim
         self.split_sizes = [d_model, kv_dim, kv_dim]
 
         self.nca_norm = RMSNorm(d_model)
-        self.nca_kernel = nn.Parameter(torch.zeros(3, d_model))  # weights of tokens t, t-1 and t-2
+        self.nca_kernel = nn.Parameter(torch.zeros(3, d_model))
         with torch.no_grad():
-            self.nca_kernel[0] = 0.25  # start as a gentle identity
+            self.nca_kernel[0] = 0.25
         self.grad_gate = nn.Parameter(torch.zeros(d_model))
         self.nca_gate = nn.Parameter(torch.full((d_model,), 0.20))
 
@@ -132,11 +260,13 @@ class RelationalCorticalLayer(nn.Module):
         self.attn_post_norm = RMSNorm(d_model)
 
         self.ffn_pre_norm = RMSNorm(d_model)
-        self.ffn = SwiGLU(d_model, mlp_hidden)
+        if ffn_type == "hybrid_dam":
+            self.ffn = HybridDAMFFN(d_model, n_memories=n_memories, mode=dam_mode)
+        else:
+            self.ffn = SwiGLU(d_model, mlp_hidden)
         self.ffn_post_norm = RMSNorm(d_model)
 
     def _local_perception(self, z: torch.Tensor, doc_starts: Optional[torch.Tensor]) -> torch.Tensor:
-        """Causal 3-tap depthwise filter plus first difference, stopping cleanly at `<BOS>` boundaries."""
         starts = None if doc_starts is None else doc_starts[:, None, :, None]
 
         def shift(x: torch.Tensor) -> torch.Tensor:
@@ -148,7 +278,6 @@ class RelationalCorticalLayer(nn.Module):
         k0, k1, k2 = self.nca_kernel.to(z.dtype)
         local = k0 * zn + k1 * back1 + k2 * shift(back1)
 
-        # Position 0 (and every `<BOS>` document start) has no prior token to differ from
         change = F.pad(zn[:, :, 1:] - zn[:, :, :-1], (0, 0, 1, 0))
         if starts is not None:
             change = change.masked_fill(starts, 0.0)
@@ -156,7 +285,6 @@ class RelationalCorticalLayer(nn.Module):
 
     @staticmethod
     def _add_to_daughters(x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
-        """`x`: (B, K, T, *), `delta`: (K-1, B*T, *). The mother cell (index 0) is left untouched."""
         bsz, k_cells, seq_len, dim = x.shape
         delta = delta.view(k_cells - 1, bsz, seq_len, dim).transpose(0, 1)
         return torch.cat([x[:, :1], x[:, 1:] + delta], dim=1)
@@ -169,8 +297,10 @@ class RelationalCorticalLayer(nn.Module):
         daughters: Optional[DaughterWeights] = None,
         attn_mask: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """`z`: (B, K, T, D). `attn_mask`: (B, 1, T, T), (B*K, 1, T, T), or None. `doc_starts`: (B, T)."""
+        tok_valid: Optional[torch.Tensor] = None,
+        return_energy: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """`z`: (B, K, T, D). Returns `(z_out, cell_energy (B, K, T) or None)`."""
         bsz, k_cells, seq_len, dim = z.shape
         dtype = z.dtype
         if attn_mask is not None and k_cells > 1 and attn_mask.shape[0] == bsz:
@@ -190,26 +320,42 @@ class RelationalCorticalLayer(nn.Module):
             q = self._add_to_daughters(q, lens(daughters.q_lens))
             v = self._add_to_daughters(v, lens(daughters.v_lens))
 
-        q = apply_rope(self.q_norm(split_heads(q.flatten(0, 1), self.n_heads)), cos, sin)
-        k = apply_rope(self.k_norm(split_heads(k.flatten(0, 1), self.n_kv_heads)), cos, sin)
-        attn = causal_attention(q, k, split_heads(v.flatten(0, 1), self.n_kv_heads), attn_mask)
+        q_h = apply_rope(self.q_norm(split_heads(q.flatten(0, 1), self.n_heads)), cos, sin)
+        k_h = apply_rope(self.k_norm(split_heads(k.flatten(0, 1), self.n_kv_heads)), cos, sin)
+        v_h = split_heads(v.flatten(0, 1), self.n_kv_heads)
+
+        if self.use_selective_attn:
+            attn = selective_causal_attention(q_h, k_h, v_h, attn_mask, doc_starts, tok_valid)
+        else:
+            attn = causal_attention(q_h, k_h, v_h, attn_mask)
+
         mixed = self.o_proj(merge_heads(attn))
         if self.relational is not None:
             mixed = mixed + self.relational(h.flatten(0, 1), cos, sin, attn_mask)
         z = z + self.attn_post_norm(mixed).view(bsz, k_cells, seq_len, dim)
 
         h = self.ffn_pre_norm(z)
-        ffn = self.ffn(h)
-        if daughters is not None and daughters.niche is not None:
+        cell_energy: Optional[torch.Tensor] = None
+        if self.ffn_type == "hybrid_dam":
+            ffn, cell_energy = self.ffn(h, return_energy=return_energy)
+        else:
+            ffn = self.ffn(h)
+
+        if daughters is not None and daughters.niche_dam is not None:
             h_d = h[:, 1:].transpose(0, 1).flatten(1, 2)
-            w1, w3, w2 = (w.to(dtype) for w in daughters.niche)
-            niche = (F.silu(h_d @ w1) * (h_d @ w3)) @ w2 * daughters.niche_gain.to(dtype)
+            xi_d, gate_d, beta_d = daughters.niche_dam
+            niche, niche_e = _daughter_niche_dam(h_d, xi_d, gate_d, beta_d, daughters.niche_gain, self.dam_mode)
             ffn = self._add_to_daughters(ffn, niche)
-        return z + self.ffn_post_norm(ffn)
+            if return_energy and cell_energy is not None:
+                gate_strength = torch.tanh(gate_d).float().abs().mean(dim=-1)[:, None]
+                niche_e_bkt = (niche_e * gate_strength).view(k_cells - 1, bsz, seq_len).transpose(0, 1)
+                cell_energy = torch.cat([cell_energy[:, :1], cell_energy[:, 1:] + niche_e_bkt], dim=1)
+
+        return z + self.ffn_post_norm(ffn), cell_energy
 
 
 class CTMSynchronization(nn.Module):
-    """Continuous-Thought-Machine readout: what matters is how neurons co-vary over loops, not one snapshot."""
+    """Continuous-Thought-Machine readout (optional, off by default)."""
 
     def __init__(self, d_model: int = 256, history_len: int = 6, n_sync_pairs: int = 256, seed: int = 2026) -> None:
         super().__init__()
@@ -233,7 +379,6 @@ class CTMSynchronization(nn.Module):
         self.sync_gate = nn.Parameter(torch.full((d_model,), 0.15))
 
     def temporal_filter(self, history: Tuple[torch.Tensor, ...]) -> torch.Tensor:
-        """`history`: the last `history_len` states, each (B, K, T, D), oldest first."""
         stacked = torch.stack(history, dim=-1)
         dtype = stacked.dtype
         hidden = F.silu(torch.einsum("...dh,dhr->...dr", stacked, self.nlm_w1.to(dtype)))

@@ -1,4 +1,4 @@
-"""Hybrid optimizer: Muon for hidden matrices, AdamW for everything else, with state that survives mitosis."""
+"""Hybrid optimizer: Muon for hidden matrices, AdamW for prototype banks & vectors, surviving mitosis."""
 
 from __future__ import annotations
 
@@ -11,14 +11,24 @@ import torch.nn as nn
 from ..core.morphogenesis import DAUGHTER_TENSORS, GENOME_TENSORS, ParamRemap
 from ..core.organism import SOMAOrganism
 
-# Parameter families, matched on the start of the parameter name. Anything else belongs to "growth".
 _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("shell", ("adapter.", "prelude.", "coda.")),
     ("memory", ("memory.",)),
-    ("mother", ("core_layers.", "ctm.", "step_emb", "loop_norm.", "inject_norm.", "anchor_gate", "out_gate", "exit_head.")),
+    (
+        "mother",
+        (
+            "core_layers.", "ctm.", "step_emb", "loop_norm.", "inject_norm.",
+            "anchor_gate", "ep_loop_gate", "out_gate", "exit_head.",
+        ),
+    ),
 )
-_NEVER_MUON = ("tok_emb", "step_emb", "d_persona", *GENOME_TENSORS)
-_NO_DECAY = ("init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "nca_kernel", *GENOME_TENSORS)
+# Prototype dictionaries (.xi, tok_emb) use AdamW so sparse row updates never smear across prototypes
+_NEVER_MUON = ("tok_emb", "step_emb", "d_persona", ".xi", *GENOME_TENSORS)
+_NO_DECAY = (
+    "init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "nca_kernel",
+    ".xi", "d_niche_xi", "raw_beta", "raw_alpha", "raw_eta", "d_niche_beta",
+    *GENOME_TENSORS,
+)
 
 
 def parameter_family(name: str) -> str:
@@ -126,10 +136,11 @@ def _build_groups(
         if not p.requires_grad:
             continue
         is_muon = p.ndim == 2 and min(p.shape) >= 16 and not any(n in name for n in _NEVER_MUON)
+        no_decay = p.ndim < 2 or any(n in name for n in _NO_DECAY)
         if is_muon:
-            decay = weight_decay
+            decay = 0.0 if no_decay else weight_decay
         else:
-            decay = 0.0 if p.ndim < 2 or any(n in name for n in _NO_DECAY) else 0.5 * weight_decay
+            decay = 0.0 if no_decay else 0.5 * weight_decay
         scale = (family_scales or {}).get(parameter_family(name), 1.0) * (muon_scale if is_muon else 1.0)
         groups.setdefault((is_muon, scale, decay), []).append(p)
     return [

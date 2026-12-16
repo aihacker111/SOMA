@@ -1,42 +1,50 @@
-# SOMA v5.1: one stem cell (4,554,903 params) grows into four (4,970,502), strictly under 5,000,000.
-# 72% of non-embedding capacity lives inside the 3-layer looped core (vs 34% in v5.0).
+# SOMA v5.2: Hybrid Loop-DAM + Selective Attention (arXiv:2410.02703 + arXiv:2506.10801).
+# K=1: 4,568,997 params -> K=4: 4,985,370 params (strictly under 5,000,000 hard cap).
+# Holds 8,448 shared DenseAM prototypes + 1,152 specialist daughter prototypes + 64-slot Episodic LSR2 bank.
 model:
-  vocab_size: 3072          # single-digit BPE; emb_dim == d_model (tied)
+  vocab_size: 3072
   d_model: 256
   n_heads: 8
   n_kv_heads: 2
   prelude_mlp: 256
   coda_mlp: 256
 
-  # Plastic working memory (multi-scale Conv-Gated DeltaNet)
-  mem_heads: 8              # 8 x 32 x 32 = 8,192 fast weights, log-spaced half-lives 8..512 tokens
+  # Dual-tier plastic memory: O(n) multi-scale Conv-DeltaNet + O(e^n) Episodic Epanechnikov LSR2
+  mem_heads: 8
   mem_slots: 12
   mem_slot_dim: 128
-  mem_chunk_size: 32
+  mem_chunk_size: 64
   mem_min_halflife: 8.0
   mem_max_halflife: 512.0
+  ep_capacity: 64
   use_fast_weights: true
   use_mem_conv: true
-  use_slots: false          # saves ~397K params and Python chunk loop overhead; reallocated to core
+  use_episodic: true
+  use_slots: false
 
-  # Cortical core (looped)
+  # Cortical core (looped): Selective GQA (+0 params) + Hybrid LSE/LSR2 DenseAM FFN (3x prototypes vs SwiGLU)
   core_layers: 3
   core_mlp: 960
+  core_memories: 2816
+  ffn_type: hybrid_dam
+  dam_mode: hybrid
   rel_heads: 2
   niche_mlp: 128
+  niche_memories: 384
   lens_rank: 16
   morph_dim: 32
-  use_relational: false     # doubles SDPA kernels per core layer; ablate with `with_relational`
+  use_selective_attn: true
+  use_relational: false
   use_ctm: false
-  use_step_emb: false        # LoopViT-style step embeddings with identity extrapolation
+  use_step_emb: false
   ctm_history: 6
   ctm_sync_pairs: 256
-  max_cells: 4              # complete graph, diameter 1
+  max_cells: 4
   init_cells: 1
   max_degree: 3
 
-  # Recurrence (LoopViT / Huginn clean final-loop training + optional causal entropy exit at inference)
-  max_seq_len: 512          # attention window; older context lives in plastic memory
+  # Recurrence
+  max_seq_len: 512
   rope_base: 50000.0
   default_loops: 4
   min_train_loops: 2
@@ -47,16 +55,15 @@ model:
   knockout_prob: 0.20
   eq_noise_std: 0.0
   early_exit_tol: 0.0
-  entropy_exit_tol: 0.0     # set e.g. 0.05 at inference for parameter-free LoopViT dynamic exit
-  ouro_weight: 0.0          # 0.0 = single final-loop decode (faster & no early-loop conflict)
+  entropy_exit_tol: 0.0
+  ouro_weight: 0.0
   eq_loss_weight: 0.0
   exit_ent_weight: 0.0
   grad_checkpoint: true
   param_cap: 5000000
 
-# For every stage set either `epochs` or `steps`, never both.
 pretrain:
-  epochs: 3.0
+  epochs: 2.0
   batch_size: 32
   grad_accum: 4
   seq_len: 512
@@ -88,7 +95,7 @@ evolve:
   save_every: 1000
 
 align_rl:
-  grpo_steps: 150
+  grpo_steps: 400
   grpo_group: 4
   grpo_lr: 4.0e-5
   grpo_kl_beta: 0.10

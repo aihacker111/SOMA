@@ -1,4 +1,4 @@
-"""Model configuration and forward-pass result types."""
+"""Model configuration and forward-pass result types (SOMA v5.2: Hybrid Loop-DAM + Selective Attention)."""
 
 from __future__ import annotations
 
@@ -22,19 +22,24 @@ class SOMAConfig:
     prelude_mlp: int = 256
     coda_mlp: int = 256
 
-    # Plastic working memory
+    # Plastic working memory + Episodic Epanechnikov LSR2 memory
     mem_heads: int = 8
     mem_slots: int = 12
     mem_slot_dim: int = 128
-    mem_chunk_size: int = 32
+    mem_chunk_size: int = 64
     mem_min_halflife: float = 8.0
     mem_max_halflife: float = 512.0
+    ep_capacity: int = 64
 
-    # Cortical core
+    # Cortical core (looped)
     core_layers: int = 3
-    core_mlp: int = 960
+    core_mlp: int = 960              # used when ffn_type == "swiglu"
+    core_memories: int = 2816        # prototypes M per core layer when ffn_type == "hybrid_dam"
+    ffn_type: str = "hybrid_dam"     # "hybrid_dam" | "swiglu"
+    dam_mode: str = "hybrid"         # "hybrid" (LSE + Epanechnikov LSR2) | "lse" | "lsr"
     rel_heads: int = 2
-    niche_mlp: int = 128
+    niche_mlp: int = 128             # legacy reference; daughter niche uses `niche_memories`
+    niche_memories: int = 384        # 384 x 256 == 98,304 params (exact same budget as 128 SwiGLU, 3x slots)
     lens_rank: int = 16
     morph_dim: int = 32
     ctm_history: int = 6
@@ -58,7 +63,7 @@ class SOMAConfig:
     entropy_exit_tol: float = 0.0
     grad_checkpoint: bool = True
 
-    # Auxiliary loop loss weights (0.0 = clean final-loop training like LoopViT / Huginn)
+    # Auxiliary loop loss weights (0.0 = clean final-loop supervision like LoopViT / Huginn)
     ouro_weight: float = 0.0
     eq_loss_weight: float = 0.0
     exit_ent_weight: float = 0.0
@@ -67,12 +72,14 @@ class SOMAConfig:
     param_cap: int = 5_000_000
 
     # Component switches, used by `main.py ablate`
+    use_selective_attn: bool = True
     use_fast_weights: bool = True
     use_mem_conv: bool = True
+    use_episodic: bool = True
     use_slots: bool = False
     use_relational: bool = False
     use_ctm: bool = False
-    use_step_emb: bool = True
+    use_step_emb: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

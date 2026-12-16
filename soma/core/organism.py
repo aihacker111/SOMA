@@ -1,4 +1,4 @@
-"""SOMA v5.1 organism: adapter -> prelude -> multi-scale plastic memory -> looped multicellular cortex -> coda."""
+"""SOMA v5.2 organism: Hybrid Loop-DAM (Selective GQA + LSE/LSR2 DAM-FFN + Episodic LSR2 Memory)."""
 
 from __future__ import annotations
 
@@ -26,19 +26,19 @@ _SOFTPLUS_ONE = 0.5413  # softplus(0.5413) == 1, so a zero gene means "gain 1"
 class Percept(NamedTuple):
     """Everything the recurrent cortex needs to know about the input."""
 
-    stream: torch.Tensor                # (B, T, D), prelude output enriched by memory
+    stream: torch.Tensor
     memory: MemoryResult
     cos: torch.Tensor
     sin: torch.Tensor
-    attn_mask: Optional[torch.Tensor]   # only set when several documents share a window
+    attn_mask: Optional[torch.Tensor]
     doc_starts: Optional[torch.Tensor]
-    tok_valid: torch.Tensor             # (B, T) float
+    tok_valid: torch.Tensor
+    ep_bank: Optional[torch.Tensor] = None       # (B, Cap + N_c, D)
+    ep_read_mask: Optional[torch.Tensor] = None  # (B, T, Cap + N_c) bool
 
 
 @dataclass
 class CellStreams:
-    """Recurrent state of all cells: latent `z`, readout `y`, recent `z` history and pair synchrony."""
-
     z: torch.Tensor
     y: torch.Tensor
     history: Tuple[torch.Tensor, ...] = ()
@@ -55,7 +55,7 @@ class CellStreams:
 
 
 class SOMAOrganism(nn.Module):
-    """One stem cell that grows into `max_cells` differentiated cells sharing the same looped mother core."""
+    """One stem cell that grows into `max_cells` specialist cells sharing the Hybrid Loop-DAM core."""
 
     def __init__(self, cfg: Optional[SOMAConfig] = None, adapter: Optional[BaseModalityAdapter] = None) -> None:
         super().__init__()
@@ -68,13 +68,21 @@ class SOMAOrganism(nn.Module):
         self.prelude = ShellBlock(d, c.n_heads, c.n_kv_heads, c.prelude_mlp)
         self.memory = PlasticWorkingMemory(
             d, c.mem_heads, c.mem_slots, c.mem_slot_dim, c.mem_chunk_size,
-            c.use_fast_weights, c.use_slots, c.mem_min_halflife, c.mem_max_halflife, c.use_mem_conv,
+            c.use_fast_weights, c.use_slots, c.mem_min_halflife, c.mem_max_halflife,
+            c.use_mem_conv, c.use_episodic, c.ep_capacity,
         )
         self.coda = ShellBlock(d, c.n_heads, c.n_kv_heads, c.coda_mlp)
 
-        # Mother DNA: looped cortical layers, step embeddings (LoopViT identity extrapolation), input anchor
+        # Mother DNA: looped Selective-GQA + Hybrid LSE/LSR2 DenseAM layers
         self.core_layers = nn.ModuleList(
-            RelationalCorticalLayer(d, c.n_heads, c.n_kv_heads, c.core_mlp, c.rel_heads, c.use_relational)
+            RelationalCorticalLayer(
+                d, c.n_heads, c.n_kv_heads, c.core_mlp, c.rel_heads,
+                use_relational=c.use_relational,
+                use_selective_attn=c.use_selective_attn,
+                ffn_type=c.ffn_type,
+                n_memories=c.core_memories,
+                dam_mode=c.dam_mode,
+            )
             for _ in range(c.core_layers)
         )
         self.ctm = CTMSynchronization(d, c.ctm_history, c.ctm_sync_pairs) if c.use_ctm else None
@@ -84,6 +92,7 @@ class SOMAOrganism(nn.Module):
         self.loop_norm = RMSNorm(d)
         self.inject_norm = RMSNorm(d)
         self.anchor_gate = nn.Parameter(torch.full((d,), -0.8))
+        self.ep_loop_gate = nn.Parameter(torch.full((d,), 0.15)) if c.use_episodic else None
         self.out_gate = nn.Parameter(torch.ones(d))
         self.exit_head = nn.Linear(d, 1)
         nn.init.zeros_(self.exit_head.weight)
@@ -98,8 +107,7 @@ class SOMAOrganism(nn.Module):
         if c.param_cap > 0 and self.projected_parameters_at(c.max_cells) > c.param_cap:
             raise ValueError(
                 f"{self.projected_parameters_at(c.max_cells):,} parameters at K={c.max_cells} exceed "
-                f"param_cap={c.param_cap:,}. Check that vocab_size ({c.vocab_size}) is the one you intended: "
-                "an 8K tokenizer from an older data_dir is the usual cause."
+                f"param_cap={c.param_cap:,}. Check vocab_size ({c.vocab_size}) and core_memories ({c.core_memories})."
             )
 
     # ------------------------------------------------------------------ population
@@ -109,21 +117,25 @@ class SOMAOrganism(nn.Module):
         self.num_cells = k
         self.cell_labels = ["stem_mother"] + [f"cortex_c{i}" for i in range(1, k)]
 
-        # Regulatory genome, evolved by the outer loop
         self.morphogen_dna = nn.Parameter(make_orthogonal_dna(k, c.morph_dim))
         self.alive_bias = nn.Parameter(torch.zeros(k))
         self.epigenetic_genes = nn.Parameter(torch.zeros(k, NUM_GENES))
 
-        # Private daughter weights. Output projections start at zero, so a newborn equals its mother.
-        n, layers, r, hidden = k - 1, c.core_layers, c.lens_rank, c.niche_mlp
+        # Private daughter weights: low-rank attention lenses + specialized DenseAM prototype bank (384 slots)
+        n, layers, r, m_niche = k - 1, c.core_layers, c.lens_rank, c.niche_memories
         std = 0.04 / math.sqrt(d)
         self.d_q_down = nn.Parameter(torch.randn(n, layers, d, r) * std)
         self.d_q_up = nn.Parameter(torch.zeros(n, layers, r, d))
         self.d_v_down = nn.Parameter(torch.randn(n, layers, d, r) * std)
         self.d_v_up = nn.Parameter(torch.zeros(n, layers, r, self.kv_dim))
-        self.d_niche_w1 = nn.Parameter(torch.randn(n, d, hidden) * std)
-        self.d_niche_w3 = nn.Parameter(torch.randn(n, d, hidden) * std)
-        self.d_niche_w2 = nn.Parameter(torch.zeros(n, hidden, d))
+
+        # Unit-RMS daughter prototypes with zero-initialized gate -> exact newborn invariance!
+        xi = F.normalize(torch.randn(n, m_niche, d), dim=-1) * math.sqrt(d) if n > 0 else torch.empty(0, m_niche, d)
+        self.d_niche_xi = nn.Parameter(xi)
+        self.d_niche_gate = nn.Parameter(torch.zeros(n, d))
+        inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
+        beta_init = torch.tensor([inv_sp(4.0), inv_sp(1.15)]).expand(n, 2).clone()
+        self.d_niche_beta = nn.Parameter(beta_init)
         self.d_persona = nn.Parameter(torch.zeros(n, d))
 
         neighbor_idx, neighbor_mask = build_cortical_graph(k, c.max_degree)
@@ -137,13 +149,13 @@ class SOMAOrganism(nn.Module):
         if self.num_cells == 1:
             return [None] * n_layers
         lens_gain, niche_gain = gains[1:, 0, None, None], gains[1:, 1, None, None]
-        niche = (self.d_niche_w1, self.d_niche_w3, self.d_niche_w2)
+        niche_dam = (self.d_niche_xi, self.d_niche_gate, self.d_niche_beta)
         return [
             DaughterWeights(
                 q_lens=(self.d_q_down[:, i], self.d_q_up[:, i]),
                 v_lens=(self.d_v_down[:, i], self.d_v_up[:, i]),
                 lens_gain=lens_gain,
-                niche=niche if i == n_layers - 1 else None,
+                niche_dam=niche_dam if i == n_layers - 1 else None,
                 niche_gain=niche_gain,
             )
             for i in range(n_layers)
@@ -153,7 +165,6 @@ class SOMAOrganism(nn.Module):
     def update_alive_bias_balance(
         self, alive_weights: torch.Tensor, input_ids: torch.Tensor, pad_id: int = 0, step_size: float = 0.015
     ) -> None:
-        """Aux-loss-free load balancing: nudge each cell's bias towards an equal share of real tokens."""
         if self.num_cells < 2:
             return
         shares = self.alive_shares(alive_weights, input_ids, pad_id)
@@ -175,7 +186,7 @@ class SOMAOrganism(nn.Module):
         per_daughter = (
             c.morph_dim + 1 + NUM_GENES + d
             + c.core_layers * c.lens_rank * (3 * d + self.kv_dim)
-            + 3 * d * c.niche_mlp
+            + c.niche_memories * d + d + 2
         )
         return self.count_parameters() + max(0, target_cells - self.num_cells) * per_daughter
 
@@ -220,7 +231,6 @@ class SOMAOrganism(nn.Module):
         pad_id: int = 0,
         bos_id: int = 1,
     ) -> Percept:
-        """Adapter, prelude and memory. `use_doc_mask` isolates packed documents from one another."""
         doc_starts = document_starts(input_ids, bos_id) if use_doc_mask else None
         attn_mask = document_causal_mask(doc_starts)
         tok_valid = (input_ids != pad_id).float()
@@ -229,7 +239,9 @@ class SOMAOrganism(nn.Module):
         cos, sin = self._get_rope(x.shape[1], x.device, x.dtype)
         x = self.prelude(x, cos, sin, attn_mask=attn_mask)
         memory = self.memory(x, mem_state, tok_valid, doc_starts)
-        return Percept(memory.hidden, memory, cos, sin, attn_mask, doc_starts, tok_valid)
+        return Percept(
+            memory.hidden, memory, cos, sin, attn_mask, doc_starts, tok_valid, memory.ep_bank, memory.ep_read_mask
+        )
 
     def encode_memory(
         self,
@@ -239,7 +251,7 @@ class SOMAOrganism(nn.Module):
         pad_id: int = 0,
         bos_id: int = 1,
     ) -> SOMAState:
-        """Absorb tokens into memory without running the cortex."""
+        """Absorb tokens into both DeltaNet working scratchpad and Episodic LSR2 bank without running loops."""
         return self.perceive(input_ids, mem_state, use_doc_mask, pad_id, bos_id).memory.state
 
     # ------------------------------------------------------------------ recurrent cortex
@@ -278,7 +290,6 @@ class SOMAOrganism(nn.Module):
         return CellStreams(z, z, (z,) * self.ctm.history_len, num, den)
 
     def _knock_out_daughters(self, s: CellStreams) -> CellStreams:
-        """Silence one random daughter in a random subset of samples (self-healing pressure)."""
         bsz, k_cells = s.z.shape[:2]
         hit = torch.rand(bsz, device=s.z.device) < self.cfg.knockout_prob
         victim = torch.randint(1, k_cells, (bsz,), device=s.z.device)
@@ -305,7 +316,6 @@ class SOMAOrganism(nn.Module):
         pad_id: int = 0,
         bos_id: int = 1,
     ) -> SOMAOutput:
-        """Run the organism on one window."""
         c = self.cfg
         k_cells = self.num_cells
         total_loops = max(1, int(loops or c.default_loops))
@@ -327,8 +337,8 @@ class SOMAOrganism(nn.Module):
             if percept.attn_mask is not None and k_cells > 1
             else percept.attn_mask
         )
-        # Identity extrapolation (LoopViT): clamp step embedding to highest trained loop index
         step_cap = 0 if self.step_emb is None else max(0, min(self.step_emb.shape[0], c.max_train_loops) - 1)
+        need_cell_energy = k_cells > 1 and c.ffn_type == "hybrid_dam"
 
         if init_noise_std is None:
             init_noise_std = c.eq_noise_std if training else 0.0
@@ -339,32 +349,45 @@ class SOMAOrganism(nn.Module):
             live_after_lesion = torch.ones(k_cells, dtype=torch.bool, device=stream.device)
             live_after_lesion[list(ablate_cells)] = False
         lesion_step = max(0, total_loops // 2 - 1) if ablate_at_step is None else ablate_at_step
+        n_core = len(self.core_layers)
 
         def cortical_step(
             z: torch.Tensor, step_cue: Optional[torch.Tensor], live: Optional[torch.Tensor], *history: torch.Tensor
-        ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
             h = self.loop_norm(z + anchors if step_cue is None else z + anchors + step_cue)
             affinity = None
             if k_cells > 1:
                 h, affinity = self.engine.diffuse(
                     h, self.morphogen_dna, diff_gain, self.neighbor_idx, self.neighbor_mask, live
                 )
-            for layer, private in zip(self.core_layers, daughters):
-                h = layer(h, percept.cos, percept.sin, private, attn_mask_k, percept.doc_starts)
+            cell_energy: Optional[torch.Tensor] = None
+            for idx, (layer, private) in enumerate(zip(self.core_layers, daughters)):
+                want_e = need_cell_energy and (idx == n_core - 1)
+                h, e_layer = layer(
+                    h, percept.cos, percept.sin, private, attn_mask_k, percept.doc_starts, tok_valid,
+                    return_energy=want_e,
+                )
+                if want_e:
+                    cell_energy = e_layer
+            # Iterative Episodic Epanechnikov LSR2 readout inside every loop (0.0 outside ball!)
+            if self.memory.episodic is not None and self.ep_loop_gate is not None and percept.ep_bank is not None:
+                ep_delta, _ = self.memory.episodic.read_lsr2(h, percept.ep_bank, percept.ep_read_mask)
+                h = h + torch.tanh(self.ep_loop_gate).to(dtype) * ep_delta
             if self.ctm is not None:
                 h = h + self.ctm.temporal_filter(history)
             z_next = self.loop_norm(h)
             if live is not None:
                 z_next = z_next * live[None, :, None, None].to(dtype)
-            return z_next, affinity
+            return z_next, affinity, cell_energy
 
-        def read_out(s: CellStreams, live: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+        def read_out(
+            s: CellStreams, live: Optional[torch.Tensor], cell_energy: Optional[torch.Tensor]
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
             y = s.y
             if self.ctm is not None:
                 y = self.ctm.readout(y, s.sync_num, s.sync_den, sync_gain)
-            return self.engine.consensus(y, self.morphogen_dna, self.alive_bias, forced_cell, live)
+            return self.engine.consensus(y, self.morphogen_dna, self.alive_bias, forced_cell, live, cell_energy)
 
-        # Truncated BPTT when `bptt_loops < total_loops`
         truncate = training and torch.is_grad_enabled() and 0 < c.bptt_loops < total_loops
         grad_start = total_loops - c.bptt_loops if truncate else 0
         use_ckpt = training and torch.is_grad_enabled() and c.grad_checkpoint and k_cells > 1
@@ -392,6 +415,7 @@ class SOMAOrganism(nn.Module):
         readouts: List[torch.Tensor] = []
         raw_trace: List[Tuple[int, torch.Tensor, torch.Tensor]] = []
         affinity: Optional[torch.Tensor] = None
+        cell_energy: Optional[torch.Tensor] = None
         mid_residual: Optional[torch.Tensor] = None
         mid_readout: Optional[torch.Tensor] = None
         cached_logits: Optional[torch.Tensor] = None
@@ -406,12 +430,12 @@ class SOMAOrganism(nn.Module):
 
             with torch.set_grad_enabled(torch.is_grad_enabled() and step >= grad_start):
                 if use_ckpt and step >= grad_start:
-                    z_new, affinity = checkpoint(
+                    z_new, affinity, cell_energy = checkpoint(
                         cortical_step, s.z, step_cue, live, *s.history, use_reentrant=False
                     )
                 else:
-                    z_new, affinity = cortical_step(s.z, step_cue, live, *s.history)
-                residual = (z_new - s.z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()  # (B, K, T)
+                    z_new, affinity, cell_energy = cortical_step(s.z, step_cue, live, *s.history)
+                residual = (z_new - s.z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
 
                 if tol > 0.0 and step >= 3:
                     move = (residual >= tol).unsqueeze(-1)
@@ -429,12 +453,11 @@ class SOMAOrganism(nn.Module):
                     s.history = (*s.history[1:], s.z)
                     s.sync_num, s.sync_den = self.ctm.update(s.z, s.sync_num, s.sync_den)
 
-            # LoopViT-style strictly causal per-token entropy crystallization exit (inference only)
             ent_converged = False
             if ent_tol > 0.0:
                 token_depth = token_depth + active_tokens.float()
                 if step >= min_ent_step and not last:
-                    y_step, alive_step = read_out(s, live)
+                    y_step, alive_step = read_out(s, live, cell_energy)
                     step_logits = self._decode(y_step, percept)
                     log_p = F.log_softmax(step_logits.float(), dim=-1)
                     ent = -(log_p.exp() * log_p).sum(dim=-1)
@@ -448,7 +471,7 @@ class SOMAOrganism(nn.Module):
             last = last or converged
 
             if step >= grad_start and (last or read_every_loop or (need_mid and step == mid_step)):
-                y_out, alive = read_out(s, live)
+                y_out, alive = read_out(s, live, cell_energy)
                 if use_ouro or record_trace:
                     exit_p = torch.sigmoid(self.exit_head(y_out).float()).squeeze(-1).clamp(1e-4, 1.0 - 1e-4)
                     p = survival if last else survival * exit_p
@@ -533,7 +556,6 @@ class SOMAOrganism(nn.Module):
         use_ouro: bool,
         pad_id: int,
     ) -> None:
-        """Compute final-loop CE, optional Ouro multi-depth CE, and eval-only mid-depth CE."""
         targets = target_ids.masked_fill(target_ids == pad_id, -100)
         n_targets = (targets != -100).sum().clamp(min=1)
 

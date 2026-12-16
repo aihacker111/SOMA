@@ -1,4 +1,4 @@
-"""Does each component earn its parameters? Short identical runs measuring LM, beyond-window memory, and reasoning."""
+"""Ablation suite for SOMA v5.2: LM, cross-window, beyond-window, reasoning (ID/OOD), and Proactive Interference."""
 
 from __future__ import annotations
 
@@ -25,16 +25,15 @@ from .baseline import TransformerBaseline
 Model = Union[SOMAOrganism, TransformerBaseline]
 
 VARIANTS: Dict[str, Dict[str, Any]] = {
-    "full": {},
+    "full": {},                                                       # SOMA v5.2: Selective + Hybrid LSE/LSR2 + Episodic
+    "no_selective": {"use_selective_attn": False},                    # ablate Selective Attention
+    "lse_only": {"dam_mode": "lse"},                                  # ablate Epanechnikov LSR2 (pure LSE)
+    "lsr_only": {"dam_mode": "lsr"},                                  # pure Epanechnikov LSR2
+    "no_episodic": {"use_episodic": False},                           # ablate Episodic LSR2 bank
+    "swiglu_v51": {"ffn_type": "swiglu", "use_selective_attn": False, "use_episodic": False},  # SOMA v5.1 ref
+    "swiglu_sel": {"ffn_type": "swiglu", "use_selective_attn": True}, # SwiGLU + Selective + Episodic
     "single_loop": {"default_loops": 1, "min_train_loops": 1, "max_train_loops": 1},
-    "no_step_emb": {"use_step_emb": False},
-    "no_fast_weights": {"use_fast_weights": False},
-    "no_mem_conv": {"use_mem_conv": False},
-    "no_memory": {"use_fast_weights": False, "use_slots": False},
-    "with_slots": {"use_slots": True},
-    "with_relational": {"use_relational": True},
-    "with_ouro": {"ouro_weight": 0.40, "eq_loss_weight": 0.05, "exit_ent_weight": 0.02},
-    "with_ctm": {"use_ctm": True},
+    "no_memory": {"use_fast_weights": False, "use_episodic": False, "use_slots": False},
 }
 BASELINE = "transformer"
 
@@ -43,8 +42,7 @@ def build_variant(name: str, cfg: SOMAConfig) -> Model:
     if name == BASELINE:
         return TransformerBaseline.matching(cfg, SOMAOrganism(cfg).count_parameters())
     overrides = dict(VARIANTS[name])
-    # Additive probes (`with_*`) intentionally add modules above the tuned 5M cap; `full` still enforces param_cap
-    if name.startswith("with_"):
+    if name in ("swiglu_v51", "swiglu_sel"):
         overrides["param_cap"] = 0
     return SOMAOrganism(replace(cfg, **overrides))
 
@@ -62,10 +60,9 @@ def _compile_model(model: Model) -> None:
 
 
 def _loss(model: Model, batch, loops: Optional[int] = None):
-    """Return `(training objective, next-token loss)`."""
     if isinstance(model, TransformerBaseline):
         inputs, targets = batch.inputs, batch.targets
-        if batch.context is not None:  # fits inside max_seq_len when seq_len=256: transformer attends directly
+        if batch.context is not None:
             inputs = torch.cat([batch.context, inputs], dim=1)
             targets = torch.cat([torch.full_like(batch.context, -100), targets], dim=1)
         loss = model(inputs, targets, use_doc_mask=True).final_lm_loss
@@ -95,12 +92,6 @@ def _evaluate(model: Model, loader: PretrainLoader, runtime: RuntimeDevice, with
 def _evaluate_beyond_window(
     model: Model, loader: PretrainLoader, runtime: RuntimeDevice, batches: int, n_ctx_windows: int = 3
 ) -> Optional[float]:
-    """4x window span (`n_ctx_windows` prior windows + target window).
-
-    SOMA streams all prior windows into its O(1) `SOMAState` (attention window stays `seq_len`).
-    The plain transformer is capped at `seq_len` (or `max_seq_len` when `max_seq_len <= seq_len` is exceeded),
-    measuring genuine beyond-window memory retention rather than quadratic KV attention.
-    """
     seq_len = loader.seq_len
     total_len = (n_ctx_windows + 1) * seq_len
     if loader.num_tokens <= total_len + 2:
@@ -114,7 +105,6 @@ def _evaluate_beyond_window(
         x_all, y_all = span[:, :-1], span[:, 1:]
         with autocast_context(runtime):
             if isinstance(model, TransformerBaseline):
-                # Enforce the exact same fixed attention window (`seq_len`) on the final chunk
                 loss = model(x_all[:, -seq_len:], y_all[:, -seq_len:], use_doc_mask=True).final_lm_loss
             else:
                 state = None
@@ -139,17 +129,25 @@ def _evaluate_reasoning(
     loops: Optional[int] = None,
     num_tasks: int = 96,
     seed: int = 999,
+    proactive_interference: bool = False,
 ) -> Optional[float]:
-    """Cross-entropy on full reasoning trace + answer given only context + question (exact pretrain format)."""
+    """Full-trace CE on multi-step tasks; with `proactive_interference=True`, prepends a stale overwriting turn."""
     rng = random.Random(seed)
     rows_x: List[List[int]] = []
     rows_y: List[List[int]] = []
     attempts = 0
     while len(rows_x) < num_tasks and attempts < num_tasks * 4:
         attempts += 1
-        task = generate_verifiable_task(rng, min_depth=depth[0], max_depth=depth[1], categories=REASONING_CATEGORIES)
-        prefix_lines = [task.context, f"Question: {task.question}"]
-        prefix = "\n".join(line for line in prefix_lines if line) + "\n"
+        cats = ("var_track", "arithmetic") if proactive_interference else REASONING_CATEGORIES
+        task = generate_verifiable_task(rng, min_depth=depth[0], max_depth=depth[1], categories=cats)
+        prefix_lines = []
+        if proactive_interference:
+            stale = generate_verifiable_task(rng, category=task.category, min_depth=depth[0], max_depth=depth[1])
+            prefix_lines.append(f"Question: {stale.question}\n{stale.reference_trace}\nAnswer: {stale.answer}")
+        if task.context:
+            prefix_lines.append(task.context)
+        prefix_lines.append(f"Question: {task.question}")
+        prefix = "\n".join(prefix_lines) + "\n"
         solution = f"{task.reference_trace}\nAnswer: {task.answer}"
         p_ids = [tokenizer.BOS_ID, *tokenizer.encode_raw(prefix)]
         a_ids = [*tokenizer.encode_raw(solution), tokenizer.EOS_ID]
@@ -180,7 +178,6 @@ def train_variant(
     name: str, cfg: SOMAConfig, data_dir: Path, runtime: RuntimeDevice, steps: int, batch_size: int, seq_len: int,
     lr: float, carry_prob: float, seed: int, eval_batches: int = 16, use_compile: bool = False,
 ) -> Dict[str, Any]:
-    """Train one variant. The batch sequence depends only on `seed`, so every variant sees the same text."""
     if use_compile and runtime.mode == "cuda":
         torch._dynamo.reset()
     set_seed(seed)
@@ -196,7 +193,6 @@ def train_variant(
     data_rng, loop_rng = random.Random(seed), random.Random(seed + 1)
     bar = LiveProgressBar(name, total=steps)
 
-    # Warm up 1-2 steps outside timer when compiling so `seconds_per_step` measures steady-state speed
     start = time.perf_counter()
     measured_steps = 0
     model.train()
@@ -225,7 +221,12 @@ def train_variant(
     bar.close()
 
     val_lm = _evaluate(model, val, runtime, False, eval_batches)
-    reads_context = isinstance(model, TransformerBaseline) or model.cfg.use_fast_weights or model.cfg.use_slots
+    reads_context = (
+        isinstance(model, TransformerBaseline)
+        or model.cfg.use_fast_weights
+        or model.cfg.use_episodic
+        or model.cfg.use_slots
+    )
     val_ctx = _evaluate(model, val, runtime, True, eval_batches) if reads_context else None
     val_beyond = _evaluate_beyond_window(model, val, runtime, eval_batches) if reads_context else None
     eval_len = min(seq_len, cfg.max_seq_len)
@@ -233,6 +234,9 @@ def train_variant(
     ood_loops = None if isinstance(model, TransformerBaseline) else max(model.cfg.default_loops, model.cfg.default_loops * 2)
     reason_id = _evaluate_reasoning(model, tokenizer, runtime, (2, 4), eval_len, loops=id_loops, seed=999)
     reason_ood = _evaluate_reasoning(model, tokenizer, runtime, (5, 7), eval_len, loops=ood_loops, seed=1001)
+    val_pi = _evaluate_reasoning(
+        model, tokenizer, runtime, (2, 4), eval_len, loops=id_loops, seed=1003, proactive_interference=True
+    )
 
     return {
         "variant": name,
@@ -243,6 +247,7 @@ def train_variant(
         "val_lm_beyond": None if val_beyond is None else round(val_beyond, 4),
         "val_reason_id": None if reason_id is None else round(reason_id, 4),
         "val_reason_ood": None if reason_ood is None else round(reason_ood, 4),
+        "val_pi": None if val_pi is None else round(val_pi, 4),
         "seconds_per_step": round(seconds, 3),
     }
 
@@ -265,11 +270,11 @@ def run_ablation(
             rows.append(row)
             fmt = lambda v: "-" if v is None else f"{v:.4f}"
             print(
-                f"  {name:16s} seed={seed} | {row['params']:>9,} params | "
+                f"  {name:14s} seed={seed} | {row['params']:>9,} params | "
                 f"val={row['val_lm']:.4f} | ctx={fmt(row['val_lm_context']):>6s} | "
                 f"beyond={fmt(row['val_lm_beyond']):>6s} | "
                 f"reason(ID/OOD)={fmt(row['val_reason_id']):>6s}/{fmt(row['val_reason_ood']):>6s} | "
-                f"{row['seconds_per_step']:.3f} s/step",
+                f"PI={fmt(row['val_pi']):>6s} | {row['seconds_per_step']:.3f} s/st",
                 flush=True,
             )
             if out_path is not None:

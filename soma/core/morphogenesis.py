@@ -1,8 +1,4 @@
-"""Structural growth: mitosis (`K -> K+1`) and apoptosis/rebirth of daughter cells.
-
-Cells are stored as slices of stacked tensors. `CellGenes` gathers every slice that belongs to one cell, so
-birth, rebirth and tournament selection all read and write a cell through the same list of fields.
-"""
+"""Structural growth: mitosis (`K -> K+1`) and apoptosis/rebirth of DenseAM specialist daughter cells."""
 
 from __future__ import annotations
 
@@ -19,12 +15,12 @@ from .organism import SOMAOrganism
 
 ParamRemap = List[Tuple[nn.Parameter, nn.Parameter]]
 
-# Stacked over all cells / over daughters only (mother excluded)
 GENOME_TENSORS = ("morphogen_dna", "epigenetic_genes", "alive_bias")
 DAUGHTER_TENSORS = (
-    "d_q_down", "d_q_up", "d_v_down", "d_v_up", "d_niche_w1", "d_niche_w3", "d_niche_w2", "d_persona",
+    "d_q_down", "d_q_up", "d_v_down", "d_v_up",
+    "d_niche_xi", "d_niche_gate", "d_niche_beta", "d_persona",
 )
-_INPUT_SIDE = ("d_q_down", "d_v_down", "d_niche_w1", "d_niche_w3")
+_INPUT_SIDE = ("d_q_down", "d_v_down")
 
 
 @dataclass
@@ -36,9 +32,9 @@ class CellGenes:
     d_q_up: torch.Tensor
     d_v_down: torch.Tensor
     d_v_up: torch.Tensor
-    d_niche_w1: torch.Tensor
-    d_niche_w3: torch.Tensor
-    d_niche_w2: torch.Tensor
+    d_niche_xi: torch.Tensor
+    d_niche_gate: torch.Tensor
+    d_niche_beta: torch.Tensor
     d_persona: torch.Tensor
 
 
@@ -48,7 +44,6 @@ def _slice_index(name: str, cell: int) -> int:
 
 @torch.no_grad()
 def read_cell(model: SOMAOrganism, cell: int) -> CellGenes:
-    """Copy one daughter cell out of the organism."""
     return CellGenes(
         **{f.name: getattr(model, f.name)[_slice_index(f.name, cell)].detach().clone() for f in fields(CellGenes)}
     )
@@ -68,15 +63,12 @@ def _noise(gen: torch.Generator, like: torch.Tensor, std: float) -> torch.Tensor
 def make_child(
     model: SOMAOrganism, parent: int, mutation_std: float, seed: int, output_scale: float = 1.0
 ) -> CellGenes:
-    """Genes of a child of `parent`.
-
-    A child of the mother starts with zero output projections, so it behaves exactly like her. A child of a
-    daughter inherits her weights, mutated on the input side only. `mutation_std == 0` gives an exact clone.
-    """
+    """Genes of a child of `parent` preserving exact newborn invariance when budding from Mother."""
     gen = torch.Generator().manual_seed(seed)
     dna = model.morphogen_dna[parent].detach().clone()
     genes = model.epigenetic_genes[parent].detach().clone()
     bias = model.alive_bias[parent].detach().clone()
+    d = model.d_model
 
     if parent > 0:
         private = {name: getattr(model, name)[parent - 1].detach().clone() for name in DAUGHTER_TENSORS}
@@ -84,14 +76,26 @@ def make_child(
             dna = F.normalize(dna + _noise(gen, dna, 4.0 * mutation_std), dim=-1) * 0.5
             for name in _INPUT_SIDE:
                 private[name] += _noise(gen, private[name], mutation_std)
-        for name in ("d_q_up", "d_v_up", "d_niche_w2"):
+            # Mutate prototypes and keep unit-RMS scale
+            xi_mut = private["d_niche_xi"] + _noise(gen, private["d_niche_xi"], 2.0 * mutation_std)
+            private["d_niche_xi"] = F.normalize(xi_mut, dim=-1) * math.sqrt(d)
+            private["d_niche_beta"] = private["d_niche_beta"] + _noise(gen, private["d_niche_beta"], mutation_std)
+        for name in ("d_q_up", "d_v_up", "d_niche_gate"):
             private[name] *= output_scale
     else:
-        init_std = 0.04 / math.sqrt(model.d_model)
+        init_std = 0.04 / math.sqrt(d)
+        inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
         private = {}
         for name in DAUGHTER_TENSORS:
             blank = getattr(model, name).new_zeros(getattr(model, name).shape[1:])
-            private[name] = _noise(gen, blank, init_std) if name in _INPUT_SIDE else blank
+            if name in _INPUT_SIDE:
+                private[name] = _noise(gen, blank, init_std)
+            elif name == "d_niche_xi":
+                private[name] = F.normalize(_noise(gen, blank, 1.0), dim=-1) * math.sqrt(d)
+            elif name == "d_niche_beta":
+                private[name] = torch.tensor([inv_sp(4.0), inv_sp(1.15)]).to(blank)
+            else:
+                private[name] = blank  # d_q_up, d_v_up, d_niche_gate, d_persona == 0 -> exact mother clone!
         if mutation_std > 0.0:
             dna = F.normalize(_noise(gen, dna, 1.0), dim=-1) * 0.5
     if mutation_std > 0.0:
@@ -107,10 +111,6 @@ def bud_cell(
     mutation_std: float = 0.02,
     seed: Optional[int] = None,
 ) -> Tuple[int, ParamRemap]:
-    """Grow one cell. Returns `(new_cell_id, [(old_param, new_param), ...])` for optimizer state transfer.
-
-    Parent and child split the parent's vote (`bias - ln 2` each), which leaves every sibling's share unchanged.
-    """
     k = model.num_cells
     if k >= model.cfg.max_cells:
         raise RuntimeError(f"The organism already has max_cells={model.cfg.max_cells} cells.")
@@ -150,7 +150,6 @@ def bud_cell(
 def rebirth_cell(
     model: SOMAOrganism, victim: int, donor: int = 0, mutation_std: float = 0.04, seed: Optional[int] = None
 ) -> None:
-    """Replace a starved daughter with a mutated child of `donor`, at half the donor's output strength."""
     if not 1 <= victim < model.num_cells:
         raise ValueError(f"Only daughters 1..{model.num_cells - 1} can be reborn, got {victim}.")
     if donor == victim:

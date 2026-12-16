@@ -1,7 +1,8 @@
-"""Shared tensor primitives: RMSNorm, rotary positions, causal masks, causal short conv and GQA."""
+"""Shared tensor primitives: RMSNorm, RoPE, causal masks, causal short conv, GQA and Selective Attention."""
 
 from __future__ import annotations
 
+import math
 from typing import Optional, Tuple
 
 import torch
@@ -98,3 +99,58 @@ def causal_attention(
         k = k.repeat_interleave(repeat, dim=1)
         v = v.repeat_interleave(repeat, dim=1)
     return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=attn_mask is None)
+
+
+def selective_causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: Optional[torch.Tensor] = None,
+    doc_starts: Optional[torch.Tensor] = None,
+    tok_valid: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Selective Attention (Leviathan et al., ICLR 2025, arXiv:2410.02703) with +0 extra parameters.
+
+    Head 0 produces strictly causal per-key suppression scores S = ReLU(L_0) (never suppressing self,
+    position 0 / `<BOS>` sinks, future tokens, or across packed document boundaries). Cumulative suppression
+    F_{i,j} = sum_{k <= i} S_{k,j} is subtracted from all heads' attention logits via fused SDPA.
+    """
+    n_batch, n_heads, seq_len, head_dim = q.shape
+    scale = 1.0 / math.sqrt(head_dim)
+
+    # Head 0 pre-softmax logits only: (N, 1, T, T) — 8x lighter than materializing all heads
+    l0 = (q[:, :1].float() @ k[:, :1].float().transpose(-1, -2)) * scale
+
+    tril = torch.ones((seq_len, seq_len), device=q.device, dtype=torch.bool).tril()
+    col_gt0 = torch.arange(seq_len, device=q.device) > 0
+    strict_causal = tril.tril(-1) & col_gt0.unsqueeze(0)  # j < i and j > 0 (never self or pos 0)
+
+    if attn_mask is not None:
+        base_causal = attn_mask
+        valid_sel = strict_causal[None, None] & attn_mask
+    else:
+        base_causal = tril[None, None]
+        valid_sel = strict_causal[None, None].expand(n_batch, 1, seq_len, seq_len)
+
+    if doc_starts is not None:
+        ds = doc_starts if doc_starts.shape[0] == n_batch else doc_starts.repeat_interleave(
+            n_batch // doc_starts.shape[0], dim=0
+        )
+        valid_sel = valid_sel & (~ds[:, None, None, :])  # never suppress any packed <BOS> sink
+
+    if tok_valid is not None:
+        tv = tok_valid if tok_valid.shape[0] == n_batch else tok_valid.repeat_interleave(
+            n_batch // tok_valid.shape[0], dim=0
+        )
+        valid_sel = valid_sel & (tv[:, None, :, None] > 0.5)  # padding queries never suppress keys
+
+    s_mat = F.relu(l0).masked_fill(~valid_sel, 0.0)
+    f_mat = s_mat.cumsum(dim=-2).clamp(max=60.0)  # strictly causal cumulative suppression
+
+    bias = (-f_mat).masked_fill(~base_causal, -1e9).to(q.dtype)
+
+    repeat = n_heads // k.shape[1]
+    if repeat > 1:
+        k = k.repeat_interleave(repeat, dim=1)
+        v = v.repeat_interleave(repeat, dim=1)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, is_causal=False)
