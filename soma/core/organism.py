@@ -1,4 +1,4 @@
-"""SOMA v5 organism: adapter -> prelude -> plastic memory -> recurrent multicellular cortex -> coda -> adapter."""
+"""SOMA v5.1 organism: adapter -> prelude -> multi-scale plastic memory -> looped multicellular cortex -> coda."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class Percept(NamedTuple):
 
 @dataclass
 class CellStreams:
-    """Recurrent state of all cells: latent `z`, hypothesis `y`, recent `z` history and pair synchrony."""
+    """Recurrent state of all cells: latent `z`, readout `y`, recent `z` history and pair synchrony."""
 
     z: torch.Tensor
     y: torch.Tensor
@@ -55,7 +55,7 @@ class CellStreams:
 
 
 class SOMAOrganism(nn.Module):
-    """One stem cell that grows into `max_cells` differentiated cells sharing the same mother weights."""
+    """One stem cell that grows into `max_cells` differentiated cells sharing the same looped mother core."""
 
     def __init__(self, cfg: Optional[SOMAConfig] = None, adapter: Optional[BaseModalityAdapter] = None) -> None:
         super().__init__()
@@ -67,23 +67,23 @@ class SOMAOrganism(nn.Module):
         self.adapter = adapter or LanguageAdapter(c.vocab_size, d)
         self.prelude = ShellBlock(d, c.n_heads, c.n_kv_heads, c.prelude_mlp)
         self.memory = PlasticWorkingMemory(
-            d, c.mem_heads, c.mem_slots, c.mem_slot_dim, c.mem_chunk_size, c.use_fast_weights, c.use_slots
+            d, c.mem_heads, c.mem_slots, c.mem_slot_dim, c.mem_chunk_size,
+            c.use_fast_weights, c.use_slots, c.mem_min_halflife, c.mem_max_halflife, c.use_mem_conv,
         )
         self.coda = ShellBlock(d, c.n_heads, c.n_kv_heads, c.coda_mlp)
 
-        # Mother DNA: recurrent layers, input anchoring, hypothesis refinement and exit gate
+        # Mother DNA: looped cortical layers, step embeddings (LoopViT identity extrapolation), input anchor
         self.core_layers = nn.ModuleList(
             RelationalCorticalLayer(d, c.n_heads, c.n_kv_heads, c.core_mlp, c.rel_heads, c.use_relational)
             for _ in range(c.core_layers)
         )
         self.ctm = CTMSynchronization(d, c.ctm_history, c.ctm_sync_pairs) if c.use_ctm else None
+        self.step_emb = (
+            nn.Parameter(torch.randn(max(1, c.max_step_emb), d) * 0.01) if c.use_step_emb else None
+        )
         self.loop_norm = RMSNorm(d)
-        self.input_inject = nn.Linear(d, d, bias=False)
         self.inject_norm = RMSNorm(d)
         self.anchor_gate = nn.Parameter(torch.full((d,), -0.8))
-        self.hyp_proj = nn.Linear(d, d, bias=False)
-        self.hyp_norm = RMSNorm(d)
-        self.hyp_gate = nn.Parameter(torch.zeros(d))
         self.out_gate = nn.Parameter(torch.ones(d))
         self.exit_head = nn.Linear(d, 1)
         nn.init.zeros_(self.exit_head.weight)
@@ -91,6 +91,7 @@ class SOMAOrganism(nn.Module):
 
         self.engine = CorticalEngine(d, c.morph_dim)
         self.mother_persona = nn.Parameter(torch.zeros(d))
+        self._rope_cache: Optional[Tuple[int, torch.device, torch.dtype, torch.Tensor, torch.Tensor]] = None
 
         self._init_population(max(1, min(c.init_cells, c.max_cells)))
 
@@ -202,6 +203,15 @@ class SOMAOrganism(nn.Module):
 
     # ------------------------------------------------------------------ perception and memory
 
+    def _get_rope(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        cache = self._rope_cache
+        if cache is None or cache[0] < seq_len or cache[1] != device or cache[2] != dtype:
+            size = max(seq_len, self.cfg.max_seq_len)
+            cos, sin = build_rope_cache(size, self.head_dim, device, dtype, base=self.cfg.rope_base)
+            self._rope_cache = (size, device, dtype, cos, sin)
+            return cos[:, :, :seq_len], sin[:, :, :seq_len]
+        return cache[3][:, :, :seq_len], cache[4][:, :, :seq_len]
+
     def perceive(
         self,
         input_ids: torch.Tensor,
@@ -216,7 +226,7 @@ class SOMAOrganism(nn.Module):
         tok_valid = (input_ids != pad_id).float()
 
         x = self.adapter.encode(input_ids)
-        cos, sin = build_rope_cache(x.shape[1], self.head_dim, x.device, x.dtype, base=self.cfg.rope_base)
+        cos, sin = self._get_rope(x.shape[1], x.device, x.dtype)
         x = self.prelude(x, cos, sin, attn_mask=attn_mask)
         memory = self.memory(x, mem_state, tok_valid, doc_starts)
         return Percept(memory.hidden, memory, cos, sin, attn_mask, doc_starts, tok_valid)
@@ -229,17 +239,15 @@ class SOMAOrganism(nn.Module):
         pad_id: int = 0,
         bos_id: int = 1,
     ) -> SOMAState:
-        """Absorb tokens into memory without running the cortex.
-
-        This is how context that no longer fits the attention window is kept. Training uses the same call,
-        with gradients, so the model learns to write what it will need later.
-        """
+        """Absorb tokens into memory without running the cortex."""
         return self.perceive(input_ids, mem_state, use_doc_mask, pad_id, bos_id).memory.state
 
     # ------------------------------------------------------------------ recurrent cortex
 
     def _cell_inputs(self, stream: torch.Tensor) -> torch.Tensor:
         mother = stream + self.mother_persona.to(stream.dtype)
+        if self.num_cells == 1:
+            return mother.unsqueeze(1)
         daughters = mother.unsqueeze(1) + self.d_persona.to(stream.dtype)[None, :, None, :]
         return torch.cat([mother.unsqueeze(1), daughters], dim=1)
 
@@ -251,13 +259,13 @@ class SOMAOrganism(nn.Module):
     ) -> CellStreams:
         base = self.loop_norm(x_cells)
         if init_streams is None:
-            z = y = base
+            z = base
             noise_mask: Union[float, torch.Tensor] = 1.0
         else:
-            z, y = (s.to(base) for s in init_streams)
+            z = init_streams[0].to(base)
             if z.shape != base.shape:
                 raise ValueError(f"init_streams shape {tuple(z.shape)} does not match {tuple(base.shape)}.")
-            noise_mask = (z.abs().sum(dim=-1, keepdim=True) > 1e-6).to(z.dtype)  # lesioned sites stay silent
+            noise_mask = (z.abs().sum(dim=-1, keepdim=True) > 1e-6).to(z.dtype)
 
         if isinstance(noise_std, torch.Tensor):
             z = self.loop_norm(z + torch.randn_like(z) * noise_std.to(z).view(-1, 1, 1, 1) * noise_mask) * noise_mask
@@ -265,9 +273,9 @@ class SOMAOrganism(nn.Module):
             z = self.loop_norm(z + torch.randn_like(z) * noise_std * noise_mask) * noise_mask
 
         if self.ctm is None:
-            return CellStreams(z, y)
+            return CellStreams(z, z)
         num, den = self.ctm.init_sync(z)
-        return CellStreams(z, y, (z,) * self.ctm.history_len, num, den)
+        return CellStreams(z, z, (z,) * self.ctm.history_len, num, den)
 
     def _knock_out_daughters(self, s: CellStreams) -> CellStreams:
         """Silence one random daughter in a random subset of samples (self-healing pressure)."""
@@ -276,7 +284,8 @@ class SOMAOrganism(nn.Module):
         victim = torch.randint(1, k_cells, (bsz,), device=s.z.device)
         keep = ~(F.one_hot(victim, k_cells).bool() & hit[:, None])
         keep_f = keep[:, :, None, None].to(s.z.dtype)
-        return CellStreams(s.z * keep_f, s.y * keep_f, s.history, s.sync_num, s.sync_den)
+        z = s.z * keep_f
+        return CellStreams(z, z, s.history, s.sync_num, s.sync_den)
 
     def forward(
         self,
@@ -296,11 +305,7 @@ class SOMAOrganism(nn.Module):
         pad_id: int = 0,
         bos_id: int = 1,
     ) -> SOMAOutput:
-        """Run the organism on one window.
-
-        `mem_state` must describe what came *before* this window: tokens inside the window are written to
-        memory by this very call. `init_noise_std` may be a `(B,)` tensor for breadth search.
-        """
+        """Run the organism on one window."""
         c = self.cfg
         k_cells = self.num_cells
         total_loops = max(1, int(loops or c.default_loops))
@@ -313,11 +318,17 @@ class SOMAOrganism(nn.Module):
         dtype = stream.dtype
 
         x_cells = self._cell_inputs(stream)
-        anchors = torch.sigmoid(self.anchor_gate).to(dtype) * self.inject_norm(self.input_inject(x_cells))
+        anchors = torch.sigmoid(self.anchor_gate).to(dtype) * self.inject_norm(x_cells)
         gains = F.softplus(self.epigenetic_genes + _SOFTPLUS_ONE).to(dtype)
         diff_gain, sync_gain = gains[None, :, 2, None, None], gains[None, :, 3, None, None]
         daughters = self._daughter_weights(gains)
-        hyp_gate = torch.sigmoid(self.hyp_gate).to(dtype)
+        attn_mask_k = (
+            percept.attn_mask.repeat_interleave(k_cells, dim=0)
+            if percept.attn_mask is not None and k_cells > 1
+            else percept.attn_mask
+        )
+        # Identity extrapolation (LoopViT): clamp step embedding to highest trained loop index
+        step_cap = 0 if self.step_emb is None else max(0, min(self.step_emb.shape[0], c.max_train_loops) - 1)
 
         if init_noise_std is None:
             init_noise_std = c.eq_noise_std if training else 0.0
@@ -330,24 +341,22 @@ class SOMAOrganism(nn.Module):
         lesion_step = max(0, total_loops // 2 - 1) if ablate_at_step is None else ablate_at_step
 
         def cortical_step(
-            z: torch.Tensor, y: torch.Tensor, live: Optional[torch.Tensor], *history: torch.Tensor
-        ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-            h = self.loop_norm(z + anchors)
+            z: torch.Tensor, step_cue: Optional[torch.Tensor], live: Optional[torch.Tensor], *history: torch.Tensor
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            h = self.loop_norm(z + anchors if step_cue is None else z + anchors + step_cue)
             affinity = None
             if k_cells > 1:
                 h, affinity = self.engine.diffuse(
                     h, self.morphogen_dna, diff_gain, self.neighbor_idx, self.neighbor_mask, live
                 )
             for layer, private in zip(self.core_layers, daughters):
-                h = layer(h, percept.cos, percept.sin, private, percept.attn_mask, percept.doc_starts)
+                h = layer(h, percept.cos, percept.sin, private, attn_mask_k, percept.doc_starts)
             if self.ctm is not None:
                 h = h + self.ctm.temporal_filter(history)
-            z_next = self.loop_norm(h)  # `h` already contains `z`; damping the step again would undo the loop
-            y_next = self.hyp_norm(y + hyp_gate * self.hyp_proj(z_next))
+            z_next = self.loop_norm(h)
             if live is not None:
-                keep = live[None, :, None, None].to(dtype)
-                z_next, y_next = z_next * keep, y_next * keep
-            return z_next, y_next, affinity
+                z_next = z_next * live[None, :, None, None].to(dtype)
+            return z_next, affinity
 
         def read_out(s: CellStreams, live: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
             y = s.y
@@ -355,7 +364,7 @@ class SOMAOrganism(nn.Module):
                 y = self.ctm.readout(y, s.sync_num, s.sync_den, sync_gain)
             return self.engine.consensus(y, self.morphogen_dna, self.alive_bias, forced_cell, live)
 
-        # Truncated BPTT: early loops only move the state, the last `bptt_loops` carry gradients.
+        # Truncated BPTT when `bptt_loops < total_loops`
         truncate = training and torch.is_grad_enabled() and 0 < c.bptt_loops < total_loops
         grad_start = total_loops - c.bptt_loops if truncate else 0
         use_ckpt = training and torch.is_grad_enabled() and c.grad_checkpoint and k_cells > 1
@@ -366,58 +375,89 @@ class SOMAOrganism(nn.Module):
         mid_step = grad_start + max(0, (total_loops - grad_start) // 2 - 1)
         fire_p = c.async_fire_prob if training else 1.0
         tol = 0.0 if training else 0.5 * c.early_exit_tol
-        read_every_loop = training or target_ids is not None or record_trace
+        ent_tol = 0.0 if training else c.entropy_exit_tol
+        min_ent_step = max(0, c.min_train_loops - 1)
+
+        use_ouro = c.ouro_weight > 0.0 and total_loops > 1
+        need_mid = (not training and target_ids is not None and total_loops > 1) or c.eq_loss_weight > 0.0
+        read_every_loop = use_ouro or record_trace
 
         survival = torch.ones_like(tok_valid)
         exp_depth = torch.zeros_like(tok_valid)
+        active_tokens = torch.ones(tok_valid.shape, dtype=torch.bool, device=stream.device)
+        token_depth = torch.zeros_like(tok_valid)
+        valid_bool = tok_valid > 0.5
+
         exit_probs: List[torch.Tensor] = []
         readouts: List[torch.Tensor] = []
         raw_trace: List[Tuple[int, torch.Tensor, torch.Tensor]] = []
         affinity: Optional[torch.Tensor] = None
         mid_residual: Optional[torch.Tensor] = None
         mid_readout: Optional[torch.Tensor] = None
+        cached_logits: Optional[torch.Tensor] = None
+        alive: Optional[torch.Tensor] = None
 
         for step in range(total_loops):
             if step == grad_start and truncate:
                 s = s.detach()
             live = live_after_lesion if step >= lesion_step else None
             last = step == total_loops - 1
+            step_cue = None if self.step_emb is None else self.step_emb[min(step, step_cap)].to(dtype)
 
             with torch.set_grad_enabled(torch.is_grad_enabled() and step >= grad_start):
                 if use_ckpt and step >= grad_start:
-                    z_new, y_new, affinity = checkpoint(
-                        cortical_step, s.z, s.y, live, *s.history, use_reentrant=False
+                    z_new, affinity = checkpoint(
+                        cortical_step, s.z, step_cue, live, *s.history, use_reentrant=False
                     )
                 else:
-                    z_new, y_new, affinity = cortical_step(s.z, s.y, live, *s.history)
+                    z_new, affinity = cortical_step(s.z, step_cue, live, *s.history)
                 residual = (z_new - s.z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()  # (B, K, T)
 
-                if tol > 0.0 and step >= 3:  # converged sites stop moving, which keeps causality intact
+                if tol > 0.0 and step >= 3:
                     move = (residual >= tol).unsqueeze(-1)
+                elif ent_tol > 0.0 and step > min_ent_step:
+                    move = active_tokens[:, None, :, None]
                 elif fire_p < 1.0 and not last:
                     move = torch.rand(residual.shape, device=residual.device).unsqueeze(-1) < fire_p
                 else:
                     move = None
                 z = z_new if move is None else torch.where(move, z_new, s.z)
-                y = y_new if move is None else torch.where(move, y_new, s.y)
-                s = CellStreams(z, y, s.history, s.sync_num, s.sync_den)
+                s = CellStreams(z, z, s.history, s.sync_num, s.sync_den)
                 if knockout and step == knockout_step:
                     s = self._knock_out_daughters(s)
                 if self.ctm is not None:
                     s.history = (*s.history[1:], s.z)
                     s.sync_num, s.sync_den = self.ctm.update(s.z, s.sync_num, s.sync_den)
 
-            converged = tol > 0.0 and step >= 3 and bool((residual < tol).all())
+            # LoopViT-style strictly causal per-token entropy crystallization exit (inference only)
+            ent_converged = False
+            if ent_tol > 0.0:
+                token_depth = token_depth + active_tokens.float()
+                if step >= min_ent_step and not last:
+                    y_step, alive_step = read_out(s, live)
+                    step_logits = self._decode(y_step, percept)
+                    log_p = F.log_softmax(step_logits.float(), dim=-1)
+                    ent = -(log_p.exp() * log_p).sum(dim=-1)
+                    active_tokens = active_tokens & (ent >= ent_tol)
+                    ent_converged = not bool((active_tokens & valid_bool).any())
+                    if ent_converged:
+                        cached_logits = step_logits
+                        alive = alive_step
+
+            converged = ent_converged or (tol > 0.0 and step >= 3 and bool((residual < tol).all()))
             last = last or converged
-            if step >= grad_start and (last or read_every_loop):
+
+            if step >= grad_start and (last or read_every_loop or (need_mid and step == mid_step)):
                 y_out, alive = read_out(s, live)
-                exit_p = torch.sigmoid(self.exit_head(y_out).float()).squeeze(-1).clamp(1e-4, 1.0 - 1e-4)
-                p = survival if last else survival * exit_p
-                survival = survival * (1.0 - exit_p)
-                exp_depth = exp_depth + p * float(step + 1)
-                exit_probs.append(p)
-                readouts.append(y_out)
-                if step == mid_step and not last:
+                if use_ouro or record_trace:
+                    exit_p = torch.sigmoid(self.exit_head(y_out).float()).squeeze(-1).clamp(1e-4, 1.0 - 1e-4)
+                    p = survival if last else survival * exit_p
+                    survival = survival * (1.0 - exit_p)
+                    exp_depth = exp_depth + p * float(step + 1)
+                    exit_probs.append(p)
+                if last or use_ouro:
+                    readouts.append(y_out)
+                if need_mid and step == mid_step and not last:
                     mid_residual, mid_readout = residual, y_out
             if record_trace:
                 mean_exit = exit_p.detach().mean() if step >= grad_start else residual.new_zeros(())
@@ -425,32 +465,50 @@ class SOMAOrganism(nn.Module):
             if last:
                 break
 
-        logits = self._decode(readouts[-1], percept)
+        logits = cached_logits if cached_logits is not None else self._decode(readouts[-1], percept)
         n_tok = tok_valid.sum(dim=-1).clamp(min=1.0)
         fp_per_sample = (((alive.detach().float() * residual.detach()).sum(dim=1)) * tok_valid).sum(dim=-1) / n_tok
         diff_loss, mutual_info = differentiation_loss(alive, s.y, tok_valid)
-        eff_loops = (exp_depth.detach() * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
-        if not read_every_loop:
-            eff_loops = eff_loops.new_tensor(float(step + 1))
+
+        if use_ouro:
+            eff_loops_t = (exp_depth.detach() * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
+            exit_ent = exit_entropy_loss(exit_probs, tok_valid)
+        elif ent_tol > 0.0:
+            eff_loops_t = (token_depth.detach() * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
+            exit_ent = tok_valid.new_zeros(())
+        else:
+            eff_loops_t = tok_valid.new_tensor(float(step + 1))
+            exit_ent = tok_valid.new_zeros(())
+
+        eq_loss = (
+            contraction_loss(residual, mid_residual, tok_valid)
+            if c.eq_loss_weight > 0.0
+            else tok_valid.new_zeros(())
+        )
+
         out = SOMAOutput(
             logits=logits,
             mem_state=percept.memory.state,
-            eq_loss=contraction_loss(residual, mid_residual, tok_valid),
+            eq_loss=eq_loss,
             diff_loss=diff_loss,
-            exit_ent_loss=exit_entropy_loss(exit_probs, tok_valid),
+            exit_ent_loss=exit_ent,
             fp_residual_per_sample=fp_per_sample,
             alive_weights=alive.detach(),
             synaptic_affinity=affinity,
             streams_out=(s.z.detach(), s.y.detach()) if return_streams else None,
+            _metric_tensors=(
+                fp_per_sample.mean(),
+                eff_loops_t,
+                mutual_info,
+                percept.memory.surprise_lr,
+                percept.memory.slot_write,
+            ),
         )
         if target_ids is not None:
-            self._attach_lm_losses(out, target_ids, percept, exit_probs, readouts, mid_readout, use_ckpt, pad_id)
+            self._attach_lm_losses(
+                out, target_ids, percept, exit_probs, readouts, mid_readout, use_ckpt, use_ouro, pad_id
+            )
 
-        # One device sync for every diagnostic, instead of one per number
-        scalars = torch.stack(
-            [fp_per_sample.mean(), eff_loops, mutual_info, percept.memory.surprise_lr, percept.memory.slot_write]
-        )
-        out.fp_residual, out.eff_loops, out.mi_xc, out.surprise_lr, out.slot_write = scalars.tolist()
         if raw_trace:
             values = torch.stack([torch.stack([r, e]) for _, r, e in raw_trace]).tolist()
             out.loop_trace = [
@@ -472,9 +530,10 @@ class SOMAOrganism(nn.Module):
         readouts: List[torch.Tensor],
         mid_readout: Optional[torch.Tensor],
         use_ckpt: bool,
+        use_ouro: bool,
         pad_id: int,
     ) -> None:
-        """Ouro objective: 60% loss at the final loop + 40% expected loss under the exit distribution."""
+        """Compute final-loop CE, optional Ouro multi-depth CE, and eval-only mid-depth CE."""
         targets = target_ids.masked_fill(target_ids == pad_id, -100)
         n_targets = (targets != -100).sum().clamp(min=1)
 
@@ -483,11 +542,12 @@ class SOMAOrganism(nn.Module):
 
         ce_final = token_cross_entropy(out.logits, targets)
         out.final_lm_loss = out.lm_loss = ce_final.sum() / n_targets
-        if len(readouts) > 1:
+        if use_ouro and len(readouts) > 1:
             expected = exit_probs[-1] * ce_final
             for p, y_out in zip(exit_probs[:-1], readouts[:-1]):
                 ce = checkpoint(depth_loss, y_out, use_reentrant=False) if use_ckpt else depth_loss(y_out)
                 expected = expected + p * ce
-            out.lm_loss = 0.60 * out.final_lm_loss + 0.40 * expected.sum() / n_targets
+            w = self.cfg.ouro_weight
+            out.lm_loss = (1.0 - w) * out.final_lm_loss + w * expected.sum() / n_targets
         if not self.training and mid_readout is not None:
             out.mid_lm_loss = depth_loss(mid_readout).sum() / n_targets

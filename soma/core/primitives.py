@@ -1,4 +1,4 @@
-"""Shared tensor primitives: RMSNorm, rotary positions, causal masks and grouped-query attention."""
+"""Shared tensor primitives: RMSNorm, rotary positions, causal masks, causal short conv and GQA."""
 
 from __future__ import annotations
 
@@ -42,21 +42,38 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
 
-def document_starts(input_ids: torch.Tensor, bos_id: int = 1) -> Optional[torch.Tensor]:
-    """Boolean `(B, T)` mask of `<BOS>` positions in packed text, or None when there are none."""
-    starts = input_ids == bos_id
-    return starts if bool(starts.any()) else None
+def document_starts(input_ids: torch.Tensor, bos_id: int = 1) -> torch.Tensor:
+    """Boolean `(B, T)` mask of `<BOS>` positions in packed text, without CPU-GPU sync."""
+    return input_ids == bos_id
 
 
 def document_causal_mask(doc_starts: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-    """Causal mask `(B, 1, T, T)` that also blocks attention across packed documents."""
-    if doc_starts is None or not bool(doc_starts[:, 1:].any()):
+    """Causal mask `(B, 1, T, T)` blocking attention across packed documents, without CPU-GPU sync."""
+    if doc_starts is None:
         return None
     doc_ids = doc_starts.to(torch.int32).cumsum(dim=1)
     same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)
     seq_len = doc_starts.shape[1]
     causal = torch.ones((seq_len, seq_len), device=doc_starts.device, dtype=torch.bool).tril()
     return (same_doc & causal).unsqueeze(1)
+
+
+def causal_conv3(
+    x: torch.Tensor,
+    kernel: torch.Tensor,
+    doc_starts: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Strictly causal 3-tap depthwise filter on `(B, T, D)` that resets cleanly at `<BOS>` boundaries."""
+    starts = None if doc_starts is None else doc_starts.unsqueeze(-1)
+
+    def shift(t: torch.Tensor) -> torch.Tensor:
+        s = F.pad(t[:, :-1], (0, 0, 1, 0))
+        return s if starts is None else s.masked_fill(starts, 0.0)
+
+    back1 = shift(x)
+    back2 = shift(back1)
+    k0, k1, k2 = kernel.to(x.dtype)
+    return k0 * x + k1 * back1 + k2 * back2
 
 
 def split_heads(x: torch.Tensor, n_heads: int) -> torch.Tensor:

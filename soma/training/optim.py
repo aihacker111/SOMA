@@ -15,10 +15,10 @@ from ..core.organism import SOMAOrganism
 _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("shell", ("adapter.", "prelude.", "coda.")),
     ("memory", ("memory.",)),
-    ("mother", ("core_layers.", "ctm.", "loop_norm.", "input_inject.", "inject_norm.", "anchor_gate", "hyp_", "out_gate")),
+    ("mother", ("core_layers.", "ctm.", "step_emb", "loop_norm.", "inject_norm.", "anchor_gate", "out_gate", "exit_head.")),
 )
-_NEVER_MUON = ("tok_emb", "d_persona", *GENOME_TENSORS)
-_NO_DECAY = ("init_slots", "d_persona", *GENOME_TENSORS)
+_NEVER_MUON = ("tok_emb", "step_emb", "d_persona", *GENOME_TENSORS)
+_NO_DECAY = ("init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "nca_kernel", *GENOME_TENSORS)
 
 
 def parameter_family(name: str) -> str:
@@ -41,10 +41,7 @@ def _orthogonalize(g: torch.Tensor, steps: int) -> torch.Tensor:
 
 
 class HybridMuonAdamW(torch.optim.Optimizer):
-    """Groups with `is_muon=True` use Nesterov Muon scaled to RMS 0.2; the others use AdamW.
-
-    Each group stores `lr_scale`, so `set_lr` can change the base rate without losing per-group ratios.
-    """
+    """Groups with `is_muon=True` use Nesterov Muon scaled to RMS 0.2; the others use AdamW."""
 
     def __init__(
         self,
@@ -83,7 +80,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         for p in params:
             by_shape.setdefault(p.shape, []).append(p)
         lr, mu = group["lr"], group["momentum"]
-        for shape, ps in by_shape.items():  # equal shapes are orthogonalized together
+        for shape, ps in by_shape.items():
             for p in ps:
                 self.state[p].setdefault("momentum", torch.zeros_like(p))
             buffers = [self.state[p]["momentum"] for p in ps]
@@ -148,7 +145,6 @@ def build_optimizer(
     muon_scale: float = 1.0,
     family_scales: Optional[Dict[str, float]] = None,
 ) -> HybridMuonAdamW:
-    """`family_scales` maps a `parameter_family` to its learning-rate multiplier."""
     return HybridMuonAdamW(_build_groups(model.named_parameters(), weight_decay, muon_scale, family_scales), lr)
 
 

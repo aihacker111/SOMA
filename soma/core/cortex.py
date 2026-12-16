@@ -72,11 +72,7 @@ class ShellBlock(nn.Module):
 
 
 class RelationalAttention(nn.Module):
-    """Attention whose values carry position only: it reports *where* a match is, never *what* it was.
-
-    Queries and keys still depend on content (that is how the match is found), so the branch separates the
-    role a token plays from the name that fills the role.
-    """
+    """Attention whose values carry position only: it reports *where* a match is, never *what* it was."""
 
     def __init__(self, d_model: int, rel_heads: int, head_dim: int) -> None:
         super().__init__()
@@ -91,8 +87,6 @@ class RelationalAttention(nn.Module):
     def forward(
         self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, attn_mask: Optional[torch.Tensor]
     ) -> torch.Tensor:
-        # Unit RMS, not unit length: with ||q|| = ||k|| = 1 the logits stay within +-1/sqrt(head_dim),
-        # and the softmax could never move away from a uniform average.
         q = apply_rope(unit_rms(split_heads(self.q_proj(h), self.rel_heads).float()).to(h.dtype), cos, sin)
         k = apply_rope(unit_rms(split_heads(self.k_proj(h), self.rel_heads).float()).to(h.dtype), cos, sin)
         position = torch.cat([cos, sin], dim=-1).squeeze(1)  # (1, T, head_dim)
@@ -102,7 +96,7 @@ class RelationalAttention(nn.Module):
 
 
 class RelationalCorticalLayer(nn.Module):
-    """Mother-cell layer shared by all cells: local causal perception, attention, relational branch, SwiGLU."""
+    """Mother-cell layer shared by all cells: local causal perception, GQA, optional relational branch, SwiGLU."""
 
     def __init__(
         self,
@@ -111,7 +105,7 @@ class RelationalCorticalLayer(nn.Module):
         n_kv_heads: int,
         mlp_hidden: int,
         rel_heads: int = 2,
-        use_relational: bool = True,
+        use_relational: bool = False,
     ) -> None:
         super().__init__()
         if d_model % n_heads or n_heads % n_kv_heads:
@@ -142,10 +136,7 @@ class RelationalCorticalLayer(nn.Module):
         self.ffn_post_norm = RMSNorm(d_model)
 
     def _local_perception(self, z: torch.Tensor, doc_starts: Optional[torch.Tensor]) -> torch.Tensor:
-        """Causal depthwise filter over three tokens plus the change since the previous one. `z`: (B, K, T, D).
-
-        Written as explicit shifts rather than a convolution, so it can stop at document boundaries.
-        """
+        """Causal 3-tap depthwise filter plus first difference, stopping cleanly at `<BOS>` boundaries."""
         starts = None if doc_starts is None else doc_starts[:, None, :, None]
 
         def shift(x: torch.Tensor) -> torch.Tensor:
@@ -157,11 +148,10 @@ class RelationalCorticalLayer(nn.Module):
         k0, k1, k2 = self.nca_kernel.to(z.dtype)
         local = k0 * zn + k1 * back1 + k2 * shift(back1)
 
-        change = zn - back1
-        is_first = torch.zeros(z.shape[2], dtype=torch.bool, device=z.device)
-        is_first[0] = True
-        is_first = is_first[None, None, :, None] if starts is None else is_first[None, None, :, None] | starts
-        change = change.masked_fill(is_first, 0.0)  # the first token of a text has nothing to differ from
+        # Position 0 (and every `<BOS>` document start) has no prior token to differ from
+        change = F.pad(zn[:, :, 1:] - zn[:, :, :-1], (0, 0, 1, 0))
+        if starts is not None:
+            change = change.masked_fill(starts, 0.0)
         return torch.tanh(self.nca_gate).to(z.dtype) * (local + torch.tanh(self.grad_gate).to(z.dtype) * change)
 
     @staticmethod
@@ -180,10 +170,10 @@ class RelationalCorticalLayer(nn.Module):
         attn_mask: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """`z`: (B, K, T, D). `attn_mask`: (B, 1, T, T) or None for a plain causal mask. `doc_starts`: (B, T)."""
+        """`z`: (B, K, T, D). `attn_mask`: (B, 1, T, T), (B*K, 1, T, T), or None. `doc_starts`: (B, T)."""
         bsz, k_cells, seq_len, dim = z.shape
         dtype = z.dtype
-        if attn_mask is not None:
+        if attn_mask is not None and k_cells > 1 and attn_mask.shape[0] == bsz:
             attn_mask = attn_mask.repeat_interleave(k_cells, dim=0)
 
         z = z + self._local_perception(z, doc_starts)
@@ -219,11 +209,7 @@ class RelationalCorticalLayer(nn.Module):
 
 
 class CTMSynchronization(nn.Module):
-    """Continuous-Thought-Machine readout: what matters is how neurons co-vary over loops, not one snapshot.
-
-    * `temporal_filter`: a private MLP per neuron over its last `history_len` loop states.
-    * `update` / `readout`: decayed correlation of fixed neuron pairs, `S_ij = num / sqrt(den)`, in O(1) memory.
-    """
+    """Continuous-Thought-Machine readout: what matters is how neurons co-vary over loops, not one snapshot."""
 
     def __init__(self, d_model: int = 256, history_len: int = 6, n_sync_pairs: int = 256, seed: int = 2026) -> None:
         super().__init__()

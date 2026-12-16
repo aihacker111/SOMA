@@ -15,11 +15,7 @@ _BLOCKED = -1e4
 
 
 def build_cortical_graph(num_cells: int, max_degree: int = 3) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Vertex-symmetric undirected graph as `(neighbor_idx, neighbor_mask)`, both (K, degree).
-
-    Up to `max_degree + 1` cells the graph is complete (K=4, degree 3 -> diameter 1); beyond that it is a
-    small-world ring lattice.
-    """
+    """Vertex-symmetric undirected graph as `(neighbor_idx, neighbor_mask)`, both (K, degree)."""
     k = max(1, int(num_cells))
     degree = max(1, int(max_degree))
     idx = torch.zeros((k, degree), dtype=torch.long)
@@ -46,22 +42,25 @@ def make_orthogonal_dna(k: int, dim: int, seed: int = 1337) -> torch.Tensor:
 
 
 class CorticalEngine(nn.Module):
-    """Weights shared by all cells for talking to neighbours and for voting on the output."""
+    """Weights shared by all cells for nonlinear reaction-diffusion and for voting on the output."""
 
     def __init__(self, d_model: int, morph_dim: int) -> None:
         super().__init__()
         self.scale = 1.0 / math.sqrt(morph_dim)
+        perc_hidden = min(d_model, max(64, 2 * morph_dim))
         self.morph_proj = nn.Linear(d_model, morph_dim, bias=False)
         self.morph_q = nn.Linear(morph_dim, morph_dim, bias=False)
         self.morph_k = nn.Linear(morph_dim, morph_dim, bias=False)
         self.perc_norm = RMSNorm(d_model)
-        self.perc_proj = nn.Linear(2 * d_model, d_model, bias=False)
+        self.perc_down = nn.Linear(2 * d_model, perc_hidden, bias=False)
+        self.perc_up = nn.Linear(perc_hidden, d_model, bias=False)
         self.alive_head = nn.Linear(d_model + morph_dim, 1)
 
         nn.init.normal_(self.morph_proj.weight, mean=0.0, std=0.02)
         nn.init.orthogonal_(self.morph_q.weight)
         nn.init.orthogonal_(self.morph_k.weight)
-        nn.init.zeros_(self.perc_proj.weight)  # a newborn cell changes nothing until this is trained
+        nn.init.normal_(self.perc_down.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.perc_up.weight)  # exact newborn invariance until trained
         nn.init.normal_(self.alive_head.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.alive_head.bias)
 
@@ -89,7 +88,8 @@ class CorticalEngine(nn.Module):
         affinity = F.softmax(scores.float().masked_fill(~edge_mask, _BLOCKED), dim=2).to(z.dtype) * edge_mask
 
         laplacian = (affinity.unsqueeze(-1) * (z_nb - z.unsqueeze(2))).sum(dim=2)
-        message = self.perc_proj(torch.cat([self.perc_norm(z), self.perc_norm(laplacian)], dim=-1))
+        reaction = F.silu(self.perc_down(torch.cat([self.perc_norm(z), self.perc_norm(laplacian)], dim=-1)))
+        message = self.perc_up(reaction)
         if live_mask is not None:
             message = message * live_mask[None, :, None, None]
         return z + diff_gain.to(z.dtype) * message, affinity.mean(dim=-1).detach()

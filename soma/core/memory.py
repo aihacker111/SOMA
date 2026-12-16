@@ -3,10 +3,12 @@
 Two complementary mechanisms write into one `SOMAState` that can be carried across windows and turns:
 
   GatedDeltaFastWeights   W_t = a_t W_{t-1} + b_t (v_t - a_t W_{t-1} k_t) k_t^T,   o_t = W_t q_t
-                          Evaluated exactly, one chunk at a time, through a triangular solve.
-  PBWMWorkingMemory       A few registers with learned write / keep / read gates, updated once per chunk.
+                          Multi-scale retention across heads (half-lives 8..512 tokens), causal 3-tap
+                          key/query mixing, and exact parallel chunkwise WY evaluation via bottom-up
+                          Schur-complement block inversion (zero `solve_triangular` calls).
+  PBWMWorkingMemory       Optional prefrontal registers updated once per chunk.
 
-Both are strictly causal, ignore padding, and can be reset at document boundaries.
+Both are strictly causal, ignore padding, and reset cleanly at `<BOS>` document boundaries.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .primitives import RMSNorm
+from .primitives import RMSNorm, causal_conv3
 
 # log-decay applied at a document start: exp(-40) ~ 4e-18 erases the past without hurting float32 precision
 _RESET_LOG_DECAY = -40.0
@@ -64,16 +66,57 @@ def _masked_mean(values: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Te
     return (values * mask).sum() / mask.sum().clamp(min=1.0)
 
 
-class GatedDeltaFastWeights(nn.Module):
-    """Delta-rule fast weights: each token corrects what the memory currently predicts for its key."""
+def _invert_unit_lower_triangular(a: torch.Tensor) -> torch.Tensor:
+    """Exact inverse of `(I + a)` where `a` is strictly lower triangular of shape `(..., C, C)`.
 
-    def __init__(self, d_model: int = 256, n_heads: int = 8, chunk_size: int = 32) -> None:
+    For power-of-2 `C` (default 32), computes the exact inverse via bottom-up 2x2 Schur-complement block
+    inversion: every intermediate block is the exact inverse of a sub-chunk, so entries remain O(1) even for
+    identical keys (no Neumann cancellation) while using pure batched matmuls instead of `solve_triangular`.
+    """
+    c = a.shape[-1]
+    if c & (c - 1) != 0:
+        eye = torch.eye(c, device=a.device, dtype=a.dtype)
+        return torch.linalg.solve_triangular(eye + a, eye.expand_as(a), upper=False, unitriangular=True)
+
+    lead = a.shape[:-2]
+    n = a[..., 0, 0].numel()
+    a_flat = a.reshape(n, c, c)
+    inv = torch.ones((n, c, 1, 1), device=a.device, dtype=a.dtype)
+    bs = 1
+    while bs < c:
+        n_pairs = c // (2 * bs)
+        inv_pairs = inv.view(n, n_pairs, 2, bs, bs)
+        inv_11 = inv_pairs[:, :, 0]
+        inv_22 = inv_pairs[:, :, 1]
+        a_grid = a_flat.view(n, n_pairs, 2, bs, n_pairs, 2, bs)
+        l_21 = torch.diagonal(a_grid[:, :, 1, :, :, 0, :], dim1=1, dim2=3).movedim(-1, 1)
+        inv_21 = -l_21 if bs == 1 else -(inv_22 @ l_21 @ inv_11)
+        top = torch.cat([inv_11, torch.zeros_like(inv_11)], dim=-1)
+        bot = torch.cat([inv_21, inv_22], dim=-1)
+        inv = torch.cat([top, bot], dim=-2)
+        bs *= 2
+    return inv.reshape(*lead, c, c)
+
+
+class GatedDeltaFastWeights(nn.Module):
+    """Multi-scale Delta-rule fast weights: each token corrects what memory currently predicts for its key."""
+
+    def __init__(
+        self,
+        d_model: int = 256,
+        n_heads: int = 8,
+        chunk_size: int = 32,
+        min_halflife: float = 8.0,
+        max_halflife: float = 512.0,
+        use_mem_conv: bool = True,
+    ) -> None:
         super().__init__()
         if d_model % n_heads:
             raise ValueError("d_model must be divisible by mem_heads")
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.chunk_size = max(4, int(chunk_size))
+        self.use_mem_conv = bool(use_mem_conv)
 
         self.norm = RMSNorm(d_model)
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
@@ -81,13 +124,36 @@ class GatedDeltaFastWeights(nn.Module):
         self.v_proj = nn.Linear(d_model, d_model, bias=False)
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
 
-        self.alpha_proj = nn.Linear(d_model, n_heads)  # retention
-        self.beta_proj = nn.Linear(d_model, n_heads)   # write rate
+        if self.use_mem_conv:
+            # Causal 3-tap n-gram mixing on q and k (initialized to exact identity)
+            self.q_conv = nn.Parameter(torch.zeros(3, d_model))
+            self.k_conv = nn.Parameter(torch.zeros(3, d_model))
+            with torch.no_grad():
+                self.q_conv[0].fill_(1.0)
+                self.k_conv[0].fill_(1.0)
+        else:
+            self.q_conv = self.k_conv = None
+
+        self.alpha_proj = nn.Linear(d_model, n_heads)  # per-head retention
+        self.beta_proj = nn.Linear(d_model, n_heads)   # per-head write rate
         nn.init.zeros_(self.alpha_proj.weight)
-        nn.init.constant_(self.alpha_proj.bias, 2.2)   # sigmoid ~ 0.90
         nn.init.zeros_(self.beta_proj.weight)
-        nn.init.constant_(self.beta_proj.bias, -1.5)   # sigmoid ~ 0.18
+        nn.init.constant_(self.beta_proj.bias, -1.0)   # sigmoid ~ 0.27
+
+        # Multi-scale log-spaced half-lives across heads: fast local heads + slow cross-window heads
+        with torch.no_grad():
+            if n_heads == 1:
+                half_lives = torch.tensor([math.sqrt(min_halflife * max_halflife)])
+            else:
+                half_lives = torch.geomspace(max(2.0, float(min_halflife)), max(4.0, float(max_halflife)), n_heads)
+            target_alpha = torch.exp(math.log(0.5) / half_lives).clamp(1e-4, 1.0 - 1e-4)
+            self.alpha_proj.bias.copy_(torch.log(target_alpha / (1.0 - target_alpha)))
+
         self.fast_gate = nn.Parameter(torch.full((d_model,), 0.25))
+
+        tril = torch.ones((self.chunk_size, self.chunk_size), dtype=torch.bool).tril()
+        self.register_buffer("_tril_mask", tril, persistent=False)
+        self.register_buffer("_strict_tril_mask", tril.tril(-1), persistent=False)
 
     def _heads(self, x: torch.Tensor) -> torch.Tensor:
         return x.float().unflatten(-1, (self.n_heads, self.head_dim)).transpose(1, 2)
@@ -101,8 +167,17 @@ class GatedDeltaFastWeights(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return `(x_out, final_state, mean_write_rate)`."""
         xn = self.norm(x)
-        q = F.normalize(self._heads(self.q_proj(xn)), dim=-1)
-        k = F.normalize(self._heads(self.k_proj(xn)), dim=-1)
+        if tok_valid is not None:
+            xn = xn * tok_valid.to(xn.dtype).unsqueeze(-1)
+
+        q_in = self.q_proj(xn)
+        k_in = self.k_proj(xn)
+        if self.use_mem_conv:
+            q_in = causal_conv3(q_in, self.q_conv, doc_starts)
+            k_in = causal_conv3(k_in, self.k_conv, doc_starts)
+
+        q = F.normalize(self._heads(q_in), dim=-1)
+        k = F.normalize(self._heads(k_in), dim=-1)
         v = self._heads(self.v_proj(xn))
 
         log_alpha = F.logsigmoid(self.alpha_proj(xn).float()).transpose(1, 2)  # (B, H, T)
@@ -117,7 +192,7 @@ class GatedDeltaFastWeights(nn.Module):
         if state is None:
             state = x.new_zeros((x.shape[0], self.n_heads, self.head_dim, self.head_dim), dtype=torch.float32)
 
-        # bf16 autocast would round the recurrence at every chunk, so it stays in float32
+        # Keep the recurrence in float32 so bf16/fp16 rounding never drifts across chunks
         with torch.autocast(device_type=x.device.type, enabled=False):
             out, state = self._recurrence(q, k, v, log_alpha, beta, state.float())
 
@@ -134,31 +209,59 @@ class GatedDeltaFastWeights(nn.Module):
         beta: torch.Tensor,
         state: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Solve the delta recurrence exactly in chunks (WY form), instead of one token at a time."""
-        outputs: List[torch.Tensor] = []
-        for q_c, k_c, v_c, la_c, b_c in zip(
-            *(t.split(self.chunk_size, dim=2) for t in (q, k, v, log_alpha, beta))
-        ):
-            n = q_c.shape[2]
-            g = la_c.cumsum(dim=-1)                                                # (B, H, n), <= 0
-            decay = torch.exp((g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)).tril()  # i >= j
+        """Exact parallel chunkwise WY evaluation of the gated delta recurrence."""
+        seq_len = q.shape[2]
+        c = self.chunk_size
+        pad = (-seq_len) % c
+        if pad:
+            # Dummy pad tokens have log_alpha=0 (retention=1) and beta=0 (no write), leaving `state` exact
+            q = F.pad(q, (0, 0, 0, pad))
+            k = F.pad(k, (0, 0, 0, pad))
+            v = F.pad(v, (0, 0, 0, pad))
+            log_alpha = F.pad(log_alpha, (0, pad))
+            beta = F.pad(beta, (0, pad))
 
-            # (I + T) [U | W] = [b V | b exp(g) K], with T strictly lower triangular
-            b = b_c.unsqueeze(-1)
-            lhs = torch.eye(n, device=q.device) + b * decay.tril(-1) * (k_c @ k_c.transpose(-1, -2))
-            rhs = torch.cat([b * v_c, b * torch.exp(g).unsqueeze(-1) * k_c], dim=-1)
-            u, w = torch.linalg.solve_triangular(lhs, rhs, upper=False, unitriangular=True).split(
-                self.head_dim, dim=-1
-            )
-            u = u - w @ state.transpose(-1, -2)                                    # correct for the incoming state
+        n_chunks = (seq_len + pad) // c
+        q_c = q.unflatten(2, (n_chunks, c))       # (B, H, N, C, Dh)
+        k_c = k.unflatten(2, (n_chunks, c))
+        v_c = v.unflatten(2, (n_chunks, c))
+        la_c = log_alpha.unflatten(2, (n_chunks, c))  # (B, H, N, C)
+        b_c = beta.unflatten(2, (n_chunks, c))
 
-            carried = torch.exp(g).unsqueeze(-1) * (q_c @ state.transpose(-1, -2))
-            outputs.append(carried + (decay * (q_c @ k_c.transpose(-1, -2))) @ u)
+        g = la_c.cumsum(dim=-1)                   # (B, H, N, C), <= 0
+        diff = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
+        decay = torch.exp(diff) * self._tril_mask  # (B, H, N, C, C), lower triangular
 
-            g_end = g[..., -1:]
-            k_end = torch.exp((g_end - g).clamp(max=0.0)).unsqueeze(-1) * k_c
-            state = torch.exp(g_end).unsqueeze(-1) * state + u.transpose(-1, -2) @ k_end
-        return torch.cat(outputs, dim=2), state
+        b = b_c.unsqueeze(-1)                     # (B, H, N, C, 1)
+        exp_g = torch.exp(g).unsqueeze(-1)        # (B, H, N, C, 1)
+
+        # Invert (I + A) in parallel across all chunks via Schur block inversion
+        a = (b * (decay * self._strict_tril_mask)) * (k_c @ k_c.transpose(-1, -2))
+        inv_l = _invert_unit_lower_triangular(a)
+        u0 = inv_l @ (b * v_c)                    # (B, H, N, C, Dh)
+        w0 = inv_l @ (b * exp_g * k_c)            # (B, H, N, C, Dh)
+
+        g_end = g[..., -1:]                       # (B, H, N, 1)
+        decay_end = torch.exp(g_end).unsqueeze(-1)  # (B, H, N, 1, 1)
+        k_end = torch.exp((g_end - g).clamp(max=0.0)).unsqueeze(-1) * k_c
+
+        # Inter-chunk state carry (only N tiny matmuls, no solves)
+        u_chunks: List[torch.Tensor] = []
+        s_chunks: List[torch.Tensor] = []
+        for idx in range(n_chunks):
+            s_chunks.append(state)
+            u_i = u0[:, :, idx] - w0[:, :, idx] @ state.transpose(-1, -2)
+            u_chunks.append(u_i)
+            state = decay_end[:, :, idx] * state + u_i.transpose(-1, -2) @ k_end[:, :, idx]
+
+        u_all = torch.stack(u_chunks, dim=2)
+        s_all = torch.stack(s_chunks, dim=2)
+
+        # Parallel intra-chunk + carried readouts across all chunks
+        carried = exp_g * (q_c @ s_all.transpose(-1, -2))
+        intra = (decay * (q_c @ k_c.transpose(-1, -2))) @ u_all
+        out = (carried + intra).flatten(2, 3)[:, :, :seq_len, :]
+        return out, state
 
 
 class PBWMWorkingMemory(nn.Module):
@@ -232,7 +335,6 @@ class PBWMWorkingMemory(nn.Module):
             writable = valid[:, span]
 
             if doc_starts is not None:
-                # Tokens of a document that begins inside this chunk must not see the previous document.
                 doc_in_chunk = doc_starts[:, span].cumsum(dim=1)
                 read = torch.where((doc_in_chunk > 0).unsqueeze(-1), self._read(xn, fresh), read)
                 last_doc = doc_in_chunk[:, -1:]
@@ -246,7 +348,7 @@ class PBWMWorkingMemory(nn.Module):
 
 
 class PlasticWorkingMemory(nn.Module):
-    """Fast weights followed by working-memory registers, sharing one `SOMAState`."""
+    """Fast weights followed by optional working-memory registers, sharing one `SOMAState`."""
 
     def __init__(
         self,
@@ -256,10 +358,17 @@ class PlasticWorkingMemory(nn.Module):
         mem_slot_dim: int = 128,
         chunk_size: int = 32,
         use_fast_weights: bool = True,
-        use_slots: bool = True,
+        use_slots: bool = False,
+        min_halflife: float = 8.0,
+        max_halflife: float = 512.0,
+        use_mem_conv: bool = True,
     ) -> None:
         super().__init__()
-        self.fast = GatedDeltaFastWeights(d_model, mem_heads, chunk_size) if use_fast_weights else None
+        self.fast = (
+            GatedDeltaFastWeights(d_model, mem_heads, chunk_size, min_halflife, max_halflife, use_mem_conv)
+            if use_fast_weights
+            else None
+        )
         self.pbwm = PBWMWorkingMemory(d_model, mem_slots, mem_slot_dim, chunk_size) if use_slots else None
 
     def forward(
