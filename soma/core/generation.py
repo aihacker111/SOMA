@@ -213,13 +213,15 @@ def generate(
             for i, b in enumerate(branches):
                 if b.finished:
                     continue
+                thinking = Tok.THINK_ID in b.ids and Tok.END_THINK_ID not in b.ids
+                just_closed_think = bool(b.ids) and b.ids[-1] == Tok.END_THINK_ID
                 logits = all_logits[i].clone()
                 logits[forbidden] = float("-inf")
-                if step == 0:
-                    logits[list(stop_set)] = float("-inf")  # never answer with nothing
+                if step == 0 or thinking or just_closed_think:
+                    logits[list(stop_set)] = float("-inf")  # never stop empty or mid-<THINK>
+                if not thinking:
+                    logits[Tok.END_THINK_ID] = float("-inf")  # never emit stray </THINK>
                 _penalize_repetition(logits, b.ids[-48:], repetition_penalty)
-
-                thinking = Tok.THINK_ID in b.ids and Tok.END_THINK_ID not in b.ids
                 if thinking and len(b.ids) - b.ids.index(Tok.THINK_ID) > think_budget:
                     token = Tok.END_THINK_ID
                 else:
