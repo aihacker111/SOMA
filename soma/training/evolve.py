@@ -84,19 +84,13 @@ def run_evolution(
     save_every: int = 1000,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Chat fine-tuning with growth.
-
-    carry_prob:  share of micro-batches in which the past is reachable only through memory
-    recall_mix:  share of generated recall dialogues among those
-    task_mix:    share of generated reasoning tasks among the ordinary micro-batches
-    """
+    """Chat fine-tuning with growth."""
     rng = random.Random(seed)
     model.to(runtime.device)
     pad_id = tokenizer.PAD_ID
     max_len = model.cfg.max_seq_len
 
     train = ChatLoader(read_jsonl(Path(data_dir) / SFT_TRAIN), tokenizer, max_len, task_mix, recall_mix)
-    # Evolution selects on one half of the held-out chats; the other half only measures
     held_out = read_jsonl(Path(data_dir) / SFT_VAL)
     selection = ChatLoader(held_out[::2], tokenizer, max_len, task_mix, recall_mix)
     val = ChatLoader(held_out[1::2], tokenizer, max_len, task_mix, recall_mix)
@@ -116,7 +110,7 @@ def run_evolution(
     engine = CorticalEvolutionEngine(runtime, seed)
     replay = CorticalReplayPool()
     print(
-        f"\n[SOMA v5 | Stage 2 Evolve] {runtime.description} | cells {model.num_cells} -> {goal} | "
+        f"\n[SOMA v5.1 | Stage 2 Evolve] {runtime.description} | cells {model.num_cells} -> {goal} | "
         f"params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
         f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} chats "
         f"({len(train.multi):,} multi-turn) | bs={batch_size}x{grad_accum} carry={carry_prob:.0%}",
@@ -152,12 +146,16 @@ def run_evolution(
                     model, batch, loops=sample_train_loops(model, rng), return_streams=store,
                     init_streams=None if replayed is None else replayed.streams,
                 )
-                loss = out.lm_loss + 0.05 * out.eq_loss + 0.12 * out.diff_loss + 0.02 * out.exit_ent_loss
+                loss = out.lm_loss + 0.12 * out.diff_loss
+                if model.cfg.eq_loss_weight > 0.0:
+                    loss = loss + model.cfg.eq_loss_weight * out.eq_loss
+                if model.cfg.exit_ent_weight > 0.0:
+                    loss = loss + model.cfg.exit_ent_weight * out.exit_ent_loss
             scaler.scale(loss / grad_accum).backward()
-            lm_values.append(out.final_lm_loss.item())
+            lm_values.append(out.final_lm_loss.detach())
             if store:
                 replay.push(batch, out.streams_out)
-        train_lm = mean(lm_values)
+        train_lm = float(torch.stack(lm_values).mean().item())
         require_finite(train_lm, step)
         scaler.unscale_(optimizer)
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -167,7 +165,6 @@ def run_evolution(
         if model.num_cells > 1:
             model.update_alive_bias_balance(out.alive_weights, batch.inputs, pad_id)
             engine.metabolize(model, model.alive_shares(out.alive_weights, batch.inputs, pad_id))
-            # No rebirth in the last 20% of training: a newborn cell needs time before the run ends
             if apoptosis_every > 0 and step % apoptosis_every == 0 and 0.45 * steps < step <= 0.80 * steps:
                 report = engine.apoptosis(model)
                 if report is not None:

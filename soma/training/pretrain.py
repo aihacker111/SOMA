@@ -27,6 +27,7 @@ _EVAL_BATCHES = 4
 def _compile_blocks(model: SOMAOrganism) -> None:
     """Compile fixed-shape blocks one by one: compiling the whole loop would recompile for every depth."""
     model.prelude = torch.compile(model.prelude)
+    model.memory = torch.compile(model.memory)
     model.coda = torch.compile(model.coda)
     for i, layer in enumerate(model.core_layers):
         model.core_layers[i] = torch.compile(layer)
@@ -84,7 +85,7 @@ def run_pretrain(
     optimizer = build_optimizer(model, lr=lr, weight_decay=0.04)
     scaler = make_scaler(runtime)
     print(
-        f"\n[SOMA v5 | Stage 1 Pretrain] {runtime.description} | K={model.num_cells} | "
+        f"\n[SOMA v5.1 | Stage 1 Pretrain] {runtime.description} | K={model.num_cells} | "
         f"{model.count_parameters():,} params\n"
         f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {train.num_tokens:,} tokens | "
         f"seq={train.seq_len} bs={batch_size}x{grad_accum} carry={carry_prob:.0%}",
@@ -99,6 +100,7 @@ def run_pretrain(
     train_lm = 0.0
     model.train()
     for step in range(1, steps + 1):
+        do_eval = step == 1 or step == steps or step % max(1, eval_every) == 0
         step_lr = lr * wsd_multiplier(step, steps, warmup_steps)
         optimizer.set_lr(step_lr)
         optimizer.zero_grad(set_to_none=True)
@@ -107,19 +109,24 @@ def run_pretrain(
             batch = train.next_batch(batch_size, rng, with_context=rng.random() < carry_prob)
             with autocast_context(runtime):
                 out = run_batch(model, batch, packed=True, loops=sample_train_loops(model, rng))
-                loss = out.lm_loss + 0.05 * out.eq_loss + 0.02 * out.exit_ent_loss
+                loss = out.lm_loss
+                if model.cfg.eq_loss_weight > 0.0:
+                    loss = loss + model.cfg.eq_loss_weight * out.eq_loss
+                if model.cfg.exit_ent_weight > 0.0:
+                    loss = loss + model.cfg.exit_ent_weight * out.exit_ent_loss
             scaler.scale(loss / grad_accum).backward()
-            lm_values.append(out.final_lm_loss.item())
-            residuals.append(out.fp_residual)
-            surprise.append(out.surprise_lr)
-        train_lm = mean(lm_values)
+            lm_values.append(out.final_lm_loss.detach())
+            if do_eval:
+                residuals.append(out.fp_residual)
+                surprise.append(out.surprise_lr)
+        train_lm = float(torch.stack(lm_values).mean().item())
         require_finite(train_lm, step)
         scaler.unscale_(optimizer)
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(optimizer)
         scaler.update()
 
-        if step == 1 or step == steps or step % max(1, eval_every) == 0:
+        if do_eval:
             scores = evaluate_lm(model, val, runtime, min(batch_size, 32))
             gain = scores["val_lm"] - scores["val_lm_memory"]
             recorder.log(

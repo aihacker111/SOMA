@@ -29,9 +29,11 @@ _ROLLOUT_TOKENS = 96
 
 @contextlib.contextmanager
 def deterministic_cortex(model: SOMAOrganism) -> Iterator[None]:
-    """Switch off all stochastic regularization, so that the policy equals its reference at step 0 (KL = 0)."""
+    """Switch off all stochastic regularization and dynamic exits, so that policy == reference at step 0."""
     saved = model.cfg
-    model.cfg = replace(saved, eq_noise_std=0.0, async_fire_prob=1.0, knockout_prob=0.0, early_exit_tol=0.0)
+    model.cfg = replace(
+        saved, eq_noise_std=0.0, async_fire_prob=1.0, knockout_prob=0.0, early_exit_tol=0.0, entropy_exit_tol=0.0
+    )
     try:
         yield
     finally:

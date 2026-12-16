@@ -149,6 +149,7 @@ def cmd_ablate(args: argparse.Namespace) -> None:
     run_ablation(
         cfg, Path(args.data_dir), runtime, args.variants.split(",") if args.variants else [*VARIANTS, BASELINE],
         args.steps, args.batch_size, args.seq_len, args.lr, seeds=range(args.seeds), out_path=Path(args.out),
+        use_compile=args.compile,
     )
     print(f"\nSaved {args.out}")
 
@@ -233,6 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seq-len", type=int, default=256)
     p.add_argument("--lr", type=float, default=2.0e-3)
     p.add_argument("--seeds", type=int, default=2, help="number of seeds per variant")
+    p.add_argument("--compile", action="store_true", help="torch.compile fixed-shape blocks (CUDA)")
     p.add_argument("--out", default="runs/v5_ablation.json")
 
     p = command("chat", cmd_chat, "talk to a trained model", amp=False)

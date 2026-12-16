@@ -1,43 +1,56 @@
-# SOMA v5: one stem cell (4,457,559 parameters) grows into four (4,853,190), under a hard cap of 5,000,000.
+# SOMA v5.1: one stem cell (4,554,903 params) grows into four (4,970,502), strictly under 5,000,000.
+# 72% of non-embedding capacity lives inside the 3-layer looped core (vs 34% in v5.0).
 model:
-  vocab_size: 3072          # single-digit BPE; small enough for emb_dim == d_model
+  vocab_size: 3072          # single-digit BPE; emb_dim == d_model (tied)
   d_model: 256
   n_heads: 8
   n_kv_heads: 2
-  prelude_mlp: 512
-  coda_mlp: 512
+  prelude_mlp: 256
+  coda_mlp: 256
 
-  # Plastic working memory
-  mem_heads: 8              # 8 x 32 x 32 = 8,192 fast weights, rewritten while the model runs
+  # Plastic working memory (multi-scale Conv-Gated DeltaNet)
+  mem_heads: 8              # 8 x 32 x 32 = 8,192 fast weights, log-spaced half-lives 8..512 tokens
   mem_slots: 12
   mem_slot_dim: 128
   mem_chunk_size: 32
+  mem_min_halflife: 8.0
+  mem_max_halflife: 512.0
+  use_fast_weights: true
+  use_mem_conv: true
+  use_slots: false          # saves ~397K params and Python chunk loop overhead; reallocated to core
 
-  # Cortical core
-  core_layers: 2
-  core_mlp: 768
+  # Cortical core (looped)
+  core_layers: 3
+  core_mlp: 960
   rel_heads: 2
   niche_mlp: 128
-  lens_rank: 20
+  lens_rank: 16
   morph_dim: 32
-  use_ctm: false            # no measurable gain over two seeds of `ablate`; costs 80,896 parameters
+  use_relational: false     # doubles SDPA kernels per core layer; ablate with `with_relational`
+  use_ctm: false
+  use_step_emb: true        # LoopViT-style step embeddings with identity extrapolation
   ctm_history: 6
   ctm_sync_pairs: 256
   max_cells: 4              # complete graph, diameter 1
   init_cells: 1
   max_degree: 3
 
-  # Recurrence
-  max_seq_len: 512          # attention window; older context lives in memory
+  # Recurrence (LoopViT / Huginn clean final-loop training + optional causal entropy exit at inference)
+  max_seq_len: 512          # attention window; older context lives in plastic memory
   rope_base: 50000.0
   default_loops: 4
   min_train_loops: 2
   max_train_loops: 6
-  bptt_loops: 6             # keep >= max_train_loops: cutting gradients cost about 0.06 nats in our ablation
-  async_fire_prob: 0.85
+  max_step_emb: 16
+  bptt_loops: 6
+  async_fire_prob: 1.0
   knockout_prob: 0.20
-  eq_noise_std: 0.08
+  eq_noise_std: 0.0
   early_exit_tol: 0.0
+  entropy_exit_tol: 0.0     # set e.g. 0.05 at inference for parameter-free LoopViT dynamic exit
+  ouro_weight: 0.0          # 0.0 = single final-loop decode (faster & no early-loop conflict)
+  eq_loss_weight: 0.0
+  exit_ent_weight: 0.0
   grad_checkpoint: true
   param_cap: 5000000
 
@@ -49,7 +62,7 @@ pretrain:
   seq_len: 512
   lr: 2.0e-3
   warmup_steps: 400
-  carry_prob: 0.5           # share of batches that read the previous window through memory
+  carry_prob: 0.5
   eval_every: 500
   save_every: 2000
 
@@ -61,9 +74,9 @@ evolve:
   mother_lr_scale: 0.65
   shell_lr_scale: 0.75
   memory_lr_scale: 0.85
-  carry_prob: 0.30          # share of batches whose past is only available through memory
-  recall_mix: 0.30          # ... of which generated "do you remember?" dialogues
-  task_mix: 0.15            # share of generated math and logic tasks in the other batches
+  carry_prob: 0.30
+  recall_mix: 0.30
+  task_mix: 0.15
   target_cells: 4
   tournament_candidates: 4
   es_every: 400
