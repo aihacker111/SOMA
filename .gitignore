@@ -32,3 +32,5 @@ docs/
 .idea/
 *.swp
 *.swo
+Claude outputs
+_to_delete
