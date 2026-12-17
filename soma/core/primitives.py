@@ -25,14 +25,32 @@ def unit_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
 
 
-class CorticalColumnLinear(nn.Module):
-    """Anatomical cortical wiring: G local intracortical columns + global white-matter tract (low-rank).
+def column_shuffle(x: torch.Tensor, n_columns: int) -> torch.Tensor:
+    """Zero-parameter cortico-cortical association-fiber permutation (Monarch cross-column mixing).
 
-    y = BlockDiag_G(x; col_w) + (x @ tract_down^T) @ tract_up^T
+    Routes an equal bundle of neurons from every cortical column into every other column so paired
+    columnar projections (`B_2 @ P @ B_1`) form a full-rank Monarch matrix across all `n_columns`.
+    When `(dim // n_columns) % n_columns == 0`, uses the exact symmetric involution (`P = P^T`, `P^2 = I`).
+    """
+    if n_columns <= 1:
+        return x
+    dim = x.shape[-1]
+    col_dim = dim // n_columns
+    if col_dim % n_columns == 0:
+        sub = col_dim // n_columns
+        return x.unflatten(-1, (n_columns, n_columns, sub)).transpose(-3, -2).flatten(-3)
+    return x.unflatten(-1, (n_columns, col_dim)).transpose(-2, -1).flatten(-2)
+
+
+class CorticalColumnLinear(nn.Module):
+    """Anatomical cortical wiring: G local intracortical columns + association-fiber Monarch mix + white-matter tract.
+
+    y = BlockDiag_G(P(x); col_w) + (x @ tract_down^T) @ tract_up^T
 
     - When `n_columns <= 1`, degrades cleanly to a standard dense `nn.Linear(in_features, out_features, bias=False)`.
-    - When `n_columns > 1` (e.g. G=8 columns x 64 neurons = 512d, tract_rank=32), cuts parameters 4x while staying
-      full-rank, first-order linear (smooth Muon/AdamW optimization), and fast on GPU via single batched einsum.
+    - When `n_columns > 1` (e.g. G=8 columns x 64 neurons = 512d), `mix_input=True` applies the 0-param
+      association-fiber permutation `P` before the local blocks so paired projections (`o_proj`, `w_out`, `w_gate`)
+      achieve 100% full-rank cross-column integration across all timescales and memory heads without a low-rank choke.
     """
 
     def __init__(
@@ -42,12 +60,14 @@ class CorticalColumnLinear(nn.Module):
         n_columns: int = 1,
         tract_rank: int = 0,
         orthogonal: bool = False,
+        mix_input: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         self.n_columns = max(1, int(n_columns))
         self.tract_rank = max(0, int(tract_rank)) if self.n_columns > 1 else 0
+        self.mix_input = bool(mix_input) and self.n_columns > 1
 
         if self.n_columns == 1:
             self.linear = nn.Linear(in_features, out_features, bias=False)
@@ -84,7 +104,8 @@ class CorticalColumnLinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.linear is not None:
             return self.linear(x)
-        xc = x.unflatten(-1, (self.n_columns, self.col_in))
+        x_local = column_shuffle(x, self.n_columns) if self.mix_input else x
+        xc = x_local.unflatten(-1, (self.n_columns, self.col_in))
         out = torch.einsum("...gi,goi->...go", xc, self.col_w.to(x.dtype)).flatten(-2)
         if self.tract_down is not None and self.tract_up is not None:
             out = out + F.linear(F.linear(x, self.tract_down.to(x.dtype)), self.tract_up.to(x.dtype))

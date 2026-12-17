@@ -70,9 +70,11 @@ class SOMAOrganism(nn.Module):
             d, c.mem_heads, c.mem_slots, c.mem_slot_dim, c.mem_chunk_size,
             c.use_fast_weights, c.use_slots, c.mem_min_halflife, c.mem_max_halflife,
             c.use_mem_conv, c.use_episodic, c.ep_chunk_size, c.ep_capacity,
-            n_columns=c.n_columns, tract_rank=c.tract_rank,
+            n_columns=c.n_columns, tract_rank=c.tract_rank, use_column_mix=c.use_column_mix,
         )
-        self.motor = MotorBlock(d, c.motor_mlp, n_columns=c.n_columns, tract_rank=c.tract_rank)
+        self.motor = MotorBlock(
+            d, c.motor_mlp, n_columns=c.n_columns, tract_rank=c.tract_rank, use_column_mix=c.use_column_mix
+        )
 
         mid = c.core_layers // 2
 
@@ -111,6 +113,7 @@ class SOMAOrganism(nn.Module):
                 n_columns=c.n_columns,
                 tract_rank=c.tract_rank,
                 ffn_tract_rank=c.ffn_tract_rank,
+                use_column_mix=c.use_column_mix,
             )
             for i in range(c.core_layers)
         )

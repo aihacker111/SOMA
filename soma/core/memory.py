@@ -137,6 +137,7 @@ class GatedDeltaFastWeights(nn.Module):
         use_post_norm: bool = False,
         n_columns: int = 1,
         tract_rank: int = 0,
+        use_column_mix: bool = True,
     ) -> None:
         super().__init__()
         if d_model % n_heads:
@@ -150,7 +151,7 @@ class GatedDeltaFastWeights(nn.Module):
         self.q_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
         self.k_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
         self.v_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
-        self.o_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
+        self.o_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, mix_input=use_column_mix)
 
         if self.use_mem_conv:
             self.q_conv = nn.Parameter(torch.zeros(3, d_model))
@@ -358,6 +359,7 @@ class EpisodicLSRMemory(nn.Module):
         capacity: int = 256,
         n_columns: int = 1,
         tract_rank: int = 0,
+        use_column_mix: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -367,7 +369,9 @@ class EpisodicLSRMemory(nn.Module):
         self.ep_norm = RMSNorm(d_model)
         self.ep_pool_q = nn.Parameter(torch.randn(d_model) / math.sqrt(d_model))
         self.ep_key_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, orthogonal=True)
-        self.ep_val_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, orthogonal=True)
+        self.ep_val_proj = CorticalColumnLinear(
+            d_model, d_model, n_columns, tract_rank, orthogonal=True, mix_input=use_column_mix
+        )
         self.ep_q_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, orthogonal=True)
 
         # Initial beta_ep = 1.0 -> activates for cos(u, k) > 0.0 so gradients flow cleanly from step 0
@@ -698,18 +702,22 @@ class PlasticWorkingMemory(nn.Module):
         ep_capacity: int = 256,
         n_columns: int = 1,
         tract_rank: int = 0,
+        use_column_mix: bool = True,
     ) -> None:
         super().__init__()
         self.fast = (
             GatedDeltaFastWeights(
                 d_model, mem_heads, chunk_size, min_halflife, max_halflife, use_mem_conv,
-                n_columns=n_columns, tract_rank=tract_rank,
+                n_columns=n_columns, tract_rank=tract_rank, use_column_mix=use_column_mix,
             )
             if use_fast_weights
             else None
         )
         self.episodic = (
-            EpisodicLSRMemory(d_model, ep_chunk_size, ep_capacity, n_columns=n_columns, tract_rank=tract_rank)
+            EpisodicLSRMemory(
+                d_model, ep_chunk_size, ep_capacity,
+                n_columns=n_columns, tract_rank=tract_rank, use_column_mix=use_column_mix,
+            )
             if use_episodic
             else None
         )

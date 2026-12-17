@@ -16,6 +16,7 @@ from .primitives import (
     RMSNorm,
     apply_rope,
     causal_attention,
+    column_shuffle,
     forgetting_causal_attention,
     merge_heads,
     selective_causal_attention,
@@ -45,14 +46,15 @@ class DaughterWeights(NamedTuple):
 
 
 class SwiGLU(nn.Module):
-    """Dense SwiGLU (`n_columns == 1`) or Cortical Column SwiGLU (`n_columns > 1`: local columns + white-matter tract)."""
+    """Dense SwiGLU (`n_columns == 1`) or Monarch Cortical Column SwiGLU (`n_columns > 1`: local + shuffle + tract)."""
 
     def __init__(
-        self, d_model: int, hidden: int, n_columns: int = 1, tract_rank: int = 0
+        self, d_model: int, hidden: int, n_columns: int = 1, tract_rank: int = 0, use_column_mix: bool = True
     ) -> None:
         super().__init__()
         self.n_columns = max(1, int(n_columns))
         self.tract_rank = max(0, int(tract_rank)) if self.n_columns > 1 else 0
+        self.mix_columns = bool(use_column_mix) and self.n_columns > 1
 
         if self.n_columns == 1:
             self.w1 = nn.Linear(d_model, hidden, bias=False)
@@ -91,7 +93,11 @@ class SwiGLU(nn.Module):
         xc = x.unflatten(-1, (self.n_columns, self.col_d))
         gate = F.silu(torch.einsum("...gi,goi->...go", xc, self.w1_col.to(dtype)))
         val = torch.einsum("...gi,goi->...go", xc, self.w3_col.to(dtype))
-        out = torch.einsum("...go,gio->...gi", gate * val, self.w2_col.to(dtype)).flatten(-2)
+        h = gate * val
+        if self.mix_columns:
+            # Monarch association-fiber interleave: every output column reads nonlinear features from ALL columns
+            h = column_shuffle(h.flatten(-2), self.n_columns).unflatten(-1, (self.n_columns, self.col_h))
+        out = torch.einsum("...go,gio->...gi", h, self.w2_col.to(dtype)).flatten(-2)
         if self.tract_in is not None and self.tract_out is not None:
             out = out + F.linear(F.silu(F.linear(x, self.tract_in.to(dtype))), self.tract_out.to(dtype))
         return out
@@ -100,10 +106,14 @@ class SwiGLU(nn.Module):
 class MotorBlock(nn.Module):
     """Lightweight token-wise motor projection (`RMSNorm -> SwiGLU -> RMSNorm`), zero O(T^2) attention."""
 
-    def __init__(self, d_model: int, mlp_hidden: int, n_columns: int = 1, tract_rank: int = 0) -> None:
+    def __init__(
+        self, d_model: int, mlp_hidden: int, n_columns: int = 1, tract_rank: int = 0, use_column_mix: bool = True
+    ) -> None:
         super().__init__()
         self.pre_norm = RMSNorm(d_model)
-        self.ffn = SwiGLU(d_model, mlp_hidden, n_columns=n_columns, tract_rank=tract_rank)
+        self.ffn = SwiGLU(
+            d_model, mlp_hidden, n_columns=n_columns, tract_rank=tract_rank, use_column_mix=use_column_mix
+        )
         self.post_norm = RMSNorm(d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -260,6 +270,7 @@ class MHGatedDAMFFN(nn.Module):
         mode: str = "hybrid",
         n_columns: int = 1,
         tract_rank: int = 0,
+        use_column_mix: bool = True,
     ) -> None:
         super().__init__()
         if d_model % n_mem_heads != 0:
@@ -280,8 +291,8 @@ class MHGatedDAMFFN(nn.Module):
         self.xi_val = nn.ParameterList(
             [nn.Parameter(torch.randn(n_memories_per_head, self.head_dim) * scale) for _ in range(n_mem_heads)]
         )
-        self.w_gate = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
-        self.w_out = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
+        self.w_gate = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, mix_input=use_column_mix)
+        self.w_out = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, mix_input=use_column_mix)
 
         inv_sp = lambda vals: torch.tensor([math.log(math.expm1(max(v, 1e-4))) for v in vals], dtype=torch.float32)
         b_lse = torch.linspace(0.75 * math.sqrt(self.head_dim), 1.75 * math.sqrt(self.head_dim), n_mem_heads).tolist()
@@ -495,6 +506,7 @@ class UnifiedAssociativeLayer(nn.Module):
         n_columns: int = 1,
         tract_rank: int = 0,
         ffn_tract_rank: int = 0,
+        use_column_mix: bool = True,
     ) -> None:
         super().__init__()
         if mixer_type not in ("deltanet", "fox", "selective", "standard"):
@@ -515,6 +527,7 @@ class UnifiedAssociativeLayer(nn.Module):
             self.delta = GatedDeltaFastWeights(
                 d_model, mem_heads, mem_chunk_size, mem_min_halflife, mem_max_halflife,
                 use_mem_conv, use_post_norm=True, n_columns=n_cols, tract_rank=tract_rank,
+                use_column_mix=use_column_mix,
             )
             self.attn_pre_norm = self.q_norm = self.k_norm = self.o_proj = self.attn_post_norm = None
             self.qkv_proj = self.q_proj = self.kv_proj = self.f_proj = None
@@ -531,7 +544,7 @@ class UnifiedAssociativeLayer(nn.Module):
                 self.qkv_proj = None
                 self.q_proj = CorticalColumnLinear(d_model, d_model, n_cols, tract_rank)
                 self.kv_proj = nn.Linear(d_model, 2 * kv_dim, bias=False)
-                self.o_proj = CorticalColumnLinear(d_model, d_model, n_cols, tract_rank)
+                self.o_proj = CorticalColumnLinear(d_model, d_model, n_cols, tract_rank, mix_input=use_column_mix)
             else:
                 self.qkv_proj = nn.Linear(d_model, sum(self.split_sizes), bias=False)
                 self.q_proj = self.kv_proj = None
@@ -562,14 +575,16 @@ class UnifiedAssociativeLayer(nn.Module):
                 m_h = max(64, (n_memories - 2 * d_model) // 2) if n_memories > 2 * d_model else max(32, n_memories // 4)
             self.ffn = MHGatedDAMFFN(
                 d_model, n_memories_per_head=m_h, n_mem_heads=n_mem_heads, mode=dam_mode,
-                n_columns=n_cols, tract_rank=tract_rank,
+                n_columns=n_cols, tract_rank=tract_rank, use_column_mix=use_column_mix,
             )
         elif ffn_type == "hetero_dam":
             self.ffn = HeteroDAMFFN(d_model, n_memories=max(64, n_memories // 2), mode=dam_mode)
         elif ffn_type == "hybrid_dam":
             self.ffn = HybridDAMFFN(d_model, n_memories=n_memories, mode=dam_mode)
         else:
-            self.ffn = SwiGLU(d_model, mlp_hidden, n_columns=n_cols, tract_rank=ffn_tract_rank)
+            self.ffn = SwiGLU(
+                d_model, mlp_hidden, n_columns=n_cols, tract_rank=ffn_tract_rank, use_column_mix=use_column_mix
+            )
         self.ffn_post_norm = RMSNorm(d_model)
 
     @property

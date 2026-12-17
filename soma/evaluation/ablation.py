@@ -25,11 +25,13 @@ from .baseline import TransformerBaseline
 Model = Union[SOMAOrganism, TransformerBaseline]
 
 VARIANTS: Dict[str, Dict[str, Any]] = {
-    "full": {},                                                      # SOMA v6: d=512 8-Column + Thalamus + DeltaNet/FoX/MH-GDAM
-    "dense_256": {                                                   # Matched ~4.96M dense d=256 baseline (ablate Cortical Columns)
+    "full": {},                                                      # SOMA v6: d=512 8-Col Monarch + Thalamus 256 + DeltaNet/FoX/MH-GDAM
+    "dense_256": {                                                   # Matched ~4.61M dense d=256 baseline (ablate Cortical Columns)
         "d_model": 256, "thalamus_dim": 0, "n_columns": 1, "tract_rank": 0, "ffn_tract_rank": 0,
+        "use_column_mix": False, "n_kv_heads": 2,
         "motor_mlp": 384, "core_mlp": 1024, "core_memories": 2816, "niche_memories": 384, "lens_rank": 24,
     },
+    "no_monarch": {"use_column_mix": False},                         # Ablate 0-param Monarch association-fiber column mixing
     "no_tracts": {"tract_rank": 0, "ffn_tract_rank": 0},             # Ablate white-matter inter-column tracts
     "all_fox": {"core_arch": "all_fox"},                             # Replace cortical DeltaNet layers with FoX attention
     "all_selective": {"core_arch": "all_selective"},                 # v5.2 Selective Attention across all 3 core layers

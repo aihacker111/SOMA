@@ -1,19 +1,20 @@
-# SOMA v6: Columnar Multi-Tier Associative Cortex + Functional Artificial Life.
-# K=1: 4,658,673 params -> K=4: 4,978,281 params (strictly under 5,000,000 hard cap; 21,719 free).
-#   Anatomical Wiring                 : Thalamus (208 <-> 512) + 8 Cortical Columns x 64 neurons + White-Matter Tracts
+# SOMA v6: Monarch Columnar Multi-Tier Associative Cortex + Functional Artificial Life.
+# K=1: 4,658,721 params -> K=4: 4,987,545 params (strictly under 5,000,000 hard cap; 12,455 free).
+#   Anatomical Wiring                 : Thalamus (256 <-> 512) + 8 Cortical Columns x 64d + Monarch Association Fibers + Tracts
 #   Tier-1 O(d) Linear Working Memory : Multi-scale Conv-DeltaNet (Sensory + L0 & L2, 32,768 fast-weights, hl 8..1024)
-#   Tier-2 O(e^d) Non-Parametric      : Single-layer Forgetting Attention (FoX, 8x64d, L1) + 512d KV Episodic LSR2
-#   Tier-3 Compositional Generalizer  : 8-Column Gated Hybrid LSE+LSR2 DAM (7,168 protos, 896^8 states) + Epigenetic beta_k
+#   Tier-2 O(e^d) Non-Parametric      : Single-layer Forgetting Attention (FoX, 8Q/4KV x 64d, L1) + 512d KV Episodic LSR2
+#   Tier-3 Compositional Generalizer  : 8-Column Gated Hybrid LSE+LSR2 DAM (7,680 protos, 960^8 states) + Epigenetic beta_k
 #   Artificial Life                   : Late-loop branching (branch_loops=2), 5 Epigenetic Genes, RL-ATP & Apoptosis
 model:
   vocab_size: 3072
   d_model: 512
-  thalamus_dim: 208
+  thalamus_dim: 256
   n_columns: 8
-  tract_rank: 32
-  ffn_tract_rank: 64
+  tract_rank: 16
+  ffn_tract_rank: 32
+  use_column_mix: true
   n_heads: 8
-  n_kv_heads: 2
+  n_kv_heads: 4
   motor_mlp: 1024
 
   # Dual-tier sensory memory: O(d) Conv-DeltaNet (32,768 fast-weights) + O(e^d) 512d KV Episodic LSR2
@@ -30,11 +31,11 @@ model:
   use_episodic: true
   use_slots: false
 
-  # Unified 8-Column Associative Cortex (3L looped): DeltaNet+ColSwiGLU -> FoX(64d)+8-Col MH-GDAM -> DeltaNet+ColSwiGLU
+  # Unified 8-Column Monarch Associative Cortex (3L looped): DeltaNet+ColSwiGLU -> FoX(8Q/4KV)+8-Col MH-GDAM -> DeltaNet+ColSwiGLU
   core_layers: 3
   core_arch: hybrid
   core_mlp: 2560
-  core_memories: 7168
+  core_memories: 7680
   ffn_type: sandwich_mh
   dam_mode: hybrid
   niche_memories: 1024

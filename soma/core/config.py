@@ -15,15 +15,16 @@ _LEGACY_KEYS = {"emb_dim", "engram_head_dim", "use_engram", "use_ctm", "use_rela
 
 @dataclass
 class SOMAConfig:
-    # Thalamus sensory adapter & Cortical Column anatomy (8 columns x 64 neurons = 512d)
+    # Thalamus sensory adapter & Monarch Cortical Column anatomy (8 columns x 64 neurons = 512d)
     vocab_size: int = 3072
     d_model: int = 512
-    thalamus_dim: int = 208           # 0 = direct d_model embedding; >0 = Thalamus bottleneck (V <-> thalamus <-> d_model)
-    n_columns: int = 8                # 1 = dense projections; >1 = G cortical columns + white-matter tracts
-    tract_rank: int = 32              # global white-matter tract rank for CorticalColumnLinear
-    ffn_tract_rank: int = 64          # nonlinear white-matter tract rank for CorticalColumnSwiGLU
+    thalamus_dim: int = 256           # 0 = direct d_model embedding; >0 = Thalamus bottleneck (V <-> thalamus <-> d_model)
+    n_columns: int = 8                # 1 = dense projections; >1 = G cortical columns + Monarch association fibers
+    tract_rank: int = 16              # global white-matter tract rank for CorticalColumnLinear
+    ffn_tract_rank: int = 32          # nonlinear white-matter tract rank for CorticalColumnSwiGLU
+    use_column_mix: bool = True       # 0-param Monarch cortico-cortical association-fiber column mixing
     n_heads: int = 8
-    n_kv_heads: int = 2
+    n_kv_heads: int = 4
     motor_mlp: int = 1024
 
     # Dual-tier sensory associative memory: Tier-1 O(d) Conv-DeltaNet + Tier-2 O(e^d) KV Episodic LSR2
@@ -39,8 +40,8 @@ class SOMAConfig:
     # Unified Associative Cortex (looped): 2L DeltaNet + 1L FoX + Compositional 8-Column MH-GDAM + Episodic LSR2
     core_layers: int = 3
     core_arch: str = "hybrid"         # "hybrid" (DeltaNet -> FoX -> DeltaNet) | "all_fox" | "all_selective" | "all_standard"
-    core_mlp: int = 2560              # CorticalColumnSwiGLU hidden size on non-DAM layers (8 cols x 320)
-    core_memories: int = 7168         # Total MH-GDAM prototypes across n_columns heads (8 x 896 -> 896^8 states)
+    core_mlp: int = 2560              # Monarch CorticalColumnSwiGLU hidden size on non-DAM layers (8 cols x 320)
+    core_memories: int = 7680         # Total MH-GDAM prototypes across n_columns heads (8 x 960 -> 960^8 states)
     ffn_type: str = "sandwich_mh"     # "sandwich_mh" | "mh_gdam" | "sandwich" | "hetero_dam" | "hybrid_dam" | "swiglu"
     dam_mode: str = "hybrid"          # "hybrid" (LSE + Epanechnikov LSR2) | "lse" | "lsr"
     fox_min_halflife: float = 16.0

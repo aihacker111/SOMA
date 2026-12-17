@@ -38,7 +38,7 @@ For a token window `x` of length `T <= 1024` and prior cross-window memory `S`:
         * **Layer 1 ($O(e^{512}) + \text{Compositional}$):** Single-layer **Forgetting Attention (FoX, ICLR 2025)**
           (`8` heads × `head_dim = 64`, separable forget gates $\log \alpha_i - \log \alpha_j$, exact $O(t)$ KV-cache) +
           daughter low-rank Q/V lenses (`rank=24`) + **8-Column Gated Hybrid LSE+LSR2 DAM** (`MHGatedDAMFFN`: `8` columns
-          × `896` prototypes = **`7,168` prototypes**, **$896^8$ combinatorial states**) modulated by each cell's
+          × `960` prototypes = **`7,680` prototypes**, **$960^8$ combinatorial states**) modulated by each cell's
           epigenetic temperature gene $\beta_k$.
         * **Layer 2 ($O(T)$ + Private Columnar Niche):** `8-Col GatedDeltaFastWeights` +
           `CorticalColumnSwiGLU(2560, tract=64)` + daughter private **`8 × 128 = 1,024`-prototype** columnar DenseAM niche.
@@ -64,14 +64,14 @@ both `K=1` and `K=4`, across 16-token episodic chunk boundaries):
 
 | Component | K = 1 | K = 4 |
 |---|---:|---:|
-| Thalamus language adapter (`3,072 x 208 <-> 512`, tied) | 852,176 | 852,176 |
-| Motor readout (`8-Col SwiGLU 1,024 + tract 32`) | 230,400 | 230,400 |
-| Sensory memory (`8x64 Conv-DeltaNet` + `512d KV Episodic LSR2`) | 472,593 | 472,593 |
-| 8-Column Associative Cortex (`DeltaNet-ColSwiGLU -> FoX(64d)-8x896 MH-GDAM -> DeltaNet-ColSwiGLU`) | 2,985,160 | 2,985,160 |
+| Thalamus language adapter (`3,072 x 256 <-> 512`, tied) | 1,048,832 | 1,048,832 |
+| Motor readout (`8-Col Monarch SwiGLU 1,024 + tract 16`) | 214,016 | 214,016 |
+| Sensory memory (`8x64 Conv-DeltaNet` + `512d KV Episodic LSR2`) | 357,905 | 357,905 |
+| 8-Column Monarch Cortex (`DeltaNet-ColSwiGLU -> FoX(8Q/4KV)-8x960 MH-GDAM -> DeltaNet-ColSwiGLU`) | 2,919,624 | 2,919,624 |
 | Cortical engine + mother persona (`512d`) | 118,306 | 118,306 |
-| Differentiated cells (`5` genes, `rank=24` FoX lens, `8x128=1,024` columnar DAM niche) | 38 | 319,646 |
-| **Total trainable parameters** | **4,658,673** | **4,978,281** |
-| Hard cap headroom (`param_cap = 5,000,000`) | 341,327 | 21,719 |
+| Differentiated cells (`5` genes, `rank=24` FoX lens, `8x128=1,024` columnar DAM niche) | 38 | 328,862 |
+| **Total trainable parameters** | **4,658,721** | **4,987,545** |
+| Hard cap headroom (`param_cap = 5,000,000`) | 341,279 | 12,455 |
 | Dynamic live memory (`32,768` DeltaNet fw + `256x512` KV Episodic) | 0 params | 0 params |
 
 Every optional switch (`use_slots`, `use_step_emb`, `ouro_weight`) is off by default so **zero** untrained parameters
@@ -119,5 +119,5 @@ Verified on both unit fixtures (`93/93 pytest`) and the full-scale 4.98M `config
 4. **Mitosis Newborn Invariance:** Budding a daughter from Mother preserves logits to `5.71e-6` at full 4.98M scale
    (even with `NUM_GENES=5`, `4D` columnar niche, and `mutation_std=0.02`); cloning a daughter splits its vote exactly.
 5. **Hybrid LSE + Epanechnikov LSR2 Exact Gradient & Zero Dead Parameters:** Custom `HybridDAMFFN` energy gradient
-   matches `torch.autograd.grad` to `1.07e-6`, and all `4,978,281` parameters at `K=4` receive live gradients (`0` silent
+   matches `torch.autograd.grad` to `1.07e-6`, and all `4,987,545` parameters at `K=4` receive live gradients (`0` silent
    parameters, `28` 3D cortical column matrices orthogonalized independently by Muon).
