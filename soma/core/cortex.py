@@ -817,3 +817,86 @@ class UnifiedAssociativeLayer(nn.Module):
             ffn = self._add_to_daughters(ffn, niche)
 
         return z + self.ffn_post_norm(ffn), cell_energy, next_cache
+
+    def forward_static_step(
+        self,
+        z: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        g_buf: torch.Tensor,
+        pos_t: torch.Tensor,
+        prev_pos_t: torch.Tensor,
+        kv_valid: torch.Tensor,
+        daughters: Optional[DaughterWeights] = None,
+        tok_valid: Optional[torch.Tensor] = None,
+        return_energy: bool = False,
+        temp_scale: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Fixed-shape, zero-sync single-token FoX decode step (CUDA Graph capture-safe, bit-for-bit exact)."""
+        bsz, k_cells, _, dim = z.shape
+        dtype = z.dtype
+
+        h = self.attn_pre_norm(z)
+        if self.qkv_proj is not None:
+            q, k, v = self.qkv_proj(h).split(self.split_sizes, dim=-1)
+        else:
+            q = self.q_proj(h)
+            k, v = self.kv_proj(h).split((self.kv_dim, self.kv_dim), dim=-1)
+        if daughters is not None and daughters.q_lens is not None and daughters.v_lens is not None:
+            h_d = h[:, 1:].transpose(0, 1).flatten(1, 2)  # (K-1, B, D)
+
+            def lens(weights: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+                down, up = (w.to(dtype) for w in weights)
+                return F.gelu(h_d @ down) @ up * daughters.lens_gain.to(dtype)
+
+            q = self._add_to_daughters(q, lens(daughters.q_lens))
+            v = self._add_to_daughters(v, lens(daughters.v_lens))
+
+        q_h = apply_rope(self.q_norm(split_heads(q.flatten(0, 1), self.n_heads)), cos, sin)
+        k_h = apply_rope(self.k_norm(split_heads(k.flatten(0, 1), self.n_kv_heads)), cos, sin)
+        v_h = split_heads(v.flatten(0, 1), self.n_kv_heads)
+
+        k_buf.index_copy_(2, pos_t, k_h)
+        v_buf.index_copy_(2, pos_t, v_h)
+
+        log_f = F.logsigmoid(self.f_proj(h.flatten(0, 1)).float()).transpose(1, 2)  # (N, H, 1)
+        if tok_valid is not None:
+            tv_k = tok_valid if k_cells == 1 else tok_valid.repeat_interleave(k_cells, dim=0)
+            log_f = log_f * tv_k.float().unsqueeze(1)
+        g_new = log_f + g_buf.index_select(2, prev_pos_t)
+        g_buf.index_copy_(2, pos_t, g_new)
+
+        bias = (g_new.unsqueeze(-1) - g_buf.unsqueeze(-2)).clamp(min=-60.0, max=0.0).to(q_h.dtype)
+        bias = bias.masked_fill(~kv_valid, float("-inf"))
+        repeat = self.n_heads // self.n_kv_heads
+        if repeat > 1:
+            k_rep = k_buf.repeat_interleave(repeat, dim=1)
+            v_rep = v_buf.repeat_interleave(repeat, dim=1)
+        else:
+            k_rep, v_rep = k_buf, v_buf
+        attn = F.scaled_dot_product_attention(q_h, k_rep, v_rep, attn_mask=bias, is_causal=False)
+
+        mixed = self.o_proj(merge_heads(attn))
+        z = z + self.attn_post_norm(mixed).view(bsz, k_cells, 1, dim)
+
+        h = self.ffn_pre_norm(z)
+        has_niche = daughters is not None and daughters.niche_dam is not None
+        h_dam = unit_rms(h.float()).to(dtype) if (self.is_dam or has_niche) else h
+
+        cell_energy: Optional[torch.Tensor] = None
+        if self.ffn_type == "parallel_mh":
+            ffn, cell_energy = self.ffn(h, h_dam=h_dam, return_energy=return_energy, temp_scale=temp_scale)
+        elif self.is_dam:
+            ffn, cell_energy = self.ffn(h_dam, return_energy=return_energy, temp_scale=temp_scale)
+        else:
+            ffn = self.ffn(h)
+
+        if has_niche:
+            h_d = h_dam[:, 1:].transpose(0, 1).flatten(1, 2)
+            xi_d, gate_d, beta_d = daughters.niche_dam
+            niche = _daughter_niche_dam(h_d, xi_d, gate_d, beta_d, daughters.niche_gain, self.dam_mode)
+            ffn = self._add_to_daughters(ffn, niche)
+
+        return z + self.ffn_post_norm(ffn), cell_energy

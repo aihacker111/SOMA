@@ -24,7 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..core import SOMAOrganism, save_checkpoint
-from ..core.generation import generate_batch, score_responses
+from ..core.generation import clear_decode_graphs, generate_batch, score_responses
 from ..corpus.loaders import Batch, ChatLoader, PreferenceLoader, ReasoningTaskPool, pad_rows, read_jsonl
 from ..corpus.prepare import DPO_PAIRS, GSM8K_TASKS, SFT_VAL
 from ..corpus.sources import synthetic_conversation
@@ -633,6 +633,7 @@ def run_evolve_rl(
             while births and step >= births[0]:
                 births.pop(0)
                 report, remap = engine.tournament_mitosis(model, make_selection_batch(step), tournament_candidates)
+                clear_decode_graphs(model)
                 rebuild_after_mitosis(optimizer, model, remap, lr=step_lr, **optim_args)
                 if runtime.device.type == "cuda":
                     torch.cuda.empty_cache()

@@ -73,6 +73,63 @@ def test_fast_rollout_matches_reference_decoder_bit_for_bit(tokenizer, think_mod
         assert f.fp_residual == pytest.approx(r.fp_residual, abs=1e-5)
 
 
+@pytest.mark.parametrize("cells", [1, 4])
+def test_static_cortex_runner_matches_full_forward_and_tracks_live_weights(tokenizer, cells):
+    """Static single-token FoX runner (used by CUDA Graph) must match full forward and reflect in-place weight edits."""
+    import copy
+    from soma.core.generation import _STATIC_RUNNERS, clear_decode_graphs
+    from soma.core.morphogenesis import bud_cell
+
+    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=cells, default_loops=4, branch_loops=2)
+    prompt = tokenizer.encode_prompt([{"role": "user", "content": "Compute 19 + 27 - 8 step by step."}])
+    past = torch.tensor([tokenizer.encode_history([{"role": "user", "content": "My lucky number is 42."}])])
+    with torch.no_grad():
+        state = model.encode_memory(past)
+
+    # First rollout populates the static runner cache; must match reference decoder bit-for-bit
+    fast1 = generate_batch(
+        model, prompt, temperatures=[0.0, 0.0], max_new_tokens=24, loops=4,
+        mem_state=state, think_mode="auto", max_think_tokens=8, fast_rollout=True,
+    )
+    ref1 = generate_batch(
+        model, prompt, temperatures=[0.0, 0.0], max_new_tokens=24, loops=4,
+        mem_state=state, think_mode="auto", max_think_tokens=8, fast_rollout=False,
+    )
+    assert model in _STATIC_RUNNERS and len(_STATIC_RUNNERS[model]) == 1
+    for f, r in zip(fast1, ref1):
+        assert f.gen_ids == r.gen_ids
+        assert f.fp_residual == pytest.approx(r.fp_residual, abs=1e-5)
+
+    # In-place weight update (like AdamW.step()) must be read immediately by the cached runner
+    with torch.no_grad():
+        model.motor.ffn.w2_col.add_(0.15)
+    fast2 = generate_batch(
+        model, prompt, temperatures=[0.0, 0.0], max_new_tokens=16, loops=4,
+        mem_state=state, fast_rollout=True,
+    )
+    ref2 = generate_batch(
+        model, prompt, temperatures=[0.0, 0.0], max_new_tokens=16, loops=4,
+        mem_state=state, fast_rollout=False,
+    )
+    for f, r in zip(fast2, ref2):
+        assert f.gen_ids == r.gen_ids
+        assert f.fp_residual == pytest.approx(r.fp_residual, abs=1e-5)
+
+    # deepcopy must still work even with active cached runners (WeakKeyDictionary isolation)
+    cloned = copy.deepcopy(model)
+    assert cloned.num_cells == model.num_cells
+
+    # Mitosis must automatically invalidate old runner and match reference at K+1
+    if cells < model.cfg.max_cells:
+        bud_cell(model, parent=0, mutation_std=0.025, seed=99)
+        fast3 = generate_batch(model, prompt, temperatures=[0.0, 0.0], max_new_tokens=12, loops=4, fast_rollout=True)
+        ref3 = generate_batch(model, prompt, temperatures=[0.0, 0.0], max_new_tokens=12, loops=4, fast_rollout=False)
+        for f, r in zip(fast3, ref3):
+            assert f.gen_ids == r.gen_ids
+    clear_decode_graphs(model)
+    assert len(_STATIC_RUNNERS.get(model, {})) == 0
+
+
 def test_think_modes(model, tokenizer, prompt):
     thought, answer = tokenizer.encode_raw("1 + 1 = 2"), tokenizer.encode_raw("It is 2.")
     endless = [tokenizer.THINK_ID, *thought * 20]

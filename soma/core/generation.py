@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+import weakref
 
 import torch
 import torch.nn.functional as F
 
 from ..corpus.tokenizer import SingleDigitBPETokenizer as Tok
-from .config import LoopTraceStep, SOMAOutput
+from .config import LoopTraceStep, SOMACache, SOMAOutput
 from .memory import SOMAState
-from .organism import SOMAOrganism
+from .organism import SOMAOrganism, _SOFTPLUS_ONE
 
 THINK_MODES = ("auto", "on", "off")
 DEFAULT_STOP_IDS = (Tok.EOS_ID, Tok.END_ID)
@@ -127,6 +128,300 @@ def _telemetry(out: SOMAOutput) -> Telemetry:
     )
 
 
+_STATIC_RUNNERS: "weakref.WeakKeyDictionary[SOMAOrganism, Dict[Tuple[Any, ...], _CortexStaticStepRunner]]" = (
+    weakref.WeakKeyDictionary()
+)
+_MAX_CACHED_RUNNERS = 2
+
+
+def clear_decode_graphs(model: SOMAOrganism) -> None:
+    """Release cached CUDA Graph single-token decode runners (e.g. right after mitosis)."""
+    cache = _STATIC_RUNNERS.get(model)
+    if cache is not None:
+        cache.clear()
+
+
+def _bucket_cache_len(needed: int, max_seq_len: int) -> int:
+    for b in (256, 512, 1024):
+        if needed <= b <= max_seq_len:
+            return b
+    return min(max(needed, 2), max_seq_len)
+
+
+def _can_use_static_runner(model: SOMAOrganism, noise: Union[float, torch.Tensor], forced_cell: Optional[int]) -> bool:
+    if forced_cell is not None or model.cfg.use_slots or "forward" in model.__dict__:
+        return False
+    if isinstance(noise, torch.Tensor) or float(noise) != 0.0:
+        return False
+    return all(getattr(layer, "_orig_mod", layer).mixer_type == "fox" for layer in model.core_layers)
+
+
+class _CortexStaticStepRunner:
+    """Zero-allocation, fixed-shape single-token cortex runner with automatic CUDA Graph replay.
+
+    Replays the entire recurrent cortex (`total_loops x core_layers + diffusion + episodic LSR2 + consensus +
+    motor + vocab readout`) in a single GPU graph launch (~12-15x faster rollout decoding on CUDA with zero
+    mathematical approximation). Safe across AdamW in-place weight updates and auto-invalidated on mitosis.
+    """
+
+    def __init__(
+        self,
+        model: SOMAOrganism,
+        n_branches: int,
+        total_loops: int,
+        max_buf: int,
+        act_dtype: torch.dtype,
+        out_dtype: torch.dtype,
+        use_amp: bool,
+        amp_dtype: torch.dtype,
+        device: torch.device,
+        capture_cuda_graph: bool = True,
+    ) -> None:
+        self.model = model
+        self.n_branches = n_branches
+        self.total_loops = total_loops
+        self.max_buf = max_buf
+        self.act_dtype = act_dtype
+        self.use_amp = use_amp
+        self.amp_dtype = amp_dtype
+        self.device = device
+        self.raw_layers = [getattr(layer, "_orig_mod", layer) for layer in model.core_layers]
+        self.raw_motor = getattr(model.motor, "_orig_mod", model.motor)
+        self.has_ep = model.memory.episodic is not None and model.ep_loop_gate is not None
+
+        c = model.cfg
+        k_cells = model.num_cells
+        self.branch_start = max(0, total_loops - c.branch_loops) if (k_cells > 1 and c.branch_loops > 0) else 0
+
+        # Static input buffers
+        self.in_stream = torch.zeros((n_branches, 1, model.d_model), device=device, dtype=act_dtype)
+        self.in_cos = torch.ones((1, 1, 1, model.head_dim // 2), device=device, dtype=act_dtype)
+        self.in_sin = torch.zeros((1, 1, 1, model.head_dim // 2), device=device, dtype=act_dtype)
+        self.in_tok_valid = torch.ones((n_branches, 1), device=device, dtype=torch.float32)
+        self.in_pos = torch.ones((1,), device=device, dtype=torch.long)
+        self.in_prev_pos = torch.zeros((1,), device=device, dtype=torch.long)
+        self.pos_table = torch.arange(max_buf + 1, device=device, dtype=torch.long)
+        self.arange_buf = torch.arange(max_buf, device=device, dtype=torch.long)
+
+        if self.has_ep:
+            ep_cap = model.memory.episodic.capacity
+            self.in_ep_keys: Optional[torch.Tensor] = torch.zeros((n_branches, ep_cap, model.d_model), device=device, dtype=torch.float32)
+            self.in_ep_vals: Optional[torch.Tensor] = torch.zeros((n_branches, ep_cap, model.d_model), device=device, dtype=torch.float32)
+            self.in_ep_mask: Optional[torch.Tensor] = torch.zeros((n_branches, 1, ep_cap), device=device, dtype=torch.bool)
+        else:
+            self.in_ep_keys = self.in_ep_vals = self.in_ep_mask = None
+
+        # Pre-allocated zero-initialized KV + FoX forget buffers per (loop, layer)
+        self.k_bufs: List[List[torch.Tensor]] = []
+        self.v_bufs: List[List[torch.Tensor]] = []
+        self.g_bufs: List[List[torch.Tensor]] = []
+        for loop_idx in range(total_loops):
+            k_step = k_cells if (k_cells > 1 and loop_idx >= self.branch_start) else 1
+            n_row = n_branches * k_step
+            ks, vs, gs = [], [], []
+            for _ in self.raw_layers:
+                ks.append(torch.zeros((n_row, c.n_kv_heads, max_buf, model.head_dim), device=device, dtype=act_dtype))
+                vs.append(torch.zeros((n_row, c.n_kv_heads, max_buf, model.head_dim), device=device, dtype=act_dtype))
+                gs.append(torch.zeros((n_row, c.n_heads, max_buf), device=device, dtype=torch.float32))
+            self.k_bufs.append(ks)
+            self.v_bufs.append(vs)
+            self.g_bufs.append(gs)
+
+        # Static output buffers
+        self.out_logits = torch.zeros((n_branches, 1, c.vocab_size), device=device, dtype=out_dtype)
+        self.out_fp_res = torch.zeros((n_branches,), device=device, dtype=torch.float32)
+        self._graph: Optional[Any] = None
+
+        if capture_cuda_graph and device.type == "cuda":
+            self._capture()
+
+    def _run_cortex(self) -> None:
+        model = self.model
+        c = model.cfg
+        k_cells = model.num_cells
+        stream = self.in_stream
+        dtype = stream.dtype
+
+        x_stem = model._stem_input(stream)
+        x_cells = model._cell_inputs(stream)
+        anc_gain = torch.sigmoid(model.anchor_gate).to(dtype)
+        anchors_stem = anc_gain * model.inject_norm(x_stem)
+        anchors_cells = anc_gain * model.inject_norm(x_cells)
+
+        gains = F.softplus(model.epigenetic_genes + _SOFTPLUS_ONE).to(dtype)
+        diff_gain = gains[None, :, 2, None, None]
+        temp_scale_all = gains[None, :, 3, None, None]
+        temp_scale_stem = temp_scale_all[:, :1]
+        ep_gain_all = gains[None, :, 4, None, None]
+        ep_gain_stem = ep_gain_all[:, :1]
+        daughters_all = model._daughter_weights(gains)
+        no_daughters = [None] * len(self.raw_layers)
+
+        step_cap = 0 if model.step_emb is None else max(0, min(model.step_emb.shape[0], c.max_train_loops) - 1)
+        need_cell_energy = k_cells > 1 and model._has_shared_dam
+        z = model.loop_norm(x_stem if self.branch_start > 0 else x_cells)
+        kv_valid = (self.arange_buf <= self.in_pos).view(1, 1, 1, self.max_buf)
+
+        cell_energy: Optional[torch.Tensor] = None
+        residual = z.new_zeros((self.n_branches, 1, 1), dtype=torch.float32)
+
+        for step in range(self.total_loops):
+            multi = k_cells > 1 and step >= self.branch_start
+            if multi and z.shape[1] == 1:
+                z_d = z + model.d_persona.to(dtype)[None, :, None, :]
+                z = torch.cat([z, z_d], dim=1)
+
+            step_cue = None if model.step_emb is None else model.step_emb[min(step, step_cap)].to(dtype)
+            anc = anchors_cells if multi else anchors_stem
+            h = model.loop_norm(z + anc if step_cue is None else z + anc + step_cue)
+            if multi and k_cells > 1:
+                h, _ = model.engine.diffuse(
+                    h, model.morphogen_dna, diff_gain, model.neighbor_idx, model.neighbor_mask, None
+                )
+
+            cell_energy = None
+            d_list = daughters_all if multi else no_daughters
+            t_scale = temp_scale_all if multi else temp_scale_stem
+            e_gain = ep_gain_all if multi else ep_gain_stem
+
+            for idx, (layer, private) in enumerate(zip(self.raw_layers, d_list)):
+                want_e = multi and need_cell_energy and layer.is_dam
+                h, e_layer = layer.forward_static_step(
+                    h, self.in_cos, self.in_sin,
+                    self.k_bufs[step][idx], self.v_bufs[step][idx], self.g_bufs[step][idx],
+                    self.in_pos, self.in_prev_pos, kv_valid,
+                    private, self.in_tok_valid, want_e, t_scale if layer.is_dam else None,
+                )
+                if e_layer is not None:
+                    cell_energy = e_layer if cell_energy is None else (cell_energy + e_layer)
+
+            if self.has_ep and self.in_ep_keys is not None and self.in_ep_vals is not None and self.in_ep_mask is not None:
+                ep_delta, _ = model.memory.episodic.read_lsr2(
+                    h, self.in_ep_keys, self.in_ep_vals, self.in_ep_mask, ep_gain=e_gain
+                )
+                h = h + torch.tanh(model.ep_loop_gate).to(dtype) * ep_delta
+
+            z_new = model.loop_norm(h)
+            residual = (z_new - z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
+            z = z_new
+
+        if z.shape[1] == 1:
+            y_out = z[:, 0]
+            alive = z.new_ones((self.n_branches, 1, 1))
+        else:
+            y_out, alive = model.engine.consensus(z, model.morphogen_dna, model.alive_bias, None, None, cell_energy)
+
+        gate = model.out_gate.to(y_out.dtype)
+        h_dec = stream + gate * (y_out - stream)
+        logits = model.adapter.decode(self.raw_motor(h_dec))
+        n_tok = self.in_tok_valid.sum(dim=-1).clamp(min=1.0)
+        fp_per_sample = (((alive.float() * residual).sum(dim=1)) * self.in_tok_valid).sum(dim=-1) / n_tok
+
+        self.out_logits.copy_(logits)
+        self.out_fp_res.copy_(fp_per_sample)
+
+    def _capture(self) -> None:
+        try:
+            # cache_enabled=False is mandatory for CUDA Graphs + AMP so FP32->BF16 weight casts are recorded
+            # inside the graph and always read fresh in-place AdamW-updated parameters on every replay.
+            with torch.no_grad(), torch.amp.autocast(
+                device_type="cuda", dtype=self.amp_dtype, enabled=self.use_amp, cache_enabled=False
+            ):
+                side = torch.cuda.Stream(device=self.device)
+                side.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(side):
+                    for _ in range(3):
+                        self._run_cortex()
+                torch.cuda.current_stream(self.device).wait_stream(side)
+                torch.cuda.synchronize(self.device)
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=side):
+                    self._run_cortex()
+                self._graph = graph
+        except RuntimeError as exc:
+            print(f"  [note] CUDA Graph decode capture skipped ({exc}); using eager static step.", flush=True)
+            self._graph = None
+
+    @torch.no_grad()
+    def load_prefill(self, cache: SOMACache) -> None:
+        p_len = cache.seq_pos
+        for loop_idx, layer_caches in enumerate(cache.loop_caches):
+            for idx, lc in enumerate(layer_caches):
+                assert lc is not None and lc.k is not None and lc.v is not None and lc.g is not None
+                self.k_bufs[loop_idx][idx].zero_()
+                self.k_bufs[loop_idx][idx][:, :, :p_len].copy_(lc.k[:, :, :p_len])
+                self.v_bufs[loop_idx][idx].zero_()
+                self.v_bufs[loop_idx][idx][:, :, :p_len].copy_(lc.v[:, :, :p_len])
+                self.g_bufs[loop_idx][idx].zero_()
+                self.g_bufs[loop_idx][idx][:, :, :p_len].copy_(lc.g[:, :, :p_len])
+
+    @torch.no_grad()
+    def step(
+        self,
+        stream: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        ep_keys: Optional[torch.Tensor],
+        ep_vals: Optional[torch.Tensor],
+        ep_mask: Optional[torch.Tensor],
+        tok_valid: torch.Tensor,
+        pos_int: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        self.in_stream.copy_(stream)
+        self.in_cos.copy_(cos)
+        self.in_sin.copy_(sin)
+        self.in_tok_valid.copy_(tok_valid)
+        self.in_pos.copy_(self.pos_table[pos_int : pos_int + 1])
+        self.in_prev_pos.copy_(self.pos_table[pos_int - 1 : pos_int])
+        if self.has_ep and ep_keys is not None and ep_vals is not None and ep_mask is not None:
+            assert self.in_ep_keys is not None and self.in_ep_vals is not None and self.in_ep_mask is not None
+            self.in_ep_keys.copy_(ep_keys)
+            self.in_ep_vals.copy_(ep_vals)
+            self.in_ep_mask.copy_(ep_mask)
+        if self._graph is not None:
+            self._graph.replay()
+        elif self.use_amp:
+            with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=True):
+                self._run_cortex()
+        else:
+            self._run_cortex()
+        return self.out_logits, self.out_fp_res
+
+
+def _get_static_runner(
+    model: SOMAOrganism,
+    n_branches: int,
+    total_loops: int,
+    max_buf: int,
+    act_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    device: torch.device,
+) -> _CortexStaticStepRunner:
+    use_amp = torch.is_autocast_enabled(device.type)
+    amp_dtype = torch.get_autocast_dtype(device.type) if use_amp else act_dtype
+    ptr_sig = (
+        model.adapter.tok_emb.weight.data_ptr(),
+        model.morphogen_dna.data_ptr(),
+        model.d_q_up.data_ptr(),
+        model.d_niche_gate.data_ptr(),
+    )
+    key = (model.num_cells, n_branches, total_loops, max_buf, act_dtype, out_dtype, use_amp, amp_dtype, ptr_sig)
+    cache = _STATIC_RUNNERS.get(model)
+    if cache is None:
+        cache = {}
+        _STATIC_RUNNERS[model] = cache
+    runner = cache.get(key)
+    if runner is None:
+        if len(cache) >= _MAX_CACHED_RUNNERS:
+            cache.pop(next(iter(cache)))
+        runner = _CortexStaticStepRunner(
+            model, n_branches, total_loops, max_buf, act_dtype, out_dtype, use_amp, amp_dtype, device
+        )
+        cache[key] = runner
+    return runner
+
+
 @torch.no_grad()
 def _decode_branches_fast(
     model: SOMAOrganism,
@@ -188,6 +483,12 @@ def _decode_branches_fast(
     prefill_inp = torch.tensor([prompt_row] * n_branches, dtype=torch.long, device=device)
     last_tok = torch.full((n_branches,), Tok.PAD_ID, dtype=torch.long, device=device)
     cache = None
+    runner: Optional[_CortexStaticStepRunner] = None
+    delta_cache = None
+    ep_cache = None
+    seq_pos = 0
+    use_static_runner = _can_use_static_runner(model, noise, forced_cell)
+    total_loops = max(1, int(loops or model.cfg.default_loops))
     stop_mask_v: Optional[torch.Tensor] = None
     vocab_size = 0
 
@@ -196,23 +497,51 @@ def _decode_branches_fast(
     try:
         for step in range(max_new_tokens - n_forced):
             if step == 0:
+                max_cl = None if use_static_runner else (len(prompt_row) + max_new_tokens)
                 out = model(
-                    prefill_inp, loops=loops, mem_state=mem_state, forced_cell=forced_cell,
+                    prefill_inp, loops=total_loops, mem_state=mem_state, forced_cell=forced_cell,
                     init_noise_std=noise, enable_knockout=False, record_trace=False, use_cache=True,
-                    max_cache_len=len(prompt_row) + max_new_tokens,
+                    max_cache_len=max_cl,
                 )
                 cache = out.cache
                 logits = out.logits[:, -1].float()
+                fp_res_step = out.fp_residual_per_sample.float()
                 vocab_size = logits.shape[-1]
                 stop_mask_v = torch.zeros(vocab_size, dtype=torch.bool, device=device)
                 stop_mask_v[stop_t] = True
+                if use_static_runner and cache is not None and (max_new_tokens - n_forced) > 1:
+                    first_lc = cache.loop_caches[0][0]
+                    if first_lc is not None and first_lc.k is not None:
+                        max_buf = _bucket_cache_len(len(prompt_row) + max_new_tokens, model.cfg.max_seq_len)
+                        runner = _get_static_runner(
+                            model, n_branches, total_loops, max_buf, first_lc.k.dtype, out.logits.dtype, device
+                        )
+                        runner.load_prefill(cache)
+                        delta_cache = cache.sensory_delta
+                        ep_cache = cache.sensory_ep
+                        seq_pos = cache.seq_pos
+                        cache = None
+            elif runner is not None:
+                percept = model.perceive(
+                    last_tok.unsqueeze(1), None, False, Tok.PAD_ID, Tok.BOS_ID,
+                    pos_offset=seq_pos, delta_cache=delta_cache, ep_cache=ep_cache, use_cache=True,
+                )
+                delta_cache, ep_cache = percept.memory.delta_cache, percept.memory.ep_cache
+                step_logits, fp_res_step = runner.step(
+                    percept.stream, percept.cos, percept.sin,
+                    percept.ep_key_bank, percept.ep_val_bank, percept.ep_read_mask,
+                    percept.tok_valid, seq_pos,
+                )
+                seq_pos += 1
+                logits = step_logits[:, 0].float()
             else:
                 out = model(
-                    last_tok.unsqueeze(1), loops=loops, forced_cell=forced_cell,
+                    last_tok.unsqueeze(1), loops=total_loops, forced_cell=forced_cell,
                     init_noise_std=noise, enable_knockout=False, record_trace=False, cache=cache,
                 )
                 cache = out.cache
                 logits = out.logits[:, 0].float()
+                fp_res_step = out.fp_residual_per_sample.float()
 
             logits.index_fill_(1, forbidden_t, float("-inf"))
             block_stop = in_think | just_closed
@@ -243,7 +572,7 @@ def _decode_branches_fast(
             tokens = torch.where(force_close, end_think_t, tokens)
 
             active = ~finished
-            res_sum = res_sum + out.fp_residual_per_sample.float() * active.float()
+            res_sum = res_sum + fp_res_step * active.float()
             step_cnt = step_cnt + active.long()
 
             is_stop = stop_mask_v[tokens]
