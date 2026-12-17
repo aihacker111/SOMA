@@ -13,14 +13,15 @@ from soma.core.primitives import causal_conv3
 def sequential_reference(fast: GatedDeltaFastWeights, x: torch.Tensor):
     """The recurrence written out token by token, straight from its definition."""
     xn = fast.norm(x)
-    q_in, k_in = fast.q_proj(xn), fast.k_proj(xn)
+    q_in, k_in, v_in = fast.q_proj(xn), fast.k_proj(xn), fast.v_proj(xn)
     if fast.use_mem_conv:
-        q_in = causal_conv3(q_in, fast.q_conv)
-        k_in = causal_conv3(k_in, fast.k_conv)
+        q_in = F.silu(causal_conv3(q_in, fast.q_conv)[0])
+        k_in = F.silu(causal_conv3(k_in, fast.k_conv)[0])
+        v_in = F.silu(causal_conv3(v_in, fast.v_conv)[0])
     q, k = F.normalize(fast._heads(q_in), dim=-1), F.normalize(fast._heads(k_in), dim=-1)
-    v = fast._heads(fast.v_proj(xn))
+    v = fast._heads(v_in)
     alpha = torch.sigmoid(fast.alpha_proj(xn)).transpose(1, 2)
-    beta = torch.sigmoid(fast.beta_proj(xn)).transpose(1, 2).clamp(max=0.95)
+    beta = (2.0 * torch.sigmoid(fast.beta_proj(xn))).transpose(1, 2).clamp(max=1.95)
     w = torch.zeros(x.shape[0], fast.n_heads, fast.head_dim, fast.head_dim)
     out = []
     for t in range(x.shape[1]):
@@ -28,10 +29,11 @@ def sequential_reference(fast: GatedDeltaFastWeights, x: torch.Tensor):
         surprise = v[:, :, t] - torch.einsum("bhij,bhj->bhi", w, k[:, :, t])
         w = w + beta[..., t, None, None] * torch.einsum("bhi,bhj->bhij", surprise, k[:, :, t])
         out.append(torch.einsum("bhij,bhj->bhi", w, q[:, :, t]))
-    read = torch.stack(out, dim=2).transpose(1, 2).flatten(2)
-    if fast.post_norm is not None:
-        read = fast.post_norm(read)
-    return x + torch.tanh(fast.fast_gate) * fast.o_proj(read), w
+    read = fast.out_norm(torch.stack(out, dim=2)).transpose(1, 2).flatten(2)
+    proj = fast.o_proj(read * F.silu(fast.g_proj(xn)))
+    if fast.res_scale is not None:
+        return x + fast.res_scale * proj, w
+    return x + torch.tanh(fast.fast_gate) * proj, w
 
 
 @pytest.fixture
@@ -226,3 +228,25 @@ def test_memory_learns_to_answer_from_the_previous_window():
             logits, answer = episode(1024, use_state)
             accuracy[use_state] = float((logits.argmax(-1) == answer).float().mean())
     assert accuracy[True] > 0.8 and accuracy[False] < 0.2, accuracy
+
+
+@torch.no_grad()
+def test_gated_deltanet_householder_beta_above_one_matches_sequential():
+    """Verify negative-eigenvalue Householder regime (beta in (1, 1.95)) is exact across WY chunking and caching."""
+    module = GatedDeltaFastWeights(d_model=32, n_heads=4, chunk_size=8, use_mem_conv=True, use_post_norm=True).eval()
+    nn.init.normal_(module.alpha_proj.weight, std=0.3)
+    nn.init.normal_(module.beta_proj.weight, std=0.5)
+    nn.init.constant_(module.beta_proj.bias, 1.5)  # 2 * sigmoid(1.5) ~ 1.64 (Householder sign-flip regime!)
+    x = torch.randn(2, 29, 32)
+    out, state, mean_beta = module(x)
+    assert mean_beta > 1.2, f"Expected Householder beta > 1.2, got {mean_beta}"
+    ref_out, ref_state = sequential_reference(module, x)
+    assert torch.allclose(out, ref_out, atol=1e-4) and torch.allclose(state, ref_state, atol=1e-4)
+
+    pre, cache, _ = module.forward_cached(x[:, :13])
+    parts = [pre]
+    for t in range(13, x.shape[1]):
+        step_out, cache, _ = module.forward_cached(x[:, t : t + 1], cache=cache)
+        parts.append(step_out)
+    assert torch.allclose(torch.cat(parts, dim=1), out, atol=1e-4)
+    assert torch.allclose(cache.fast_weights, state, atol=1e-4)

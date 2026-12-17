@@ -104,7 +104,7 @@ class SwiGLU(nn.Module):
 
 
 class MotorBlock(nn.Module):
-    """Lightweight token-wise motor projection (`RMSNorm -> SwiGLU -> RMSNorm`), zero O(T^2) attention."""
+    """Lightweight token-wise motor projection (`RMSNorm -> SwiGLU -> LayerScale`), zero O(T^2) attention."""
 
     def __init__(
         self, d_model: int, mlp_hidden: int, n_columns: int = 1, tract_rank: int = 0, use_column_mix: bool = True
@@ -114,10 +114,10 @@ class MotorBlock(nn.Module):
         self.ffn = SwiGLU(
             d_model, mlp_hidden, n_columns=n_columns, tract_rank=tract_rank, use_column_mix=use_column_mix
         )
-        self.post_norm = RMSNorm(d_model)
+        self.res_scale = nn.Parameter(torch.full((d_model,), 0.50))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.post_norm(self.ffn(self.pre_norm(x)))
+        return x + self.res_scale.to(x.dtype) * self.ffn(self.pre_norm(x))
 
 
 class HybridDAMFFN(nn.Module):
@@ -291,6 +291,7 @@ class MHGatedDAMFFN(nn.Module):
         self.xi_val = nn.ParameterList(
             [nn.Parameter(torch.randn(n_memories_per_head, self.head_dim) * scale) for _ in range(n_mem_heads)]
         )
+        self.val_norm = RMSNorm(self.head_dim)
         self.w_gate = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, mix_input=use_column_mix)
         self.w_out = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, mix_input=use_column_mix)
 
@@ -353,7 +354,7 @@ class MHGatedDAMFFN(nn.Module):
                 )
                 energy = e_lsr if energy is None else energy + e_lsr
 
-        retrieved = torch.bmm(w_tot.to(dtype), v_mat)                           # (Hm, N, Dh)
+        retrieved = self.val_norm(torch.bmm(w_tot.to(dtype), v_mat))              # (Hm, N, Dh) balanced across betas
         r_cat = retrieved.transpose(0, 1).reshape(*lead, self.d_model)
         out = F.softplus(self.raw_eta).to(dtype) * (F.silu(self.w_gate(u)) * self.w_out(r_cat))
         out_e = None if energy is None else energy.sum(dim=0).view(*lead)
@@ -529,7 +530,7 @@ class UnifiedAssociativeLayer(nn.Module):
                 use_mem_conv, use_post_norm=True, n_columns=n_cols, tract_rank=tract_rank,
                 use_column_mix=use_column_mix,
             )
-            self.attn_pre_norm = self.q_norm = self.k_norm = self.o_proj = self.attn_post_norm = None
+            self.attn_pre_norm = self.q_norm = self.k_norm = self.o_proj = self.attn_scale = None
             self.qkv_proj = self.q_proj = self.kv_proj = self.f_proj = None
         else:
             self.delta = None
@@ -549,7 +550,7 @@ class UnifiedAssociativeLayer(nn.Module):
                 self.qkv_proj = nn.Linear(d_model, sum(self.split_sizes), bias=False)
                 self.q_proj = self.kv_proj = None
                 self.o_proj = nn.Linear(d_model, d_model, bias=False)
-            self.attn_post_norm = RMSNorm(d_model)
+            self.attn_scale = nn.Parameter(torch.full((d_model,), 0.35))
 
             if mixer_type == "fox":
                 self.f_proj = nn.Linear(d_model, n_heads)
@@ -585,7 +586,7 @@ class UnifiedAssociativeLayer(nn.Module):
             self.ffn = SwiGLU(
                 d_model, mlp_hidden, n_columns=n_cols, tract_rank=ffn_tract_rank, use_column_mix=use_column_mix
             )
-        self.ffn_post_norm = RMSNorm(d_model)
+        self.ffn_scale = nn.Parameter(torch.full((d_model,), 0.35))
 
     @property
     def is_attention(self) -> bool:
@@ -696,7 +697,7 @@ class UnifiedAssociativeLayer(nn.Module):
                     next_cache = LayerCache(k=k_all, v=v_all)
 
             mixed = self.o_proj(merge_heads(attn))
-            z = z + self.attn_post_norm(mixed).view(bsz, k_cells, seq_len, dim)
+            z = z + (self.attn_scale.to(dtype) * mixed).view(bsz, k_cells, seq_len, dim)
 
         h = self.ffn_pre_norm(z)
         has_niche = daughters is not None and daughters.niche_dam is not None
@@ -714,4 +715,4 @@ class UnifiedAssociativeLayer(nn.Module):
             niche = _daughter_niche_dam(h_d, xi_d, gate_d, beta_d, daughters.niche_gain, self.dam_mode)
             ffn = self._add_to_daughters(ffn, niche)
 
-        return z + self.ffn_post_norm(ffn), cell_energy, next_cache
+        return z + self.ffn_scale.to(dtype) * ffn, cell_energy, next_cache

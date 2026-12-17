@@ -64,6 +64,7 @@ class DeltaCache:
     fast_weights: torch.Tensor                  # (N, H, D/H, D/H) float32
     q_conv: Optional[torch.Tensor] = None       # (N, 2, D)
     k_conv: Optional[torch.Tensor] = None       # (N, 2, D)
+    v_conv: Optional[torch.Tensor] = None       # (N, 2, D)
 
 
 @dataclass
@@ -151,22 +152,27 @@ class GatedDeltaFastWeights(nn.Module):
         self.q_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
         self.k_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
         self.v_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
+        # Per-head full-rank data-dependent output gate + GroupRMSNorm (Gated DeltaNet, ICLR 2025)
+        self.g_proj = CorticalColumnLinear(d_model, d_model, n_heads, tract_rank=0)
+        self.out_norm = RMSNorm(self.head_dim)
         self.o_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, mix_input=use_column_mix)
 
         if self.use_mem_conv:
             self.q_conv = nn.Parameter(torch.zeros(3, d_model))
             self.k_conv = nn.Parameter(torch.zeros(3, d_model))
+            self.v_conv = nn.Parameter(torch.zeros(3, d_model))
             with torch.no_grad():
                 self.q_conv[0].fill_(1.0)
                 self.k_conv[0].fill_(1.0)
+                self.v_conv[0].fill_(1.0)
         else:
-            self.q_conv = self.k_conv = None
+            self.q_conv = self.k_conv = self.v_conv = None
 
         self.alpha_proj = nn.Linear(d_model, n_heads)
         self.beta_proj = nn.Linear(d_model, n_heads)
         nn.init.zeros_(self.alpha_proj.weight)
         nn.init.zeros_(self.beta_proj.weight)
-        nn.init.constant_(self.beta_proj.bias, -1.0)  # sigmoid ~ 0.27
+        nn.init.constant_(self.beta_proj.bias, -1.5)  # 2 * sigmoid(-1.5) ~ 0.36; range (0, 2) unlocks Householder flips
 
         # Multi-scale log-spaced half-lives across heads (short local scratchpad -> long-horizon context)
         with torch.no_grad():
@@ -178,7 +184,8 @@ class GatedDeltaFastWeights(nn.Module):
             target_alpha = torch.exp(math.log(0.5) / half_lives).clamp(1e-4, 1.0 - 1e-4)
             self.alpha_proj.bias.copy_(torch.log(target_alpha / (1.0 - target_alpha)))
 
-        self.post_norm = RMSNorm(d_model) if use_post_norm else None
+        # Learnable LayerScale for cortical layers (replaces destructive post_norm); tanh gate for sensory layer
+        self.res_scale = nn.Parameter(torch.full((d_model,), 0.35)) if use_post_norm else None
         self.fast_gate = None if use_post_norm else nn.Parameter(torch.full((d_model,), 0.25))
 
         tril = torch.ones((self.chunk_size, self.chunk_size), dtype=torch.bool).tril()
@@ -196,6 +203,7 @@ class GatedDeltaFastWeights(nn.Module):
         doc_starts: Optional[torch.Tensor],
         q_conv_state: Optional[torch.Tensor],
         k_conv_state: Optional[torch.Tensor],
+        v_conv_state: Optional[torch.Tensor],
         need_cache: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[DeltaCache]]:
         xn = self.norm(x)
@@ -204,17 +212,22 @@ class GatedDeltaFastWeights(nn.Module):
 
         q_in = self.q_proj(xn)
         k_in = self.k_proj(xn)
-        next_q_buf = next_k_buf = None
+        v_in = self.v_proj(xn)
+        next_q_buf = next_k_buf = next_v_buf = None
         if self.use_mem_conv:
             q_in, next_q_buf = causal_conv3(q_in, self.q_conv, doc_starts, q_conv_state, tok_valid, need_cache)
             k_in, next_k_buf = causal_conv3(k_in, self.k_conv, doc_starts, k_conv_state, tok_valid, need_cache)
+            v_in, next_v_buf = causal_conv3(v_in, self.v_conv, doc_starts, v_conv_state, tok_valid, need_cache)
+            q_in = F.silu(q_in)
+            k_in = F.silu(k_in)
+            v_in = F.silu(v_in)
 
         q = F.normalize(self._heads(q_in), dim=-1)
         k = F.normalize(self._heads(k_in), dim=-1)
-        v = self._heads(self.v_proj(xn))
+        v = self._heads(v_in)
 
         log_alpha = F.logsigmoid(self.alpha_proj(xn).float()).transpose(1, 2)
-        beta = torch.sigmoid(self.beta_proj(xn).float()).transpose(1, 2).clamp(max=0.95)
+        beta = (2.0 * torch.sigmoid(self.beta_proj(xn).float())).transpose(1, 2).clamp(max=1.95)
         if doc_starts is not None:
             log_alpha = log_alpha.masked_fill(doc_starts.unsqueeze(1), _RESET_LOG_DECAY)
         valid = None if tok_valid is None else tok_valid.float().unsqueeze(1)
@@ -231,12 +244,14 @@ class GatedDeltaFastWeights(nn.Module):
             else:
                 out, state = self._recurrence(q, k, v, log_alpha, beta, state.float())
 
-        proj = self.o_proj(out.transpose(1, 2).flatten(2).to(x.dtype))
-        if self.post_norm is not None:
-            y = x + self.post_norm(proj)
+        # Per-head GroupRMSNorm balances short vs long half-lives, then SiLU output gate filters noisy readouts
+        out_normed = self.out_norm(out).transpose(1, 2).flatten(2).to(x.dtype)
+        proj = self.o_proj(out_normed * F.silu(self.g_proj(xn)))
+        if self.res_scale is not None:
+            y = x + self.res_scale.to(x.dtype) * proj
         else:
             y = x + torch.tanh(self.fast_gate).to(x.dtype) * proj
-        cache = DeltaCache(state, next_q_buf, next_k_buf) if need_cache else None
+        cache = DeltaCache(state, next_q_buf, next_k_buf, next_v_buf) if need_cache else None
         return y, state, _masked_mean(beta, valid), cache
 
     def forward(
@@ -246,7 +261,7 @@ class GatedDeltaFastWeights(nn.Module):
         tok_valid: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        y, state, surprise, _ = self._run(x, state, tok_valid, doc_starts, None, None, need_cache=False)
+        y, state, surprise, _ = self._run(x, state, tok_valid, doc_starts, None, None, None, need_cache=False)
         return y, state, surprise
 
     def forward_cached(
@@ -260,7 +275,8 @@ class GatedDeltaFastWeights(nn.Module):
         state = init_state if cache is None else cache.fast_weights
         q_buf = None if cache is None else cache.q_conv
         k_buf = None if cache is None else cache.k_conv
-        y, _, surprise, next_cache = self._run(x, state, tok_valid, doc_starts, q_buf, k_buf, need_cache=True)
+        v_buf = None if cache is None else cache.v_conv
+        y, _, surprise, next_cache = self._run(x, state, tok_valid, doc_starts, q_buf, k_buf, v_buf, need_cache=True)
         return y, next_cache, surprise
 
     @staticmethod

@@ -26,7 +26,7 @@ _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 # 2D core/tract matrices and 3D cortical column tensors (G, out, in) use Muon
 _NEVER_MUON = ("tok_emb", "step_emb", "d_persona", "d_q_", "d_v_", "d_niche_", *GENOME_TENSORS)
 _NO_DECAY = (
-    "init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "ep_pool_q",
+    "init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "v_conv", "ep_pool_q",
     ".ffn.xi", ".xi_key", "d_niche_xi", "raw_beta", "raw_alpha", "raw_eta", "d_niche_beta",
     *GENOME_TENSORS,
 )

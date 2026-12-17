@@ -41,12 +41,12 @@ class SOMAConfig:
     core_layers: int = 3
     core_arch: str = "hybrid"         # "hybrid" (DeltaNet -> FoX -> DeltaNet) | "all_fox" | "all_selective" | "all_standard"
     core_mlp: int = 2560              # Monarch CorticalColumnSwiGLU hidden size on non-DAM layers (8 cols x 320)
-    core_memories: int = 7680         # Total MH-GDAM prototypes across n_columns heads (8 x 960 -> 960^8 states)
+    core_memories: int = 7168         # Total MH-GDAM prototypes across n_columns heads (8 x 896 -> 896^8 states)
     ffn_type: str = "sandwich_mh"     # "sandwich_mh" | "mh_gdam" | "sandwich" | "hetero_dam" | "hybrid_dam" | "swiglu"
     dam_mode: str = "hybrid"          # "hybrid" (LSE + Epanechnikov LSR2) | "lse" | "lsr"
     fox_min_halflife: float = 16.0
     fox_max_halflife: float = 2048.0
-    niche_memories: int = 1024        # per-daughter private columnar DenseAM prototypes (8 cols x 128)
+    niche_memories: int = 768         # per-daughter private columnar DenseAM prototypes (8 cols x 96)
     lens_rank: int = 24               # per-daughter low-rank Q/V lenses on attention layer(s)
     morph_dim: int = 32
     max_cells: int = 4

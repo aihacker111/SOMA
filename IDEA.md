@@ -1,6 +1,6 @@
 # SOMA v6 — Ý Tưởng & Triết Lý: Vỏ Não Liên Kết Đa Tầng + Sự Sống Nhân Tạo Thực Chất
 
-> **Bắt đầu từ 1 Tế bào Gốc ngôn ngữ (`4.66M` tham số), tiến hóa qua chọn lọc tự nhiên + học tăng cường thành Quần thể 4 tế bào chuyên biệt (`4.99M ≤ 5M` tham số), vận hành trên giải phẫu Đồi thị (`256`) + 8 Cột Vỏ Não × 64 nơ-ron (`d_model = 512`, `head_dim = 64`) kết nối bằng sợi liên hợp Monarch toàn hạng (`0` tham số thêm), hợp nhất 3 tầng Associative Memory ($O(d) \to O(e^d) \to \text{Tổ hợp } 960^8$) trên cửa sổ ngữ cảnh dài 1,024+ token với KV-Cache chính xác $O(1)$.**
+> **Bắt đầu từ 1 Tế bào Gốc ngôn ngữ (`4.70M` tham số), tiến hóa qua chọn lọc tự nhiên + học tăng cường thành Quần thể 4 tế bào chuyên biệt (`4.98M ≤ 5M` tham số), vận hành trên giải phẫu Đồi thị (`256`) + 8 Cột Vỏ Não × 64 nơ-ron (`d_model = 512`, `head_dim = 64`) kết nối bằng sợi liên hợp Monarch 50/50 (`0` tham số thêm), hợp nhất 3 tầng Associative Memory ($O(d)$ Gated DeltaNet $\to O(e^d)$ FoX+LSR2 $\to \text{Tổ hợp } 896^8$) trên cửa sổ ngữ cảnh dài 1,024+ token với KV-Cache chính xác $O(1)$.**
 
 ---
 
@@ -26,7 +26,7 @@ Thay vì nối đặc $d \times d$ tốn kém (khiến mô hình 5M bị bó ở
 ```
 Tokens (3,072) ─► Thalamus (208→512) ─► Sensory Memory (512d) ─► 8-Column Associative Cortex (3L × loops) ─► MotorBlock ─► Thalamus (512→208) ─► Logits
                                           (Tầng 1 + 2)              L0: 8-Col DeltaNet + ColSwiGLU(2560)  (O(T))
-                                                                    L1: 8-Col FoX(8Q/4KV) + 8-Col MH-GDAM (O(e^512) + 960^8)
+                                                                    L1: 8-Col FoX(8Q/4KV) + 8-Col MH-GDAM (O(e^512) + 896^8)
                                                                     L2: 8-Col DeltaNet + ColSwiGLU(2560)  (O(T) + Niche 8×128)
 ```
 
@@ -41,8 +41,8 @@ Tokens (3,072) ─► Thalamus (208→512) ─► Sensory Memory (512d) ─► 8
 * **Ngoài cửa sổ (`EpisodicLSRMemory`):** Nén từng mảnh **16 token** thành cặp `(Key, Value)` độc lập trong **không gian `512` chiều** ($O(e^{512})$ gần như trực giao tuyệt đối) lưu tại ngân hàng FIFO ngoài ngân sách 5M (`256` slot $\approx 4,096$ token, mở rộng được lên `1,024+` slot lúc chat với `+0` tham số). Truy hồi bằng hàm nhân **Epanechnikov LSR2** có miền hỗ trợ compact.
 
 ### Tầng 3 — Bộ nhớ khái quát hóa tổ hợp (`8-Column MHGatedDAMFFN` + Nhiệt độ Biểu sinh $\beta_k$)
-* Nằm ngay sau FoX ở tầng giữa `L1`: **8 cột Dense Associative Memory có cổng** (mỗi cột `960` nguyên mẫu `64d` $\Rightarrow$ **`7,680` nguyên mẫu thực**), pha trộn **LSE** (khái quát hóa trơn) và **Epanechnikov LSR2** (truy xuất sắc bén không nhiễu), trộn đầu ra toàn hạng `512d` qua sợi liên hợp Monarch.
-* 8 cột hoạt động đồng thời tạo ra **$960^8 \approx 7.2 \times 10^{23}$ trạng thái tổ hợp** — cùng với ổ DenseAM riêng **`8 × 128 = 1,024` nguyên mẫu/tế bào con** ở L2.
+* Nằm ngay sau FoX ở tầng giữa `L1`: **8 cột Dense Associative Memory có cổng** (mỗi cột `896` nguyên mẫu `64d` $\Rightarrow$ **`7,168` nguyên mẫu thực**), pha trộn **LSE** (khái quát hóa trơn) và **Epanechnikov LSR2** (truy xuất sắc bén không nhiễu), chuẩn hóa per-head `val_norm` + LayerScale + trộn đầu ra toàn hạng `512d` qua sợi liên hợp Monarch 50/50.
+* 8 cột hoạt động đồng thời tạo ra **$896^8 \approx 4.1 \times 10^{23}$ trạng thái tổ hợp** — cùng với ổ DenseAM riêng **`8 × 96 = 768` nguyên mẫu/tế bào con** ở L2.
 
 ---
 
