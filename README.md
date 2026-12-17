@@ -1,96 +1,121 @@
-# SOMA v5
+# SOMA v6
 
-A language model with fewer than 5,000,000 parameters that grows from one cell into four, thinks in loops, and
-keeps a memory it rewrites while it runs.
+**Self-Organizing Modular Architecture** — a living columnar associative language model under **5,000,000 trainable parameters** (`4.66M` at `K=1` → `4.98M` at `K=4`) that unifies $O(d)$ linear working memory, $O(e^{512})$ forgetting & episodic memory, compositional Dense Associative Memory, and Darwinian RL evolution over a native **1,024-token** window with **exact per-loop KV-caching**.
 
-```
-token ids ─► LanguageAdapter ─► Prelude ─► PlasticWorkingMemory ─► Cortex (loops × cells) ─► Coda ─► logits
-                                                  ▲   │
-                                  SOMAState ──────┘   └──────► SOMAState (next window, next turn)
-```
+![SOMA v6 Architecture](docs/figures/soma_v6_architecture.png)
 
-Everything between the two ends works on continuous streams `(B, T, D)`, so vision or voice can be added later by
-writing another adapter. [ARCHITECTURE.md](ARCHITECTURE.md) has the equations and the design decisions.
+> Vector version for LaTeX papers: [`docs/figures/soma_v6_architecture.svg`](docs/figures/soma_v6_architecture.svg).  
+> Philosophy & biological motivation (Vietnamese): [IDEA.md](IDEA.md) · Exact equations & invariants: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Quick start
+---
+
+## Core Design
+
+1. **Thalamus + 8 Cortical Columns (`d_model = 512`, `head_dim = 64`, ≤ 5M):**
+   * Weight-tied **Thalamus Adapter** (`3,072 ↔ 208 ↔ 512`) feeds **8 anatomical cortical columns × 64 neurons** connected by a global white-matter tract: $y = \mathrm{BlockDiag}_8(x; W_{\mathrm{col}}) + U(V^\top x)$.
+   * Cuts static projection parameters **4×** while staying full-rank `512d`, unlocking **4× larger live fast weights (`32,768`)**, LLM-standard `head_dim = 64`, and independent **3D Column Muon** orthogonalization across `28` column tensors.
+2. **Unified 3-Tier Associative Cortex + Exact Per-Loop KV-Cache:**
+   * **Tier-1 ($O(d)$ linear, $O(T)$ train / $O(1)$ decode):** Multi-scale 3-tap `Conv-DeltaNet` in Sensory Memory and Cortex `L0`/`L2` (half-lives `8..1024`).
+   * **Tier-2 ($O(e^{512})$ non-parametric):** Single-layer **Forgetting Attention (FoX, ICLR 2025)** at `L1` + **256-slot 512d Key–Value Epanechnikov LSR2** episodic bank (`16`-token chunks, `+0` params, expandable to `1,024+` slots at inference).
+   * **Tier-3 (compositional generalization):** **8-Column Gated Hybrid LSE+LSR2 DAM** (`7,168` prototypes, $896^8$ combinatorial states) at `L1` + lightweight `MotorBlock` (`ColSwiGLU 1,024`, zero $O(T^2)$ attention outside `L1`).
+3. **Functional Artificial Life:**
+   * **Late-Loop Morphogenetic Branching (`branch_loops = 2`):** Stem cell (`K=1`) runs early loops (`1×` compute); last 2 refinement loops branch into `K=4` cells with bioelectric reaction-diffusion, private FoX lenses (`r=24`), `8×128 = 1,024` columnar DenseAM niches, and clone-invariant energy consensus (`-E_k / d`).
+   * **5 Epigenetic Genes** `[lens, niche, diff, β_k, ep]` dynamically specialize sharpness (memorization vs. generalization) and episodic recall sensitivity with exact newborn invariance (`5.71e-6`).
+   * **Counterfactual RL-ATP & Darwinian Apoptosis:** Cells earn/lose ATP directly from GRPO rollout advantages (`metabolize_rl`); starved daughters die and rebirth from the highest-ATP donor.
+4. **2-Stage Living Training + Homeostatic Data Diet:**
+   * **Stage 1 (`K=1`):** Reasoning-First Pretrain (`1,024` window, `50%` cross-window memory) + Cold-Start Imprinting (`--imprint-steps`).
+   * **Stage 2 (`K=1 → K=4`, `evolve-rl`):** Frozen `K=1` stem KL anchor + KV-cached **Online GRPO** (math, word problems, logic, `<CTX>`, and cross-window recall with gradients through `encode_memory`) + interleaved **DPO** + **Homeostatic Balancing** (`count^0.30` stratification, Loss-EMA balancing, and ZPD RL curriculum).
+
+---
+
+## Parameter Budget (`configs/soma_v6_5m.yaml`)
+
+| Component | `K = 1` | `K = 4` |
+|---|---:|---:|
+| Thalamus Language Adapter (`3,072 × 208 ↔ 512`, tied) | 852,176 | 852,176 |
+| Motor Readout (`8-Col SwiGLU 1,024 + tract 32`) | 230,400 | 230,400 |
+| Sensory Memory (`8×64 Conv-DeltaNet` + `512d KV Ep-LSR2`) | 472,593 | 472,593 |
+| 8-Column Associative Cortex (`L0` DeltaNet · `L1` FoX + `8×896` MH-GDAM · `L2` DeltaNet) | 2,985,160 | 2,985,160 |
+| Cortical Engine + Mother Persona (`512d`) | 118,306 | 118,306 |
+| Differentiated Cells (`5` genes, `r=24` FoX lens, `8×128` columnar DAM niche) | 38 | 319,646 |
+| **Total Trainable Parameters** (`cap = 5,000,000`, `21,719` free) | **4,658,673** | **4,978,281** |
+| Live Non-Parametric State (`32,768` fast weights + `256×512` KV episodes) | `0` params | `0` params |
+
+Verified on full-scale `4.98M` (`K=4`, `1,024` tokens): strict causality `0.00e+00`, mitosis newborn invariance `5.71e-6`, `<BOS>` doc isolation `2.07e-5`, exact `SOMACache` vs full `1.10e-4`, silent parameters `0 / 4,978,281`.
+
+---
+
+## Quick Start
 
 ```bash
 pip install -r requirements.txt
-pytest tests -q                         # about a minute on a CPU
-python3 main.py inspect --device cpu    # parameter budget and a forward pass
+pytest tests -q                         # architecture, cache, memory, evolution, balancing & CLI suite
+python3 main.py inspect --device cpu    # verify exact K=1 / K=4 parameter budget and forward pass
 ```
 
-## Training
+## Training & Evaluation
 
-`bash scripts/train_soma_v5.sh cuda:0` runs everything. Step by step:
+Run the full 2-stage pipeline on one GPU via `bash scripts/train_soma_v6.sh cuda:0`, or step by step:
 
 ```bash
-# 1. Data. Use a new directory: the 8K tokenizer of earlier versions does not fit the parameter budget.
-python3 main.py prepare-data --data-dir data/soma_v5_3k
+# 1. Prepare open-license Reasoning-First data (3K single-digit BPE, 1,024 window, ~30K verifiable RL tasks)
+python3 main.py prepare-data --config configs/soma_v6_5m.yaml --data-dir data/soma_v6_3k
 
-# 2. Does every component earn its parameters? Short runs, one part removed at a time.
-python3 main.py ablate --data-dir data/soma_v5_3k --device cuda:0 --amp
+# 2. Optional component ablation (e.g. d=512 8-Column vs matched 4.96M d=256 Dense & Transformer)
+python3 main.py ablate --config configs/soma_v6_5m.yaml --data-dir data/soma_v6_3k \
+  --variants full,dense_256,no_tracts,transformer --steps 2000 --device cuda:0 --amp
 
-# 3. Stage 1: language and memory, one cell
-python3 main.py pretrain --data-dir data/soma_v5_3k --run-dir runs/soma_v5/stage1 \
-  --device cuda:0 --amp --preload-gpu --compile
+# 3. Stage 1: K=1 Embryo pretraining + Cold-Start Imprinting
+python3 main.py pretrain --config configs/soma_v6_5m.yaml --data-dir data/soma_v6_3k \
+  --run-dir runs/soma_v6/stage1 --device cuda:0 --amp --preload-gpu --compile
 
-# 4. Stage 2: growth from one to four cells, chat, reasoning and recall
-python3 main.py evolve --data-dir data/soma_v5_3k --init-from runs/soma_v5/stage1 \
-  --run-dir runs/soma_v5/stage2 --device cuda:0 --amp
+# 4. Stage 2 (Unified): Online GRPO + Interleaved DPO + RL-ATP Mitosis/Apoptosis (K=1 -> K=4)
+python3 main.py evolve-rl --config configs/soma_v6_5m.yaml --data-dir data/soma_v6_3k \
+  --init-from runs/soma_v6/stage1 --run-dir runs/soma_v6/stage2_rl --device cuda:0 --amp
 
-# 5. Stage 3: GRPO on verifiable tasks, then DPO
-python3 main.py align-rl --data-dir data/soma_v5_3k --init-from runs/soma_v5/stage2 \
-  --run-dir runs/soma_v5/stage3 --device cuda:0 --amp
-
-python3 main.py benchmark --run-dir runs/soma_v5/stage3 --device cuda:0 --amp
-python3 main.py chat --run-dir runs/soma_v5/stage3 --device cuda:0
+# 5. Benchmark & interactive terminal chat (exact O(1) KV-cache)
+python3 main.py benchmark --run-dir runs/soma_v6/stage2_rl --device cuda:0 --amp
+python3 main.py chat --run-dir runs/soma_v6/stage2_rl --device cuda:0
 ```
 
-* Settings live in `configs/soma_v5_5m.yaml`; a command line flag of the same name wins. Training length is either
-  `epochs` or `steps`, never both.
-* A run directory holds the **best** checkpoint. The most recent one is in its `last/` folder.
-* Watch `memory gain` in stage 1 (loss without minus loss with the previous window in memory) and `memory val` in
-  stage 2. If the gain stays at zero, the model is not using its memory.
+* Settings live in [`configs/soma_v6_5m.yaml`](configs/soma_v6_5m.yaml); CLI flags override YAML keys.
+* Classic `main.py evolve` (SFT + evolution) and `main.py align-rl` (standalone GRPO + DPO) remain supported.
 
-## Data
+---
 
-| Source | Used for | License |
+## Reasoning-First Data Mix (100% Open Licenses + Homeostatic Balancing)
+
+| Phase | Datasets (Parquet-native, verified live on HF Hub) | Self-Balancing Mechanism |
 |---|---|---|
-| TinyStories V2, TinyDialogues | pretraining | CDLA-Sharing-1.0, MIT |
-| TinyChat (`raincandy-u`), SODA | pretraining and chat | Apache-2.0, CC-BY-4.0 |
-| Cosmopedia v2, FineWeb-Edu | pretraining, growing share | ODC-BY |
-| no_robots | chat | **CC-BY-NC-4.0: non-commercial** |
-| OASST2 top-1 (English), GSM8K, Orca-Math | chat and worked math | Apache-2.0, MIT, MIT |
-| Generated tasks | sums, tracking, logic, grounded chains, memory recall | - |
+| **Stage 1 Pretrain** | `TinyStoriesV2`, `TinyDialogues`, `SODA`, `Cosmopedia v2`, `FineWeb-Edu`, **`FineMath-4plus`**, **`ScienceQA`** (text), **`MetaMathQA`** (GSM), Synthetic Planning (`8%`) | Linear curriculum token mixer (`start → end`) |
+| **Imprinting / Chat** | **`SmolTalk2`** (`everyday_convs_think`), **`Smol-SmolTalk`**, **`SODA`** (Theory-of-Mind `<THINK>`), **`ScienceQA`**, **`ECQA`**, **`StrategyQA`**, **`SlimOrca-Dedup`**, `GSM8K`, **`MetaMathQA`**, **`OpenMathInstruct-2`** (GSM), `Orca-Math`, **`SVAMP`** | `HomeostaticDomainBalancer` ($N_d^{0.30}$ prior + live per-sample Loss-EMA) |
+| **Stage 2 `evolve-rl`** | Verifiable GRPO (`GSM8K` + `OpenMathInstruct-2 GSM` + `SVAMP` + `StrategyQA` + Synthetic `word_math`/logic/recall) + Interleaved DPO (`SmolTalk2 Preference` + `UltraFeedback`) | `HomeostaticRLCurriculum` (active ZPD pass-rate targeting + GRPO/DPO homeostasis) |
 
-Shares, fallbacks and extractors are in `soma/corpus/sources.py`. If a source cannot be opened, preparation stops
-and says why; `--allow-missing-sources` continues with the rest. For a commercial model, remove `no_robots`.
+---
 
 ## Repository
 
 ```
-main.py                 entry point
-configs/                soma_v5_5m.yaml
-scripts/                train_soma_v5.sh
+main.py                 CLI entry point
+configs/                soma_v6_5m.yaml (default), soma_v5_5m.yaml
+scripts/                train_soma_v6.sh
+docs/figures/           soma_v6_architecture.png (300 DPI) & .svg (vector)
 soma/
-  cli.py                commands and flags
-  core/                 the organism
-    config.py             configuration and output types
-    primitives.py         norms, rotary positions, masks, attention
-    adapters.py           modality adapters (language today)
-    memory.py             fast weights, working-memory slots, SOMAState
-    cortex.py             shell block, recurrent layer, CTM synchronization
-    graph.py              cell graph, reaction-diffusion, alive consensus
-    organism.py           the full forward pass
-    losses.py             auxiliary objectives
-    morphogenesis.py      mitosis and rebirth
-    generation.py         decoding, breadth search, response scoring
-    checkpoint.py         save and load
-  corpus/               tokenizer, data sources, preparation, generated tasks, loaders
-  training/             optimizer, stages 1-3, replay, evolution
-  evaluation/           benchmark, plain-transformer reference, ablations
-  interface/            chat session and terminal
-  utils/                device and progress bar
-tests/
+  cli.py                inspect, prepare-data, pretrain, evolve-rl, evolve, align-rl, benchmark, ablate, chat
+  core/
+    config.py             SOMAConfig, SOMACache, SOMAOutput
+    primitives.py         RMSNorm, CorticalColumnLinear, RoPE, causal_conv3, ForgettingAttention (FoX)
+    adapters.py           Thalamus LanguageAdapter (3,072 <-> 208 <-> 512)
+    memory.py             GatedDeltaFastWeights (32K fw, WY + O(1) cache), 512d KV EpisodicLSRMemory
+    cortex.py             UnifiedAssociativeLayer, 8-Col MHGatedDAMFFN, CorticalColumnSwiGLU, MotorBlock
+    graph.py              CorticalEngine (bioelectric reaction-diffusion, clone-invariant energy consensus)
+    organism.py           SOMAOrganism (late-loop branching, 4D columnar niche, exact SOMACache)
+    morphogenesis.py      orthogonal DNA mitosis (NUM_GENES=5), exact newborn invariance, rebirth
+    generation.py         exact KV-cached generate / generate_batch, breadth search, response scoring
+    checkpoint.py         soma_v6 save & load
+  corpus/               tokenizer, planning tasks (word_math), verified HF sources, prepare, homeostatic loaders
+  training/             3D Column HybridMuonAdamW, pretrain (+imprint), evolve_rl, evolution (RL-ATP & apoptosis)
+  evaluation/           benchmark, TransformerBaseline, ablation suite (incl. dense_256 & no_tracts)
+  interface/            chat session (memory window eviction) & terminal UI
+tests/                  full unit, cache, balancing, evolution & end-to-end CLI test suite
 ```

@@ -14,8 +14,8 @@ from .core.generation import THINK_MODES
 from .corpus.prepare import load_tokenizer, prepare_all_datasets, prepare_smoke_dataset
 from .utils import resolve_device, set_seed
 
-DEFAULT_CONFIG = "configs/soma_v5_5m.yaml"
-DEFAULT_DATA = "data/soma_v5_3k"
+DEFAULT_CONFIG = "configs/soma_v6_5m.yaml"
+DEFAULT_DATA = "data/soma_v6_3k"
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -54,10 +54,15 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     with torch.no_grad():
         out = model(ids)
 
-    print(f"\nSOMA v5 | {args.config} | {runtime.description}")
-    print(f"  width={cfg.d_model} vocab={cfg.vocab_size} window={cfg.max_seq_len} loops={cfg.default_loops}")
+    print(f"\nSOMA v6 | {args.config} | {runtime.description}")
+    cols = f"{cfg.n_columns}x{cfg.d_model // max(1, cfg.n_columns)}" if cfg.n_columns > 1 else "dense"
+    thal = f" thalamus={cfg.thalamus_dim}" if 0 < cfg.thalamus_dim < cfg.d_model else ""
+    print(
+        f"  width={cfg.d_model} ({cols}{thal}) vocab={cfg.vocab_size} window={cfg.max_seq_len} "
+        f"loops={cfg.default_loops} arch={cfg.core_arch}/{cfg.ffn_type} branch_loops={cfg.branch_loops}"
+    )
     for name in (
-        "language_adapter", "prelude_coda_shell", "plastic_memory", "mother_dna_and_ctm", "cortical_engine",
+        "language_adapter", "motor_readout", "sensory_memory", "associative_cortex", "cortical_engine",
         "differentiated_cells",
     ):
         print(f"  {name:24s}{parts[name]:>12,}")
@@ -95,6 +100,21 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
         preload_gpu=args.preload_gpu, use_compile=args.compile, **stage_settings(config, "pretrain", args),
     )
     print(f"\nStage 1 done: {result}\nBest checkpoint: {args.run_dir}")
+
+
+def cmd_evolve_rl(args: argparse.Namespace) -> None:
+    from .training import run_evolve_rl
+
+    config = load_config(args.config)
+    runtime = resolve_device(args.device, use_amp=args.amp)
+    set_seed(args.seed)
+    model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+    tokenizer = load_tokenizer(Path(args.init_from))
+    result = run_evolve_rl(
+        model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
+        **stage_settings(config, "evolve_rl", args),
+    )
+    print(f"\nUnified Stage 2 (evolve-rl) done: {result}\nBest checkpoint: {args.run_dir}")
 
 
 def cmd_evolve(args: argparse.Namespace) -> None:
@@ -177,7 +197,7 @@ def _add_overrides(parser: argparse.ArgumentParser, **types: type) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="main.py", description="SOMA v5: train, evaluate and chat.")
+    parser = argparse.ArgumentParser(prog="main.py", description="SOMA v6: train, evolve, evaluate and chat.")
     commands = parser.add_subparsers(dest="command", required=True)
 
     def command(name: str, func, help_text: str, config: bool = False, data: bool = False, amp: bool = True):
@@ -202,23 +222,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-missing-sources", action="store_true", help="continue when a source cannot be opened")
     p.add_argument("--smoke", action="store_true", help="tiny offline dataset for testing")
 
-    p = command("pretrain", cmd_pretrain, "stage 1: language and memory, one cell", config=True, data=True)
-    p.add_argument("--run-dir", default="runs/v5_stage1_embryo")
+    p = command("pretrain", cmd_pretrain, "stage 1: language, memory and optional cold-start imprinting (K=1)", config=True, data=True)
+    p.add_argument("--run-dir", default="runs/v6_stage1_embryo")
     p.add_argument("--compile", action="store_true", help="torch.compile the fixed-shape blocks (CUDA)")
     p.add_argument("--preload-gpu", action="store_true", help="keep the token file in GPU memory")
     _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, seq_len=int, lr=float,
-                   warmup_steps=int, carry_prob=float, eval_every=int, save_every=int)
+                   warmup_steps=int, carry_prob=float, imprint_steps=int, imprint_lr=float,
+                   eval_every=int, save_every=int)
 
-    p = command("evolve", cmd_evolve, "stage 2: growth to several cells and chat", config=True, data=True)
+    p = command("evolve-rl", cmd_evolve_rl, "stage 2 (unified): RL (GRPO+DPO) + natural selection mitosis/apoptosis (K=1->K=4)", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 1 run directory")
-    p.add_argument("--run-dir", default="runs/v5_stage2_cortex")
+    p.add_argument("--run-dir", default="runs/v6_stage2_evolved_rl")
+    _add_overrides(p, steps=int, grpo_group=int, lr=float, kl_beta=float, dpo_beta=float, dpo_batch_size=int,
+                   verifiable_prob=float, recall_prob=float, diff_weight=float, target_cells=int,
+                   tournament_candidates=int, apoptosis_every=int, es_every=int, es_pop=int,
+                   loops=int, rollout_tokens=int, eval_every=int, save_every=int)
+
+    p = command("evolve", cmd_evolve, "stage 2 (classic optional SFT): growth to several cells and chat", config=True, data=True)
+    p.add_argument("--init-from", required=True, help="stage 1 run directory")
+    p.add_argument("--run-dir", default="runs/v6_stage2_cortex")
     _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, lr=float, target_cells=int,
                    tournament_candidates=int, es_every=int, es_pop=int, apoptosis_every=int, carry_prob=float,
                    task_mix=float, recall_mix=float, eval_every=int, save_every=int)
 
-    p = command("align-rl", cmd_align_rl, "stage 3: GRPO on verifiable tasks, then DPO", config=True, data=True)
+    p = command("align-rl", cmd_align_rl, "stage 3 (classic optional RL): GRPO on verifiable tasks, then DPO", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 2 run directory")
-    p.add_argument("--run-dir", default="runs/v5_stage3_aligned")
+    p.add_argument("--run-dir", default="runs/v6_stage3_aligned")
     _add_overrides(p, grpo_steps=int, grpo_group=int, dpo_steps=int, dpo_epochs=float, dpo_batch_size=int, loops=int)
 
     p = command("benchmark", cmd_benchmark, "reasoning, memory, lesion and specialization tests")
@@ -235,7 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lr", type=float, default=2.0e-3)
     p.add_argument("--seeds", type=int, default=2, help="number of seeds per variant")
     p.add_argument("--compile", action="store_true", help="torch.compile fixed-shape blocks (CUDA)")
-    p.add_argument("--out", default="runs/v5_ablation.json")
+    p.add_argument("--out", default="runs/v6_ablation.json")
 
     p = command("chat", cmd_chat, "talk to a trained model", amp=False)
     p.add_argument("--run-dir", required=True)

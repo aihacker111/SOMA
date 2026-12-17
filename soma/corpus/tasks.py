@@ -1,4 +1,4 @@
-"""Programmatic tasks with exact answers: elementary math, tracking, logic, grounded chains and memory recall."""
+"""Programmatic tasks with structured planning traces and exact answers: math, word problems, tracking, logic & recall."""
 
 from __future__ import annotations
 
@@ -9,11 +9,13 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .tokenizer import SingleDigitBPETokenizer
 
-REASONING_CATEGORIES = ("var_track", "arithmetic", "logic", "grounded_ctx")
+REASONING_CATEGORIES = ("var_track", "arithmetic", "word_math", "logic", "grounded_ctx")
 TRAIN_CATEGORIES = ("elementary", *REASONING_CATEGORIES)
-_NUMERIC = {"elementary", "arithmetic", "var_track", "gsm8k"}
+_NUMERIC = {"elementary", "arithmetic", "word_math", "var_track", "gsm8k"}
 
 _PEOPLE = ["Alex", "Maya", "Liam", "Nora", "Owen", "Zara", "Eli", "Tessa", "Kai", "Luna"]
+_ITEMS = ["apples", "books", "marbles", "stickers", "pencils", "coins", "shells", "cards", "cookies", "stones"]
+_DISTRACTORS = ["red pens", "blue hats", "toy cars", "paper clips", "green cups", "wooden blocks"]
 _PROPERTIES = [
     "tall", "fast", "kind", "calm", "bright", "brave", "wise", "quick", "bold", "keen", "agile", "sharp",
 ]
@@ -57,20 +59,63 @@ def _elementary(rng: random.Random, depth: int) -> VerifiableTask:
     question = template.format(expr)
     if rng.random() < 0.35:
         question = question.lower().rstrip("?. ")
-    return VerifiableTask("elementary", question, str(result), reference_trace=f"{a} {op} {b} = {result}")
+    return VerifiableTask(
+        "elementary", question, str(result), reference_trace=f"Plan: compute {a} {op} {b}. {a} {op} {b} = {result}."
+    )
 
 
 def _arithmetic(rng: random.Random, depth: int) -> VerifiableTask:
     total = rng.randint(2, 25)
-    expr, trace = str(total), [str(total)]
-    for _ in range(depth):
+    expr, trace = str(total), [f"start={total}"]
+    for step_idx in range(1, depth + 1):
         op, value = rng.choice("+-"), rng.randint(1, 19)
+        prev = total
         total = total + value if op == "+" else total - value
         expr += f" {op} {value}"
-        trace.append(f"{op}{value}={total}")
-    return VerifiableTask(
-        "arithmetic", f"Compute the exact result step by step: {expr}", str(total), "", depth, " ".join(trace)
+        trace.append(f"step {step_idx}: {prev} {op} {value} = {total}")
+    plan = f"Plan: evaluate {depth} operations left to right. " + "; ".join(trace) + f". Result = {total}."
+    return VerifiableTask("arithmetic", f"Compute the exact result step by step: {expr}", str(total), "", depth, plan)
+
+
+def _word_math(rng: random.Random, depth: int) -> VerifiableTask:
+    """Multi-step word problem with an irrelevant distractor and explicit planning trace."""
+    person, friend = rng.sample(_PEOPLE, k=2)
+    item = rng.choice(_ITEMS)
+    distractor = rng.choice(_DISTRACTORS)
+    dist_n = rng.randint(3, 18)
+    total = rng.randint(10, 40)
+
+    clauses = [f"{person} starts with {total} {item} and {dist_n} {distractor}."]
+    steps = [f"start={total}"]
+    for step_idx in range(1, depth + 1):
+        kind = rng.choice(["packs", "add", "sub", "double" if total <= 45 else "sub"])
+        if kind == "packs":
+            packs, per_pack = rng.randint(2, 5), rng.randint(2, 9)
+            gain = packs * per_pack
+            clauses.append(f"Then {person} buys {packs} boxes with {per_pack} {item} in each box.")
+            steps.append(f"step {step_idx}: +{packs}*{per_pack} = +{gain} -> {total + gain}")
+            total += gain
+        elif kind == "add":
+            k = rng.randint(3, 20)
+            clauses.append(f"Next {friend} gives {person} {k} more {item}.")
+            steps.append(f"step {step_idx}: {total} + {k} = {total + k}")
+            total += k
+        elif kind == "double":
+            clauses.append(f"After that, {person} doubles the number of {item}.")
+            steps.append(f"step {step_idx}: {total} * 2 = {total * 2}")
+            total *= 2
+        else:
+            k = rng.randint(1, max(1, min(18, total - 1)))
+            clauses.append(f"Later {person} gives {k} {item} away.")
+            steps.append(f"step {step_idx}: {total} - {k} = {total - k}")
+            total -= k
+    clauses.append(f"How many {item} does {person} have now?")
+    trace = (
+        f"Plan: track {person}'s {item} over {depth} steps (ignore {distractor}). "
+        + "; ".join(steps)
+        + f". Check: final count = {total}."
     )
+    return VerifiableTask("word_math", " ".join(clauses), str(total), "", depth, trace)
 
 
 def _var_track(rng: random.Random, depth: int) -> VerifiableTask:
@@ -85,7 +130,8 @@ def _var_track(rng: random.Random, depth: int) -> VerifiableTask:
         trace.append(f"{cur}={value}{op}{k}={result}")
         value = result
     question = f"Track these steps carefully: {'; '.join(statements)}. What is {names[-1]}?"
-    return VerifiableTask("var_track", question, str(value), "", len(names) - 1, " -> ".join(trace))
+    plan = f"Plan: track variables from {names[0]} to {names[-1]}. " + " -> ".join(trace) + "."
+    return VerifiableTask("var_track", question, str(value), "", len(names) - 1, plan)
 
 
 def _logic(rng: random.Random, depth: int) -> VerifiableTask:
@@ -97,10 +143,14 @@ def _logic(rng: random.Random, depth: int) -> VerifiableTask:
     rules = [f"Everyone who is {a} is also {b}." for c in (chain, distractor) for a, b in zip(c, c[1:])]
     rng.shuffle(rules)
     if rng.random() < 0.5:
-        target, answer, trace = chain[-1], "Yes", " -> ".join(chain) + " => Yes"
+        target, answer = chain[-1], "Yes"
+        trace = f"Plan: follow rules from {subject} ({chain[0]}). " + " -> ".join(chain) + " => Yes."
     else:
         target, answer = distractor[-1], "No"
-        trace = f"{subject}: {' -> '.join(chain)}; {target} belongs to {other} => No"
+        trace = (
+            f"Plan: follow rules from {subject} ({chain[0]}). "
+            f"{subject}: {' -> '.join(chain)}; {target} belongs to {other} => No."
+        )
     return VerifiableTask(
         "logic",
         f"Based strictly on the rules, is {subject} {target}? Answer Yes or No.",
@@ -126,19 +176,21 @@ def _grounded_ctx(rng: random.Random, depth: int) -> VerifiableTask:
         sentences.append(f"{chain[-2]} uses project code {code}.")
     rng.shuffle(sentences)
     chain = rng.choice(chains)
+    trace = f"Plan: trace links starting from {chain[0]}. " + " -> ".join(chain) + "."
     return VerifiableTask(
         "grounded_ctx",
         f"Follow the chain in the context: what is {chain[0]}'s project code?",
         chain[-1],
         " ".join(sentences),
         hops,
-        " -> ".join(chain),
+        trace,
     )
 
 
 _GENERATORS: Dict[str, Callable[[random.Random, int], VerifiableTask]] = {
     "elementary": _elementary,
     "arithmetic": _arithmetic,
+    "word_math": _word_math,
     "var_track": _var_track,
     "logic": _logic,
     "grounded_ctx": _grounded_ctx,

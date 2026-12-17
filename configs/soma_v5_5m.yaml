@@ -1,6 +1,6 @@
 # SOMA v5.2: Hybrid Loop-DAM + Selective Attention (arXiv:2410.02703 + arXiv:2506.10801).
-# K=1: 4,568,997 params -> K=4: 4,985,370 params (strictly under 5,000,000 hard cap).
-# Holds 8,448 shared DenseAM prototypes + 1,152 specialist daughter prototypes + 64-slot Episodic LSR2 bank.
+# K=1: 4,551,834 params -> K=4: 4,968,204 params (strictly under 5,000,000 hard cap).
+# Sandwich core (SwiGLU -> Hetero-LSE DAM [1,408 protos] -> SwiGLU) + 1,152 daughter prototypes + 64-slot Episodic LSR2 bank.
 model:
   vocab_size: 3072
   d_model: 256

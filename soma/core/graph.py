@@ -44,8 +44,9 @@ def make_orthogonal_dna(k: int, dim: int, seed: int = 1337) -> torch.Tensor:
 class CorticalEngine(nn.Module):
     """Weights shared by all cells for nonlinear reaction-diffusion and energy-guided voting."""
 
-    def __init__(self, d_model: int, morph_dim: int) -> None:
+    def __init__(self, d_model: int, morph_dim: int, use_energy_vote: bool = True) -> None:
         super().__init__()
+        self.d_model = d_model
         self.scale = 1.0 / math.sqrt(morph_dim)
         perc_hidden = min(d_model, max(64, 2 * morph_dim))
         self.morph_proj = nn.Linear(d_model, morph_dim, bias=False)
@@ -56,7 +57,7 @@ class CorticalEngine(nn.Module):
         self.perc_up = nn.Linear(perc_hidden, d_model, bias=False)
         self.alive_head = nn.Linear(d_model + morph_dim, 1)
         # Learnable weight on negative cell energy (-E_k): starts at 0.0 for exact newborn invariance
-        self.energy_vote_scale = nn.Parameter(torch.zeros(()))
+        self.energy_vote_scale = nn.Parameter(torch.zeros(())) if use_energy_vote else None
 
         nn.init.normal_(self.morph_proj.weight, mean=0.0, std=0.02)
         nn.init.orthogonal_(self.morph_q.weight)
@@ -114,11 +115,13 @@ class CorticalEngine(nn.Module):
         else:
             logits = self.alive_head(torch.cat([y, self._identity(y, dna)], dim=-1)).squeeze(-1).float()
             logits = logits + alive_bias.float()[None, :, None]
-            if cell_energy is not None:
-                # Lower energy -> deeper attractor basin -> higher specialist confidence
+            if cell_energy is not None and self.energy_vote_scale is not None:
+                # Lower energy -> deeper attractor basin -> higher specialist confidence.
+                # Scale by d_model (not across-cell std) so exact cloning preserves vote splitting
+                # and near-identical cells do not amplify numerical noise into O(1) logit swings.
                 e = cell_energy.float()
-                e_norm = (e - e.mean(dim=1, keepdim=True)) / (e.std(dim=1, keepdim=True, unbiased=False) + 1e-4)
-                logits = logits - torch.tanh(self.energy_vote_scale.float()) * e_norm
+                e_scaled = (e - e.mean(dim=1, keepdim=True)) / float(self.d_model)
+                logits = logits - torch.tanh(self.energy_vote_scale.float()) * e_scaled
             if live_mask is not None:
                 logits = logits.masked_fill(~live_mask[None, :, None], _BLOCKED)
             weights = F.softmax(logits, dim=1).to(y.dtype)

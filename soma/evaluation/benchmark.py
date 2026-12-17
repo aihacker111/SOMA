@@ -161,7 +161,7 @@ def run_benchmark(
     out_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     bench = Benchmark(model, tokenizer, runtime)
-    print(f"\n=== SOMA v5 benchmark: {model.count_parameters():,} params, K={model.num_cells} ===", flush=True)
+    print(f"\n=== SOMA v6 benchmark: {model.count_parameters():,} params, K={model.num_cells} ===", flush=True)
     noise = min(1.0, 1.96 * (0.5 / max(num_tasks, 1)) ** 0.5)  # 95% interval for the difference of two accuracies
     print(f"  {num_tasks} tasks per row: differences below about {noise:.0%} can be chance", flush=True)
 

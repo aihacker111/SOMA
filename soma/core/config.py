@@ -1,4 +1,4 @@
-"""Model configuration and forward-pass result types (SOMA v5.2: Hybrid Loop-DAM + Selective Attention)."""
+"""Model configuration and forward-pass result types (SOMA v6: Unified Multi-Tier Associative Cortex)."""
 
 from __future__ import annotations
 
@@ -7,49 +7,54 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from .memory import SOMAState
+from .cortex import LayerCache
+from .memory import DeltaCache, EpisodicCache, SOMAState
 
-_V45_KEYS = {"emb_dim", "engram_head_dim", "use_engram"}
+_LEGACY_KEYS = {"emb_dim", "engram_head_dim", "use_engram", "use_ctm", "use_relational", "prelude_mlp", "coda_mlp"}
 
 
 @dataclass
 class SOMAConfig:
-    # Adapter & shell
+    # Thalamus sensory adapter & Cortical Column anatomy (8 columns x 64 neurons = 512d)
     vocab_size: int = 3072
-    d_model: int = 256
+    d_model: int = 512
+    thalamus_dim: int = 208           # 0 = direct d_model embedding; >0 = Thalamus bottleneck (V <-> thalamus <-> d_model)
+    n_columns: int = 8                # 1 = dense projections; >1 = G cortical columns + white-matter tracts
+    tract_rank: int = 32              # global white-matter tract rank for CorticalColumnLinear
+    ffn_tract_rank: int = 64          # nonlinear white-matter tract rank for CorticalColumnSwiGLU
     n_heads: int = 8
     n_kv_heads: int = 2
-    prelude_mlp: int = 256
-    coda_mlp: int = 256
+    motor_mlp: int = 1024
 
-    # Plastic working memory + Episodic Epanechnikov LSR2 memory
+    # Dual-tier sensory associative memory: Tier-1 O(d) Conv-DeltaNet + Tier-2 O(e^d) KV Episodic LSR2
     mem_heads: int = 8
-    mem_slots: int = 12
-    mem_slot_dim: int = 128
     mem_chunk_size: int = 64
     mem_min_halflife: float = 8.0
-    mem_max_halflife: float = 512.0
-    ep_capacity: int = 64
+    mem_max_halflife: float = 1024.0
+    ep_chunk_size: int = 16
+    ep_capacity: int = 256
+    mem_slots: int = 12
+    mem_slot_dim: int = 128
 
-    # Cortical core (looped)
+    # Unified Associative Cortex (looped): 2L DeltaNet + 1L FoX + Compositional 8-Column MH-GDAM + Episodic LSR2
     core_layers: int = 3
-    core_mlp: int = 960              # used when ffn_type == "swiglu"
-    core_memories: int = 2816        # prototypes M per core layer when ffn_type == "hybrid_dam"
-    ffn_type: str = "hybrid_dam"     # "hybrid_dam" | "swiglu"
-    dam_mode: str = "hybrid"         # "hybrid" (LSE + Epanechnikov LSR2) | "lse" | "lsr"
-    rel_heads: int = 2
-    niche_mlp: int = 128             # legacy reference; daughter niche uses `niche_memories`
-    niche_memories: int = 384        # 384 x 256 == 98,304 params (exact same budget as 128 SwiGLU, 3x slots)
-    lens_rank: int = 16
+    core_arch: str = "hybrid"         # "hybrid" (DeltaNet -> FoX -> DeltaNet) | "all_fox" | "all_selective" | "all_standard"
+    core_mlp: int = 2560              # CorticalColumnSwiGLU hidden size on non-DAM layers (8 cols x 320)
+    core_memories: int = 7168         # Total MH-GDAM prototypes across n_columns heads (8 x 896 -> 896^8 states)
+    ffn_type: str = "sandwich_mh"     # "sandwich_mh" | "mh_gdam" | "sandwich" | "hetero_dam" | "hybrid_dam" | "swiglu"
+    dam_mode: str = "hybrid"          # "hybrid" (LSE + Epanechnikov LSR2) | "lse" | "lsr"
+    fox_min_halflife: float = 16.0
+    fox_max_halflife: float = 2048.0
+    niche_memories: int = 1024        # per-daughter private columnar DenseAM prototypes (8 cols x 128)
+    lens_rank: int = 24               # per-daughter low-rank Q/V lenses on attention layer(s)
     morph_dim: int = 32
-    ctm_history: int = 6
-    ctm_sync_pairs: int = 256
     max_cells: int = 4
     init_cells: int = 1
     max_degree: int = 3
+    branch_loops: int = 2             # late-loop morphogenetic branching (0 = all loops multicellular)
 
-    # Recurrence
-    max_seq_len: int = 512
+    # Recurrence & Metabolic ATP
+    max_seq_len: int = 1024
     rope_base: float = 50000.0
     default_loops: int = 4
     min_train_loops: int = 2
@@ -63,7 +68,7 @@ class SOMAConfig:
     entropy_exit_tol: float = 0.0
     grad_checkpoint: bool = True
 
-    # Auxiliary loop loss weights (0.0 = clean final-loop supervision like LoopViT / Huginn)
+    # Auxiliary loop loss weights (0.0 = clean final-loop supervision)
     ouro_weight: float = 0.0
     eq_loss_weight: float = 0.0
     exit_ent_weight: float = 0.0
@@ -71,14 +76,11 @@ class SOMAConfig:
     # Hard parameter budget at `max_cells` (0 disables the check)
     param_cap: int = 5_000_000
 
-    # Component switches, used by `main.py ablate`
-    use_selective_attn: bool = True
+    # Component switches (used by `main.py ablate`)
     use_fast_weights: bool = True
     use_mem_conv: bool = True
     use_episodic: bool = True
     use_slots: bool = False
-    use_relational: bool = False
-    use_ctm: bool = False
     use_step_emb: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -89,9 +91,20 @@ class SOMAConfig:
         """Build a config, rejecting unknown keys instead of silently building a different model."""
         unknown = sorted(set(values) - {f.name for f in fields(cls)})
         if unknown:
-            hint = " This looks like a v4.5 config; use configs/soma_v5_5m.yaml." if _V45_KEYS & set(unknown) else ""
+            hint = " This looks like an earlier v4/v5 config; use configs/soma_v6_5m.yaml." if _LEGACY_KEYS & set(unknown) else ""
             raise ValueError(f"Unknown model config keys: {', '.join(unknown)}.{hint}")
         return cls(**values)
+
+
+@dataclass
+class SOMACache:
+    """Exact per-loop inference cache: O(1) DeltaNet states + single-layer FoX KV-cache + Episodic buffer."""
+
+    seq_pos: int
+    total_loops: int
+    sensory_delta: Optional[DeltaCache]
+    sensory_ep: Optional[EpisodicCache]
+    loop_caches: List[List[Optional[LayerCache]]]
 
 
 @dataclass
@@ -103,18 +116,20 @@ class LoopTraceStep:
 
 @dataclass
 class SOMAOutput:
-    logits: torch.Tensor                                             # (B, T, V)
-    mem_state: SOMAState                                             # memory after the last token
-    lm_loss: Optional[torch.Tensor] = None                           # training objective
-    final_lm_loss: Optional[torch.Tensor] = None                     # CE at the last loop
-    mid_lm_loss: Optional[torch.Tensor] = None                       # CE at mid depth (evaluation only)
+    logits: torch.Tensor                                       # (B, T, V)
+    mem_state: SOMAState                                       # cross-window memory after last token
+    lm_loss: Optional[torch.Tensor] = None                     # training objective
+    final_lm_loss: Optional[torch.Tensor] = None               # CE at the last loop
+    mid_lm_loss: Optional[torch.Tensor] = None                 # CE at mid depth (evaluation only)
     eq_loss: Optional[torch.Tensor] = None
     diff_loss: Optional[torch.Tensor] = None
     exit_ent_loss: Optional[torch.Tensor] = None
-    fp_residual_per_sample: Optional[torch.Tensor] = None            # (B,)
-    alive_weights: Optional[torch.Tensor] = None                     # (B, K, T)
-    synaptic_affinity: Optional[torch.Tensor] = None                 # (B, K, degree)
-    streams_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None  # (z, y) for the replay pool
+    fp_residual_per_sample: Optional[torch.Tensor] = None      # (B,)
+    atp_cost_per_sample: Optional[torch.Tensor] = None         # (B,) normalized metabolic loop effort
+    alive_weights: Optional[torch.Tensor] = None               # (B, K, T)
+    synaptic_affinity: Optional[torch.Tensor] = None           # (B, K, degree)
+    streams_out: Optional[torch.Tensor] = None                 # latent z for the replay pool
+    cache: Optional[SOMACache] = None                          # exact incremental cache (when use_cache=True)
     loop_trace: List[LoopTraceStep] = field(default_factory=list)
 
     # Lazy host-side diagnostics: resolved in one GPU->CPU sync only when actually read

@@ -26,7 +26,7 @@ class TransformerBaseline(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.head_dim = cfg.d_model // cfg.n_heads
-        self.adapter = LanguageAdapter(cfg.vocab_size, cfg.d_model)
+        self.adapter = LanguageAdapter(cfg.vocab_size, cfg.d_model, thalamus_dim=cfg.thalamus_dim)
         self.layers = nn.ModuleList(
             ShellBlock(cfg.d_model, cfg.n_heads, cfg.n_kv_heads, mlp_hidden) for _ in range(n_layers)
         )
@@ -36,9 +36,12 @@ class TransformerBaseline(nn.Module):
     def matching(cls, cfg: SOMAConfig, target_params: int) -> "TransformerBaseline":
         """As deep as the budget allows at `mlp = core_mlp`, with the MLP width tuned to hit `target_params`."""
         d, kv = cfg.d_model, cfg.n_kv_heads * (cfg.d_model // cfg.n_heads)
-        fixed = (cfg.vocab_size + 1) * d
+        use_thalamus = 0 < cfg.thalamus_dim < d
+        emb = cfg.thalamus_dim if use_thalamus else d
+        fixed = (cfg.vocab_size + 1) * emb + (2 * emb * d if use_thalamus else 0)
         attention = 2 * d * d + 2 * d * kv + 4 * d + 2 * (d // cfg.n_heads)
-        n_layers = max(1, round((target_params - fixed) / (attention + 3 * d * cfg.core_mlp)))
+        ref_mlp = min(cfg.core_mlp, max(d, int(1.5 * d)))
+        n_layers = max(1, round((target_params - fixed) / (attention + 3 * d * ref_mlp)))
         mlp = round(((target_params - fixed) / n_layers - attention) / (3 * d))
         return cls(cfg, n_layers, max(8, mlp))
 

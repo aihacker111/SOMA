@@ -78,7 +78,7 @@ class ReplyPrinter:
         ]
         if s.context:
             rows.append(("Context", f"{DIM}{s.context[:80]}{RESET}"))
-        print(f"\n{CYAN}┌─ SOMA v5 | K={s.model.num_cells} | breadth={s.settings.breadth}{RESET}")
+        print(f"\n{CYAN}┌─ SOMA v6 | K={s.model.num_cells} | breadth={s.settings.breadth}{RESET}")
         for name, value in rows:
             print(f"{CYAN}│{RESET}  {name:9s}: {value}")
         sys.stdout.flush()
@@ -176,7 +176,7 @@ class TerminalChat:
             f"  settings: {s.settings}\n"
             f"  memory: {s.memorized_turns} turns memorized, {len(s.window) // 2} in window\n"
             f"  alive={[round(v, 3) for v in m.cell_alive_ema.tolist()]} atp={[round(v, 2) for v in m.cell_atp.tolist()]}\n"
-            f"  genes [lens, niche, diffusion, sync] = {genes}"
+            f"  genes [lens, niche, diff, beta, ep] = {genes}"
         )
 
     def answer(self, text: str) -> Optional[Reply]:
@@ -193,7 +193,7 @@ class TerminalChat:
         return reply
 
     def run(self) -> None:
-        print(f"\n{BOLD}SOMA v5{RESET} | {self.session.model.count_parameters():,} params | {self.session.model.num_cells} cells")
+        print(f"\n{BOLD}SOMA v6{RESET} | {self.session.model.count_parameters():,} params | {self.session.model.num_cells} cells")
         self._help()
         while True:
             cell = self.session.settings.forced_cell

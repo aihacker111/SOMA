@@ -1,4 +1,4 @@
-"""Ablation suite for SOMA v5.2: LM, cross-window, beyond-window, reasoning (ID/OOD), and Proactive Interference."""
+"""Ablation suite for SOMA v6: LM, cross-window, beyond-window, reasoning (ID/OOD), and Proactive Interference."""
 
 from __future__ import annotations
 
@@ -25,20 +25,23 @@ from .baseline import TransformerBaseline
 Model = Union[SOMAOrganism, TransformerBaseline]
 
 VARIANTS: Dict[str, Dict[str, Any]] = {
-    "full": {},                                                       # SOMA v5.2: Selective + Hybrid LSE/LSR2 + Episodic
-    "no_selective": {"use_selective_attn": False},                    # ablate Selective Attention
-    "lse_only": {"dam_mode": "lse"},                                  # ablate Epanechnikov LSR2 (pure LSE)
-    "lsr_only": {"dam_mode": "lsr"},                                  # pure Epanechnikov LSR2
-    "no_episodic": {"use_episodic": False},                           # ablate Episodic LSR2 bank
-    "swiglu_v51": {"ffn_type": "swiglu", "use_selective_attn": False, "use_episodic": False},  # SOMA v5.1 ref
-    "hetero_dam": {"ffn_type": "hetero_dam", "dam_mode": "hybrid"},   # Hetero-DAM (LSE+LSR2, M=1408, Muon)
-    "hetero_lse": {"ffn_type": "hetero_dam", "dam_mode": "lse"},      # Hetero-DAM (pure LSE, M=1408, Muon)
-    "mh_gdam": {"ffn_type": "mh_gdam", "dam_mode": "hybrid"},         # Unified 4-Head Gated Hybrid LSE+LSR2 (13,824 protos!)
-    "mh_glse": {"ffn_type": "mh_gdam", "dam_mode": "lse"},            # Unified 4-Head Gated Pure LSE
-    "sandwich": {"ffn_type": "sandwich", "core_mlp": 928, "dam_mode": "lse"},  # SwiGLU -> Hetero-LSE -> SwiGLU
-    "swiglu_sel": {"ffn_type": "swiglu", "core_mlp": 928, "use_selective_attn": True},  # Champion <= 5M @ K=4
-    "single_loop": {"default_loops": 1, "min_train_loops": 1, "max_train_loops": 1},
+    "full": {},                                                      # SOMA v6: d=512 8-Column + Thalamus + DeltaNet/FoX/MH-GDAM
+    "dense_256": {                                                   # Matched ~4.96M dense d=256 baseline (ablate Cortical Columns)
+        "d_model": 256, "thalamus_dim": 0, "n_columns": 1, "tract_rank": 0, "ffn_tract_rank": 0,
+        "motor_mlp": 384, "core_mlp": 1024, "core_memories": 2816, "niche_memories": 384, "lens_rank": 24,
+    },
+    "no_tracts": {"tract_rank": 0, "ffn_tract_rank": 0},             # Ablate white-matter inter-column tracts
+    "all_fox": {"core_arch": "all_fox"},                             # Replace cortical DeltaNet layers with FoX attention
+    "all_selective": {"core_arch": "all_selective"},                 # v5.2 Selective Attention across all 3 core layers
+    "all_standard": {"core_arch": "all_standard"},                   # Plain RoPE attention across all 3 core layers
+    "swiglu_core": {"ffn_type": "swiglu"},                           # Ablate MH-GDAM (all CorticalColumnSwiGLU FFNs)
+    "sandwich_lse": {"ffn_type": "sandwich", "dam_mode": "lse"},     # Single-head Hetero-DAM LSE in middle layer
+    "lse_only": {"dam_mode": "lse"},                                 # Ablate Epanechnikov LSR2 inside MH-GDAM (pure LSE)
+    "lsr_only": {"dam_mode": "lsr"},                                 # Pure Epanechnikov LSR2 inside MH-GDAM
+    "no_episodic": {"use_episodic": False},                          # Ablate Key-Value Episodic LSR2 bank
     "no_memory": {"use_fast_weights": False, "use_episodic": False, "use_slots": False},
+    "no_branch": {"branch_loops": 0},                                # Disable late-loop morphogenetic branching
+    "single_loop": {"default_loops": 1, "min_train_loops": 1, "max_train_loops": 1},
 }
 BASELINE = "transformer"
 
@@ -47,7 +50,7 @@ def build_variant(name: str, cfg: SOMAConfig) -> Model:
     if name == BASELINE:
         return TransformerBaseline.matching(cfg, SOMAOrganism(cfg).count_parameters())
     overrides = dict(VARIANTS[name])
-    if name in ("swiglu_v51", "swiglu_sel"):
+    if name != "full":
         overrides["param_cap"] = 0
     return SOMAOrganism(replace(cfg, **overrides))
 
@@ -57,9 +60,8 @@ def _compile_model(model: Model) -> None:
         for i, layer in enumerate(model.layers):
             model.layers[i] = torch.compile(layer)
     else:
-        model.prelude = torch.compile(model.prelude)
         model.memory = torch.compile(model.memory)
-        model.coda = torch.compile(model.coda)
+        model.motor = torch.compile(model.motor)
         for i, layer in enumerate(model.core_layers):
             model.core_layers[i] = torch.compile(layer)
 

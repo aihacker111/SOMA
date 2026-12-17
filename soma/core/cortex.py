@@ -1,45 +1,120 @@
-"""Cortical blocks: ShellBlock, Hybrid LSE+Epanechnikov LSR2 DenseAM FFN, Selective GQA layer & CTM."""
+"""Unified Associative Cortex blocks (SOMA v6): DeltaNet, Forgetting Attention (FoX), and Compositional DenseAM."""
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .memory import DeltaCache, GatedDeltaFastWeights
 from .primitives import (
-    RMSNorm, apply_rope, causal_attention, merge_heads, selective_causal_attention, split_heads, unit_rms,
+    CorticalColumnLinear,
+    RMSNorm,
+    apply_rope,
+    causal_attention,
+    forgetting_causal_attention,
+    merge_heads,
+    selective_causal_attention,
+    split_heads,
+    unit_rms,
 )
+
+
+@dataclass
+class LayerCache:
+    """Exact incremental state for one cortical layer at one loop depth."""
+
+    delta: Optional[DeltaCache] = None
+    k: Optional[torch.Tensor] = None  # (N, n_kv_heads, T, head_dim)
+    v: Optional[torch.Tensor] = None  # (N, n_kv_heads, T, head_dim)
+    g: Optional[torch.Tensor] = None  # (N, n_heads, T) float32 cumulative log-forget gate (FoX)
 
 
 class DaughterWeights(NamedTuple):
     """Private weights of daughter cells `1..K-1` for one layer. Leading dimension is the daughter."""
 
-    q_lens: Tuple[torch.Tensor, torch.Tensor]
-    v_lens: Tuple[torch.Tensor, torch.Tensor]
+    q_lens: Optional[Tuple[torch.Tensor, torch.Tensor]]
+    v_lens: Optional[Tuple[torch.Tensor, torch.Tensor]]
     lens_gain: torch.Tensor
     niche_dam: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]  # (xi, gate, raw_beta)
     niche_gain: torch.Tensor
 
 
 class SwiGLU(nn.Module):
-    def __init__(self, d_model: int, hidden: int) -> None:
+    """Dense SwiGLU (`n_columns == 1`) or Cortical Column SwiGLU (`n_columns > 1`: local columns + white-matter tract)."""
+
+    def __init__(
+        self, d_model: int, hidden: int, n_columns: int = 1, tract_rank: int = 0
+    ) -> None:
         super().__init__()
-        self.w1 = nn.Linear(d_model, hidden, bias=False)
-        self.w3 = nn.Linear(d_model, hidden, bias=False)
-        self.w2 = nn.Linear(hidden, d_model, bias=False)
+        self.n_columns = max(1, int(n_columns))
+        self.tract_rank = max(0, int(tract_rank)) if self.n_columns > 1 else 0
+
+        if self.n_columns == 1:
+            self.w1 = nn.Linear(d_model, hidden, bias=False)
+            self.w3 = nn.Linear(d_model, hidden, bias=False)
+            self.w2 = nn.Linear(hidden, d_model, bias=False)
+            self.w1_col = self.w3_col = self.w2_col = None
+            self.tract_in = self.tract_out = None
+        else:
+            if d_model % self.n_columns or hidden % self.n_columns:
+                raise ValueError(
+                    f"d_model ({d_model}) and hidden ({hidden}) must be divisible by n_columns ({self.n_columns})."
+                )
+            self.col_d = d_model // self.n_columns
+            self.col_h = hidden // self.n_columns
+            self.w1 = self.w3 = self.w2 = None
+            self.w1_col = nn.Parameter(torch.empty(self.n_columns, self.col_h, self.col_d))
+            self.w3_col = nn.Parameter(torch.empty(self.n_columns, self.col_h, self.col_d))
+            self.w2_col = nn.Parameter(torch.empty(self.n_columns, self.col_d, self.col_h))
+            nn.init.normal_(self.w1_col, std=1.0 / math.sqrt(self.col_d))
+            nn.init.normal_(self.w3_col, std=1.0 / math.sqrt(self.col_d))
+            out_scale = 1.0 / math.sqrt(2.0 * self.col_h) if self.tract_rank > 0 else 1.0 / math.sqrt(self.col_h)
+            nn.init.normal_(self.w2_col, std=out_scale)
+
+            if self.tract_rank > 0:
+                self.tract_in = nn.Parameter(torch.empty(self.tract_rank, d_model))
+                self.tract_out = nn.Parameter(torch.empty(d_model, self.tract_rank))
+                nn.init.normal_(self.tract_in, std=1.0 / math.sqrt(d_model))
+                nn.init.normal_(self.tract_out, std=1.0 / math.sqrt(2.0 * self.tract_rank))
+            else:
+                self.tract_in = self.tract_out = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+        if self.w1 is not None:
+            return self.w2(F.silu(self.w1(x)) * self.w3(x))
+        dtype = x.dtype
+        xc = x.unflatten(-1, (self.n_columns, self.col_d))
+        gate = F.silu(torch.einsum("...gi,goi->...go", xc, self.w1_col.to(dtype)))
+        val = torch.einsum("...gi,goi->...go", xc, self.w3_col.to(dtype))
+        out = torch.einsum("...go,gio->...gi", gate * val, self.w2_col.to(dtype)).flatten(-2)
+        if self.tract_in is not None and self.tract_out is not None:
+            out = out + F.linear(F.silu(F.linear(x, self.tract_in.to(dtype))), self.tract_out.to(dtype))
+        return out
+
+
+class MotorBlock(nn.Module):
+    """Lightweight token-wise motor projection (`RMSNorm -> SwiGLU -> RMSNorm`), zero O(T^2) attention."""
+
+    def __init__(self, d_model: int, mlp_hidden: int, n_columns: int = 1, tract_rank: int = 0) -> None:
+        super().__init__()
+        self.pre_norm = RMSNorm(d_model)
+        self.ffn = SwiGLU(d_model, mlp_hidden, n_columns=n_columns, tract_rank=tract_rank)
+        self.post_norm = RMSNorm(d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.post_norm(self.ffn(self.pre_norm(x)))
 
 
 class HybridDAMFFN(nn.Module):
     """Auto-Associative Hybrid LSE + Epanechnikov LSR2 DenseAM FFN (arXiv:2506.10801).
 
-    Prototypes `xi` are stored at standard 1/sqrt(d) scale and projected onto the unit-RMS sphere via
-    `unit_rms(xi)` in forward (fixes 16x slow LR), with crisp `beta_lse = sqrt(d)` temperature scaling.
+    Prototypes `xi` are stored at standard `1/sqrt(d)` scale and projected onto the unit-RMS sphere via
+    `unit_rms(xi)` in forward, satisfying exact Euclidean gradient descent `out = -softplus(eta) * dE/du`.
     """
 
     def __init__(self, d_model: int, n_memories: int = 2816, mode: str = "hybrid") -> None:
@@ -53,37 +128,41 @@ class HybridDAMFFN(nn.Module):
         self.xi = nn.Parameter(torch.randn(n_memories, d_model) / math.sqrt(d_model))
 
         inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
-        self.raw_beta_lse = nn.Parameter(torch.tensor(inv_sp(math.sqrt(d_model))))  # logit std = 1.0!
-        self.raw_beta_lsr = nn.Parameter(torch.tensor(inv_sp(1.15)))
-        self.raw_alpha_lse = nn.Parameter(torch.tensor(inv_sp(0.7)))
-        self.raw_alpha_lsr = nn.Parameter(torch.tensor(inv_sp(0.7)))
+        self.raw_beta_lse = nn.Parameter(torch.tensor(inv_sp(math.sqrt(d_model)))) if mode in ("hybrid", "lse") else None
+        self.raw_beta_lsr = nn.Parameter(torch.tensor(inv_sp(1.15))) if mode in ("hybrid", "lsr") else None
+        self.raw_alpha_lse = nn.Parameter(torch.tensor(inv_sp(0.7))) if mode in ("hybrid", "lse") else None
+        self.raw_alpha_lsr = nn.Parameter(torch.tensor(inv_sp(0.7))) if mode in ("hybrid", "lsr") else None
         self.raw_eta = nn.Parameter(torch.zeros(d_model))
 
-    def forward(self, u: torch.Tensor, return_energy: bool = False) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def forward(
+        self, u: torch.Tensor, return_energy: bool = False, temp_scale: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         dtype = u.dtype
-        xi_u = unit_rms(self.xi.float())                              # exact unit-RMS sphere: ||xi_u||^2 == d
+        xi_u = unit_rms(self.xi.float())
         xi_d = xi_u.to(dtype)
         dot = (u @ xi_d.t()).float()
         u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)
         xi_sq = xi_u.pow(2).sum(dim=-1)
         d_bar = ((u_sq + xi_sq) * 0.5 - dot).clamp(min=0.0) / self.d_model
+        ts = 1.0 if temp_scale is None else temp_scale.float()
 
         w_tot = None
         s_tot = None
         energy = None
 
         if self.mode in ("hybrid", "lse"):
-            beta_e = F.softplus(self.raw_beta_lse).float().clamp(min=0.5, max=128.0)
+            beta_e = (F.softplus(self.raw_beta_lse).float() * ts).clamp(min=0.5, max=128.0)
             alpha_e = F.softplus(self.raw_alpha_lse).float()
             logits_e = (beta_e / self.d_model) * (dot - 0.5 * xi_sq)
             p_lse = F.softmax(logits_e, dim=-1)
             w_tot = alpha_e * p_lse
             s_tot = alpha_e.expand_as(u_sq)
             if return_energy:
-                energy = -alpha_e * (self.d_model / beta_e) * torch.logsumexp(-beta_e * d_bar, dim=-1)
+                b_s = beta_e.squeeze(-1) if isinstance(beta_e, torch.Tensor) and beta_e.ndim > 0 else beta_e
+                energy = -alpha_e * (self.d_model / b_s) * torch.logsumexp(-beta_e * d_bar, dim=-1)
 
         if self.mode in ("hybrid", "lsr"):
-            beta_r = F.softplus(self.raw_beta_lsr).float().clamp(min=0.25, max=32.0)
+            beta_r = (F.softplus(self.raw_beta_lsr).float() * ts).clamp(min=0.25, max=32.0)
             alpha_r = F.softplus(self.raw_alpha_lsr).float()
             r = F.relu(1.0 - beta_r * d_bar)
             denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
@@ -92,7 +171,8 @@ class HybridDAMFFN(nn.Module):
             s_lsr = alpha_r * w_lsr.sum(dim=-1, keepdim=True)
             s_tot = s_lsr if s_tot is None else s_tot + s_lsr
             if return_energy:
-                e_lsr = -alpha_r * (self.d_model / (2.0 * beta_r)) * torch.log(denom.squeeze(-1))
+                b_r = beta_r.squeeze(-1) if isinstance(beta_r, torch.Tensor) and beta_r.ndim > 0 else beta_r
+                e_lsr = -alpha_r * (self.d_model / (2.0 * b_r)) * torch.log(denom.squeeze(-1))
                 energy = e_lsr if energy is None else energy + e_lsr
 
         delta = w_tot.to(dtype) @ xi_d - s_tot.to(dtype) * u
@@ -101,12 +181,7 @@ class HybridDAMFFN(nn.Module):
 
 
 class HeteroDAMFFN(nn.Module):
-    """Hetero-Associative Hybrid LSE + Epanechnikov LSR2 DenseAM FFN (arXiv:2506.10801 + Modern Hopfield).
-
-    Spherical keys `unit_rms(xi_key)` compute exact LSE + compact-support Epanechnikov LSR2 weights and energy;
-    value bank `xi_val` maps retrieved concepts asymmetrically to next-token features (M = 1408 = 1.5x SwiGLU,
-    2 GEMMs total, identical parameter count to HybridDAMFFN(2816)).
-    """
+    """Hetero-Associative Hybrid LSE + Epanechnikov LSR2 DenseAM FFN."""
 
     def __init__(self, d_model: int, n_memories: int = 1408, mode: str = "hybrid") -> None:
         super().__init__()
@@ -120,41 +195,48 @@ class HeteroDAMFFN(nn.Module):
         self.xi_val = nn.Parameter(torch.randn(n_memories, d_model) / math.sqrt(d_model))
 
         inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
-        self.raw_beta_lse = nn.Parameter(torch.tensor(inv_sp(math.sqrt(d_model))))  # logit std = 1.0!
-        self.raw_beta_lsr = nn.Parameter(torch.tensor(inv_sp(1.15)))
-        self.raw_alpha_lse = nn.Parameter(torch.tensor(inv_sp(0.7)))
-        self.raw_alpha_lsr = nn.Parameter(torch.tensor(inv_sp(0.7)))
+        self.raw_beta_lse = nn.Parameter(torch.tensor(inv_sp(math.sqrt(d_model)))) if mode in ("hybrid", "lse") else None
+        self.raw_beta_lsr = nn.Parameter(torch.tensor(inv_sp(1.15))) if mode in ("hybrid", "lsr") else None
+        self.raw_alpha_lse = nn.Parameter(torch.tensor(inv_sp(0.7))) if mode in ("hybrid", "lse") else None
+        self.raw_alpha_lsr = nn.Parameter(torch.tensor(inv_sp(0.7))) if mode in ("hybrid", "lsr") else None
         self.raw_eta = nn.Parameter(torch.zeros(d_model))
 
-    def forward(self, u: torch.Tensor, return_energy: bool = False) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def forward(
+        self, u: torch.Tensor, return_energy: bool = False, temp_scale: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         dtype = u.dtype
         k_u = unit_rms(self.xi_key.float())
-        dot = (u @ k_u.to(dtype).t()).float()                         # (..., M)
+        dot = (u @ k_u.to(dtype).t()).float()
         u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)
         k_sq = k_u.pow(2).sum(dim=-1)
         d_bar = ((u_sq + k_sq) * 0.5 - dot).clamp(min=0.0) / self.d_model
+        ts = 1.0 if temp_scale is None else temp_scale.float()
 
         w_tot = None
         energy = None
 
         if self.mode in ("hybrid", "lse"):
-            beta_e = F.softplus(self.raw_beta_lse).float().clamp(min=0.5, max=128.0)
+            beta_e = (F.softplus(self.raw_beta_lse).float() * ts).clamp(min=0.5, max=128.0)
             alpha_e = F.softplus(self.raw_alpha_lse).float()
             logits_e = (beta_e / self.d_model) * (dot - 0.5 * k_sq)
             p_lse = F.softmax(logits_e, dim=-1)
             w_tot = alpha_e * p_lse
             if return_energy:
-                energy = -alpha_e * (self.d_model / beta_e) * torch.logsumexp(-beta_e * d_bar, dim=-1)
+                b_s = beta_e.squeeze(-1) if isinstance(beta_e, torch.Tensor) and beta_e.ndim > 0 else beta_e
+                energy = -alpha_e * (self.d_model / b_s) * (
+                    torch.logsumexp(-beta_e * d_bar, dim=-1) - math.log(self.n_memories)
+                )
 
         if self.mode in ("hybrid", "lsr"):
-            beta_r = F.softplus(self.raw_beta_lsr).float().clamp(min=0.25, max=32.0)
+            beta_r = (F.softplus(self.raw_beta_lsr).float() * ts).clamp(min=0.25, max=32.0)
             alpha_r = F.softplus(self.raw_alpha_lsr).float()
-            r = F.relu(1.0 - beta_r * d_bar)                          # EXACT 0.0 outside Epanechnikov ball!
+            r = F.relu(1.0 - beta_r * d_bar)
             denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
             w_lsr = r / denom
             w_tot = alpha_r * w_lsr if w_tot is None else w_tot + alpha_r * w_lsr
             if return_energy:
-                e_lsr = -alpha_r * (self.d_model / (2.0 * beta_r)) * torch.log(denom.squeeze(-1))
+                b_r = beta_r.squeeze(-1) if isinstance(beta_r, torch.Tensor) and beta_r.ndim > 0 else beta_r
+                e_lsr = -alpha_r * (self.d_model / (2.0 * b_r)) * torch.log(denom.squeeze(-1))
                 energy = e_lsr if energy is None else energy + e_lsr
 
         out = F.softplus(self.raw_eta).to(dtype) * (w_tot.to(dtype) @ self.xi_val.to(dtype))
@@ -162,15 +244,22 @@ class HeteroDAMFFN(nn.Module):
 
 
 class MHGatedDAMFFN(nn.Module):
-    """Unified Multi-Head Gated Hybrid DenseAM FFN (arXiv:2506.10801 + SwiGLU bilinear gating).
+    """Compositional Multi-Head Gated Hybrid DenseAM FFN (arXiv:2506.10801 + SwiGLU bilinear gating).
 
-    Splits d_model into H_m=4 independent DenseAM energy heads (d_h=64, M_h=1152 -> 4,608 prototypes/layer,
-    13,824 across 3 core layers at identical 721K params/layer!), each with its own multi-scale LSE +
-    compact-support Epanechnikov LSR2 temperatures, fused through a SwiGLU-style bilinear input gate.
+    Splits `d_model` into `H_m = 4` independent associative energy heads (`d_h = 64`, `M_h = 1152` -> 4,608
+    prototypes per layer and `1152^4` combinatorial states for generalization!), each with multi-scale LSE
+    (smooth generalization) + compact-support Epanechnikov LSR2 (sharp memorization). Optional per-cell
+    epigenetic `temp_scale` lets differentiated cells specialize into sharper precision vs smoother empathy.
     """
 
     def __init__(
-        self, d_model: int, n_memories_per_head: int = 1152, n_mem_heads: int = 4, mode: str = "hybrid"
+        self,
+        d_model: int,
+        n_memories_per_head: int = 896,
+        n_mem_heads: int = 8,
+        mode: str = "hybrid",
+        n_columns: int = 1,
+        tract_rank: int = 0,
     ) -> None:
         super().__init__()
         if d_model % n_mem_heads != 0:
@@ -183,7 +272,7 @@ class MHGatedDAMFFN(nn.Module):
         self.m_per_head = n_memories_per_head
         self.mode = mode
 
-        # ParameterList of 2D (M_h, d_h) matrices -> each head gets independent Muon orthogonalization!
+        # ParameterList of 2D (M_h, d_h) matrices -> each column/head gets independent Muon orthogonalization
         scale = 1.0 / math.sqrt(self.head_dim)
         self.xi_key = nn.ParameterList(
             [nn.Parameter(torch.randn(n_memories_per_head, self.head_dim) * scale) for _ in range(n_mem_heads)]
@@ -191,52 +280,59 @@ class MHGatedDAMFFN(nn.Module):
         self.xi_val = nn.ParameterList(
             [nn.Parameter(torch.randn(n_memories_per_head, self.head_dim) * scale) for _ in range(n_mem_heads)]
         )
-        self.w_gate = nn.Linear(d_model, d_model, bias=False)
-        self.w_out = nn.Linear(d_model, d_model, bias=False)
+        self.w_gate = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
+        self.w_out = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
 
-        # Multi-scale per-head temperatures: smooth contextual heads + sharp exact-attractor heads
         inv_sp = lambda vals: torch.tensor([math.log(math.expm1(max(v, 1e-4))) for v in vals], dtype=torch.float32)
         b_lse = torch.linspace(0.75 * math.sqrt(self.head_dim), 1.75 * math.sqrt(self.head_dim), n_mem_heads).tolist()
         b_lsr = torch.linspace(1.15, 1.65, n_mem_heads).tolist()
-        self.raw_beta_lse = nn.Parameter(inv_sp(b_lse))
-        self.raw_beta_lsr = nn.Parameter(inv_sp(b_lsr))
-        self.raw_alpha_lse = nn.Parameter(inv_sp([0.7] * n_mem_heads))
-        self.raw_alpha_lsr = nn.Parameter(inv_sp([0.7] * n_mem_heads))
+        self.raw_beta_lse = nn.Parameter(inv_sp(b_lse)) if mode in ("hybrid", "lse") else None
+        self.raw_beta_lsr = nn.Parameter(inv_sp(b_lsr)) if mode in ("hybrid", "lsr") else None
+        self.raw_alpha_lse = nn.Parameter(inv_sp([0.7] * n_mem_heads)) if mode in ("hybrid", "lse") else None
+        self.raw_alpha_lsr = nn.Parameter(inv_sp([0.7] * n_mem_heads)) if mode in ("hybrid", "lsr") else None
         self.raw_eta = nn.Parameter(torch.zeros(d_model))
 
-    def forward(self, u: torch.Tensor, return_energy: bool = False) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def forward(
+        self, u: torch.Tensor, return_energy: bool = False, temp_scale: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         lead = u.shape[:-1]
         dtype = u.dtype
-        u_flat = u.reshape(-1, self.d_model)                          # (N, D)
+        u_flat = u.reshape(-1, self.d_model)                                    # (N, D)
         u_h = u_flat.view(-1, self.n_mem_heads, self.head_dim).transpose(0, 1)  # (Hm, N, Dh)
 
-        k_raw = torch.stack(list(self.xi_key), dim=0)                 # (Hm, Mh, Dh)
-        v_mat = torch.stack(list(self.xi_val), dim=0).to(dtype)       # (Hm, Mh, Dh)
+        if temp_scale is not None:
+            ts = temp_scale.float().expand(*lead, 1).reshape(1, -1, 1)          # (1, N, 1)
+        else:
+            ts = 1.0
+
+        k_raw = torch.stack(list(self.xi_key), dim=0)                           # (Hm, Mh, Dh)
+        v_mat = torch.stack(list(self.xi_val), dim=0).to(dtype)                 # (Hm, Mh, Dh)
         k_u = unit_rms(k_raw.float())
 
-        dot = torch.bmm(u_h, k_u.to(dtype).transpose(1, 2)).float()   # (Hm, N, Mh)
-        u_sq = u_h.float().pow(2).sum(dim=-1, keepdim=True)           # (Hm, N, 1)
-        k_sq = k_u.pow(2).sum(dim=-1).unsqueeze(1)                    # (Hm, 1, Mh)
+        dot = torch.bmm(u_h, k_u.to(dtype).transpose(1, 2)).float()             # (Hm, N, Mh)
+        u_sq = u_h.float().pow(2).sum(dim=-1, keepdim=True)                     # (Hm, N, 1)
+        k_sq = k_u.pow(2).sum(dim=-1).unsqueeze(1)                              # (Hm, 1, Mh)
         d_bar = ((u_sq + k_sq) * 0.5 - dot).clamp(min=0.0) / self.head_dim
 
         w_tot = None
         energy = None
 
         if self.mode in ("hybrid", "lse"):
-            beta_e = F.softplus(self.raw_beta_lse).float().clamp(min=0.5, max=128.0)[:, None, None]
+            beta_e = (F.softplus(self.raw_beta_lse).float()[:, None, None] * ts).clamp(min=0.5, max=128.0)
             alpha_e = F.softplus(self.raw_alpha_lse).float()[:, None, None]
             logits_e = (beta_e / self.head_dim) * (dot - 0.5 * k_sq)
             p_lse = F.softmax(logits_e, dim=-1)
             w_tot = alpha_e * p_lse
             if return_energy:
-                energy = -alpha_e.squeeze(-1) * (self.head_dim / beta_e.squeeze(-1)) * torch.logsumexp(
-                    -beta_e * d_bar, dim=-1
+                # Reference-centered free energy (minus log M_h) stays comparable across differing cell betas
+                energy = -alpha_e.squeeze(-1) * (self.head_dim / beta_e.squeeze(-1)) * (
+                    torch.logsumexp(-beta_e * d_bar, dim=-1) - math.log(self.m_per_head)
                 )
 
         if self.mode in ("hybrid", "lsr"):
-            beta_r = F.softplus(self.raw_beta_lsr).float().clamp(min=0.25, max=32.0)[:, None, None]
+            beta_r = (F.softplus(self.raw_beta_lsr).float()[:, None, None] * ts).clamp(min=0.25, max=32.0)
             alpha_r = F.softplus(self.raw_alpha_lsr).float()[:, None, None]
-            r = F.relu(1.0 - beta_r * d_bar)                          # EXACT 0.0 outside per-head Epanechnikov ball!
+            r = F.relu(1.0 - beta_r * d_bar)
             denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
             w_lsr = r / denom
             w_tot = alpha_r * w_lsr if w_tot is None else w_tot + alpha_r * w_lsr
@@ -246,9 +342,8 @@ class MHGatedDAMFFN(nn.Module):
                 )
                 energy = e_lsr if energy is None else energy + e_lsr
 
-        retrieved = torch.bmm(w_tot.to(dtype), v_mat)                 # (Hm, N, Dh)
+        retrieved = torch.bmm(w_tot.to(dtype), v_mat)                           # (Hm, N, Dh)
         r_cat = retrieved.transpose(0, 1).reshape(*lead, self.d_model)
-        # Bilinear SwiGLU gate + cross-head mixing
         out = F.softplus(self.raw_eta).to(dtype) * (F.silu(self.w_gate(u)) * self.w_out(r_cat))
         out_e = None if energy is None else energy.sum(dim=0).view(*lead)
         return out, out_e
@@ -261,47 +356,55 @@ def _daughter_niche_dam(
     raw_beta: torch.Tensor,
     gain: torch.Tensor,
     mode: str,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Per-daughter specialized DenseAM bank (K-1, N_tok, D) -> `(delta, niche_energy (K-1, N_tok))`."""
+) -> torch.Tensor:
+    """Per-daughter specialized DenseAM bank (`(K-1, N_tok, D)` -> `delta`), supporting 3D dense or 4D columnar `xi`."""
     dtype = h_d.dtype
-    dim = h_d.shape[-1]
-    xi_d = xi.to(dtype)                                               # (K-1, M_n, D)
-    dot = torch.bmm(h_d, xi_d.transpose(1, 2)).float()                # (K-1, N_tok, M_n)
-    u_sq = h_d.float().pow(2).sum(dim=-1, keepdim=True)               # (K-1, N_tok, 1)
-    xi_sq = xi.float().pow(2).sum(dim=-1).unsqueeze(1)                # (K-1, 1, M_n)
-    d_bar = ((u_sq + xi_sq) * 0.5 - dot).clamp(min=0.0) / dim
+    d_cnt, n_tok, full_dim = h_d.shape
+    columnar = xi.ndim == 4
+    if columnar:
+        _, g_cols, m_col, dim = xi.shape
+        h_in = unit_rms(h_d.view(d_cnt, n_tok, g_cols, dim).float()).to(dtype)
+        h_in = h_in.transpose(1, 2).reshape(d_cnt * g_cols, n_tok, dim)
+        xi_in = xi.reshape(d_cnt * g_cols, m_col, dim)
+        rb_in = raw_beta.repeat_interleave(g_cols, dim=0)
+    else:
+        dim = full_dim
+        h_in, xi_in, rb_in = h_d, xi, raw_beta
 
-    beta_e = F.softplus(raw_beta[:, 0]).float().clamp(min=0.25, max=32.0)[:, None, None]
-    beta_r = F.softplus(raw_beta[:, 1]).float().clamp(min=0.25, max=16.0)[:, None, None]
+    xi_u = unit_rms(xi_in.float())
+    xi_d = xi_u.to(dtype)
+    dot = torch.bmm(h_in, xi_d.transpose(1, 2)).float()
+    u_sq = h_in.float().pow(2).sum(dim=-1, keepdim=True)
+    xi_sq = xi_u.pow(2).sum(dim=-1).unsqueeze(1)
+    d_bar = ((u_sq + xi_sq) * 0.5 - dot).clamp(min=0.0) / dim
 
     w_tot = None
     s_tot = None
-    energy = torch.zeros_like(u_sq.squeeze(-1))
 
     if mode in ("hybrid", "lse"):
+        beta_e = F.softplus(rb_in[:, 0]).float().clamp(min=0.25, max=32.0)[:, None, None]
         logits_e = (beta_e / dim) * (dot - 0.5 * xi_sq)
-        p_lse = F.softmax(logits_e, dim=-1)
-        w_tot = p_lse
+        w_tot = F.softmax(logits_e, dim=-1)
         s_tot = torch.ones_like(u_sq)
-        energy = energy - (dim / beta_e.squeeze(-1)) * torch.logsumexp(-beta_e * d_bar, dim=-1)
 
     if mode in ("hybrid", "lsr"):
+        lsr_idx = 1 if mode == "hybrid" else 0
+        beta_r = F.softplus(rb_in[:, lsr_idx]).float().clamp(min=0.25, max=16.0)[:, None, None]
         r = F.relu(1.0 - beta_r * d_bar)
         denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
         w_lsr = r / denom
         w_tot = w_lsr if w_tot is None else (0.5 * w_tot + 0.5 * w_lsr)
         s_lsr = w_lsr.sum(dim=-1, keepdim=True)
         s_tot = s_lsr if s_tot is None else (0.5 * s_tot + 0.5 * s_lsr)
-        energy = energy - (dim / (2.0 * beta_r.squeeze(-1))) * torch.log(denom.squeeze(-1))
 
-    delta = torch.bmm(w_tot.to(dtype), xi_d) - s_tot.to(dtype) * h_d
-    # `gate` starts at exact 0.0 -> exact newborn invariance when budding from mother
-    out = delta * (torch.tanh(gate).to(dtype).unsqueeze(1) * gain.to(dtype))
-    return out, energy
+    delta = torch.bmm(w_tot.to(dtype), xi_d) - s_tot.to(dtype) * h_in
+    if columnar:
+        delta = delta.view(d_cnt, g_cols, n_tok, dim).transpose(1, 2).reshape(d_cnt, n_tok, full_dim)
+    return delta * (torch.tanh(gate).to(dtype).unsqueeze(1) * gain.to(dtype))
 
 
 class ShellBlock(nn.Module):
-    """Sandwich-norm transformer block with QK-norm grouped-query attention (prelude and coda)."""
+    """Sandwich-norm transformer block with QK-norm grouped-query attention (used by TransformerBaseline)."""
 
     def __init__(self, d_model: int, n_heads: int, n_kv_heads: int, mlp_hidden: int) -> None:
         super().__init__()
@@ -339,7 +442,7 @@ class ShellBlock(nn.Module):
 
 
 class RelationalAttention(nn.Module):
-    """Attention whose values carry position only: reports *where* a match is, never *what* it was."""
+    """Attention whose values carry position only: reports *where* a match is, never *what* it was (optional)."""
 
     def __init__(self, d_model: int, rel_heads: int, head_dim: int) -> None:
         super().__init__()
@@ -362,8 +465,15 @@ class RelationalAttention(nn.Module):
         return torch.tanh(self.gate).to(h.dtype) * out
 
 
-class RelationalCorticalLayer(nn.Module):
-    """Mother-cell looped layer: local perception, Selective Causal GQA, and Hybrid DAM-FFN (or SwiGLU)."""
+class UnifiedAssociativeLayer(nn.Module):
+    """One cortical layer in the Unified Multi-Tier Associative Cortex.
+
+    - `mixer_type == "deltanet"`: Tier-1 O(d) linear working memory (O(T) training, O(1) cached decoding).
+    - `mixer_type == "fox"`:      Tier-2 O(e^d) Forgetting Attention (ICLR 2025) with multi-scale forget gates,
+                                  exact O(t) KV-cache, and optional per-daughter low-rank Q/V lenses.
+    - `mixer_type == "selective" | "standard"`: Ablation attention variants.
+    - FFN: Compositional `MHGatedDAMFFN`, `HeteroDAMFFN`, `HybridDAMFFN`, or `SwiGLU` (+ optional daughter niche).
+    """
 
     def __init__(
         self,
@@ -371,71 +481,104 @@ class RelationalCorticalLayer(nn.Module):
         n_heads: int,
         n_kv_heads: int,
         mlp_hidden: int,
-        rel_heads: int = 2,
-        use_relational: bool = False,
-        use_selective_attn: bool = True,
-        ffn_type: str = "hybrid_dam",
-        n_memories: int = 2816,
+        mixer_type: str = "fox",
+        ffn_type: str = "mh_gdam",
+        n_memories: int = 7168,
         dam_mode: str = "hybrid",
+        mem_heads: int = 8,
+        mem_chunk_size: int = 64,
+        mem_min_halflife: float = 8.0,
+        mem_max_halflife: float = 1024.0,
+        use_mem_conv: bool = True,
+        fox_min_halflife: float = 16.0,
+        fox_max_halflife: float = 2048.0,
+        n_columns: int = 1,
+        tract_rank: int = 0,
+        ffn_tract_rank: int = 0,
     ) -> None:
         super().__init__()
+        if mixer_type not in ("deltanet", "fox", "selective", "standard"):
+            raise ValueError(f"Unknown mixer_type={mixer_type!r}")
+        if ffn_type not in ("mh_gdam", "hetero_dam", "hybrid_dam", "swiglu"):
+            raise ValueError(f"Unknown ffn_type={ffn_type!r}")
         if d_model % n_heads or n_heads % n_kv_heads:
             raise ValueError("d_model must be divisible by n_heads, and n_heads by n_kv_heads")
-        if ffn_type not in ("hybrid_dam", "hetero_dam", "mh_gdam", "swiglu"):
-            raise ValueError(f"Unknown ffn_type={ffn_type!r}")
-        self.n_heads = n_heads
-        self.n_kv_heads = n_kv_heads
-        self.use_selective_attn = bool(use_selective_attn)
+
+        self.mixer_type = mixer_type
         self.ffn_type = ffn_type
         self.dam_mode = dam_mode
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        n_cols = max(1, int(n_columns))
 
-        head_dim = d_model // n_heads
-        kv_dim = n_kv_heads * head_dim
-        self.split_sizes = [d_model, kv_dim, kv_dim]
+        if mixer_type == "deltanet":
+            self.delta = GatedDeltaFastWeights(
+                d_model, mem_heads, mem_chunk_size, mem_min_halflife, mem_max_halflife,
+                use_mem_conv, use_post_norm=True, n_columns=n_cols, tract_rank=tract_rank,
+            )
+            self.attn_pre_norm = self.q_norm = self.k_norm = self.o_proj = self.attn_post_norm = None
+            self.qkv_proj = self.q_proj = self.kv_proj = self.f_proj = None
+        else:
+            self.delta = None
+            head_dim = d_model // n_heads
+            kv_dim = n_kv_heads * head_dim
+            self.kv_dim = kv_dim
+            self.split_sizes = [d_model, kv_dim, kv_dim]
+            self.attn_pre_norm = RMSNorm(d_model)
+            self.q_norm = RMSNorm(head_dim)
+            self.k_norm = RMSNorm(head_dim)
+            if n_cols > 1:
+                self.qkv_proj = None
+                self.q_proj = CorticalColumnLinear(d_model, d_model, n_cols, tract_rank)
+                self.kv_proj = nn.Linear(d_model, 2 * kv_dim, bias=False)
+                self.o_proj = CorticalColumnLinear(d_model, d_model, n_cols, tract_rank)
+            else:
+                self.qkv_proj = nn.Linear(d_model, sum(self.split_sizes), bias=False)
+                self.q_proj = self.kv_proj = None
+                self.o_proj = nn.Linear(d_model, d_model, bias=False)
+            self.attn_post_norm = RMSNorm(d_model)
 
-        self.nca_norm = RMSNorm(d_model)
-        self.nca_kernel = nn.Parameter(torch.zeros(3, d_model))
-        with torch.no_grad():
-            self.nca_kernel[0] = 0.25
-        self.grad_gate = nn.Parameter(torch.zeros(d_model))
-        self.nca_gate = nn.Parameter(torch.full((d_model,), 0.20))
-
-        self.attn_pre_norm = RMSNorm(d_model)
-        self.q_norm = RMSNorm(head_dim)
-        self.k_norm = RMSNorm(head_dim)
-        self.qkv_proj = nn.Linear(d_model, sum(self.split_sizes), bias=False)
-        self.o_proj = nn.Linear(d_model, d_model, bias=False)
-        self.relational = RelationalAttention(d_model, rel_heads, head_dim) if use_relational else None
-        self.attn_post_norm = RMSNorm(d_model)
+            if mixer_type == "fox":
+                self.f_proj = nn.Linear(d_model, n_heads)
+                nn.init.zeros_(self.f_proj.weight)
+                with torch.no_grad():
+                    lo, hi = max(4.0, float(fox_min_halflife)), max(8.0, float(fox_max_halflife))
+                    if n_heads == 1:
+                        hl = torch.tensor([math.sqrt(lo * hi)], dtype=torch.float32)
+                    else:
+                        hl = torch.exp(torch.linspace(math.log(lo), math.log(hi), n_heads, dtype=torch.float32))
+                    alpha = torch.exp(math.log(0.5) / hl).clamp(1e-4, 1.0 - 1e-4)
+                    self.f_proj.bias.copy_(torch.log(alpha / (1.0 - alpha)))
+            else:
+                self.f_proj = None
 
         self.ffn_pre_norm = RMSNorm(d_model)
-        if ffn_type == "hybrid_dam":
-            self.ffn = HybridDAMFFN(d_model, n_memories=n_memories, mode=dam_mode)
+        if ffn_type == "mh_gdam":
+            if n_cols > 1:
+                n_mem_heads = n_cols
+                m_h = max(32, n_memories // n_mem_heads)
+            else:
+                n_mem_heads = 4
+                m_h = max(64, (n_memories - 2 * d_model) // 2) if n_memories > 2 * d_model else max(32, n_memories // 4)
+            self.ffn = MHGatedDAMFFN(
+                d_model, n_memories_per_head=m_h, n_mem_heads=n_mem_heads, mode=dam_mode,
+                n_columns=n_cols, tract_rank=tract_rank,
+            )
         elif ffn_type == "hetero_dam":
             self.ffn = HeteroDAMFFN(d_model, n_memories=max(64, n_memories // 2), mode=dam_mode)
-        elif ffn_type == "mh_gdam":
-            m_h = max(64, (n_memories - 2 * d_model) // 2)
-            self.ffn = MHGatedDAMFFN(d_model, n_memories_per_head=m_h, n_mem_heads=4, mode=dam_mode)
+        elif ffn_type == "hybrid_dam":
+            self.ffn = HybridDAMFFN(d_model, n_memories=n_memories, mode=dam_mode)
         else:
-            self.ffn = SwiGLU(d_model, mlp_hidden)
+            self.ffn = SwiGLU(d_model, mlp_hidden, n_columns=n_cols, tract_rank=ffn_tract_rank)
         self.ffn_post_norm = RMSNorm(d_model)
 
-    def _local_perception(self, z: torch.Tensor, doc_starts: Optional[torch.Tensor]) -> torch.Tensor:
-        starts = None if doc_starts is None else doc_starts[:, None, :, None]
+    @property
+    def is_attention(self) -> bool:
+        return self.mixer_type != "deltanet"
 
-        def shift(x: torch.Tensor) -> torch.Tensor:
-            x = F.pad(x[:, :, :-1], (0, 0, 1, 0))
-            return x if starts is None else x.masked_fill(starts, 0.0)
-
-        zn = self.nca_norm(z)
-        back1 = shift(zn)
-        k0, k1, k2 = self.nca_kernel.to(z.dtype)
-        local = k0 * zn + k1 * back1 + k2 * shift(back1)
-
-        change = F.pad(zn[:, :, 1:] - zn[:, :, :-1], (0, 0, 1, 0))
-        if starts is not None:
-            change = change.masked_fill(starts, 0.0)
-        return torch.tanh(self.nca_gate).to(z.dtype) * (local + torch.tanh(self.grad_gate).to(z.dtype) * change)
+    @property
+    def is_dam(self) -> bool:
+        return self.ffn_type in ("mh_gdam", "hetero_dam", "hybrid_dam")
 
     @staticmethod
     def _add_to_daughters(x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
@@ -453,107 +596,107 @@ class RelationalCorticalLayer(nn.Module):
         doc_starts: Optional[torch.Tensor] = None,
         tok_valid: Optional[torch.Tensor] = None,
         return_energy: bool = False,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """`z`: (B, K, T, D). Returns `(z_out, cell_energy (B, K, T) or None)`."""
+        temp_scale: Optional[torch.Tensor] = None,
+        init_fast_state: Optional[torch.Tensor] = None,
+        layer_cache: Optional[LayerCache] = None,
+        use_cache: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[LayerCache]]:
+        """`z`: (B, K, T, D). Returns `(z_out, cell_energy (B, K, T) or None, next_layer_cache)`."""
         bsz, k_cells, seq_len, dim = z.shape
         dtype = z.dtype
-        if attn_mask is not None and k_cells > 1 and attn_mask.shape[0] == bsz:
-            attn_mask = attn_mask.repeat_interleave(k_cells, dim=0)
+        next_cache: Optional[LayerCache] = None
 
-        z = z + self._local_perception(z, doc_starts)
+        tv_k = None if tok_valid is None else (
+            tok_valid if k_cells == 1 else tok_valid.repeat_interleave(k_cells, dim=0)
+        )
+        ds_k = None if doc_starts is None else (
+            doc_starts if k_cells == 1 else doc_starts.repeat_interleave(k_cells, dim=0)
+        )
 
-        h = self.attn_pre_norm(z)
-        q, k, v = self.qkv_proj(h).split(self.split_sizes, dim=-1)
-        if daughters is not None:
-            h_d = h[:, 1:].transpose(0, 1).flatten(1, 2)  # (K-1, B*T, D)
-
-            def lens(weights: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-                down, up = (w.to(dtype) for w in weights)
-                return F.gelu(h_d @ down) @ up * daughters.lens_gain.to(dtype)
-
-            q = self._add_to_daughters(q, lens(daughters.q_lens))
-            v = self._add_to_daughters(v, lens(daughters.v_lens))
-
-        q_h = apply_rope(self.q_norm(split_heads(q.flatten(0, 1), self.n_heads)), cos, sin)
-        k_h = apply_rope(self.k_norm(split_heads(k.flatten(0, 1), self.n_kv_heads)), cos, sin)
-        v_h = split_heads(v.flatten(0, 1), self.n_kv_heads)
-
-        if self.use_selective_attn:
-            attn = selective_causal_attention(q_h, k_h, v_h, attn_mask, doc_starts, tok_valid)
+        if self.mixer_type == "deltanet":
+            z_flat = z.flatten(0, 1)
+            s_init = None
+            if init_fast_state is not None and layer_cache is None:
+                s_init = init_fast_state if k_cells == 1 else init_fast_state.repeat_interleave(k_cells, dim=0)
+            if use_cache or layer_cache is not None:
+                d_cache = None if layer_cache is None else layer_cache.delta
+                z_out_flat, next_d, _ = self.delta.forward_cached(z_flat, d_cache, s_init, tv_k, ds_k)
+                next_cache = LayerCache(delta=next_d)
+            else:
+                z_out_flat, _, _ = self.delta(z_flat, s_init, tv_k, ds_k)
+            z = z_out_flat.view(bsz, k_cells, seq_len, dim)
         else:
-            attn = causal_attention(q_h, k_h, v_h, attn_mask)
+            if attn_mask is not None and k_cells > 1 and attn_mask.shape[0] == bsz:
+                attn_mask = attn_mask.repeat_interleave(k_cells, dim=0)
 
-        mixed = self.o_proj(merge_heads(attn))
-        if self.relational is not None:
-            mixed = mixed + self.relational(h.flatten(0, 1), cos, sin, attn_mask)
-        z = z + self.attn_post_norm(mixed).view(bsz, k_cells, seq_len, dim)
+            h = self.attn_pre_norm(z)
+            if self.qkv_proj is not None:
+                q, k, v = self.qkv_proj(h).split(self.split_sizes, dim=-1)
+            else:
+                q = self.q_proj(h)
+                k, v = self.kv_proj(h).split((self.kv_dim, self.kv_dim), dim=-1)
+            if daughters is not None and daughters.q_lens is not None and daughters.v_lens is not None:
+                h_d = h[:, 1:].transpose(0, 1).flatten(1, 2)  # (K-1, B*T, D)
+
+                def lens(weights: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+                    down, up = (w.to(dtype) for w in weights)
+                    return F.gelu(h_d @ down) @ up * daughters.lens_gain.to(dtype)
+
+                q = self._add_to_daughters(q, lens(daughters.q_lens))
+                v = self._add_to_daughters(v, lens(daughters.v_lens))
+
+            q_h = apply_rope(self.q_norm(split_heads(q.flatten(0, 1), self.n_heads)), cos, sin)
+            k_h = apply_rope(self.k_norm(split_heads(k.flatten(0, 1), self.n_kv_heads)), cos, sin)
+            v_h = split_heads(v.flatten(0, 1), self.n_kv_heads)
+
+            if layer_cache is not None and layer_cache.k is not None:
+                k_all = torch.cat([layer_cache.k, k_h], dim=2)
+                v_all = torch.cat([layer_cache.v, v_h], dim=2)
+            else:
+                k_all, v_all = k_h, v_h
+
+            if self.mixer_type == "fox":
+                log_f = F.logsigmoid(self.f_proj(h.flatten(0, 1)).float()).transpose(1, 2)  # (N, H, T)
+                if ds_k is not None:
+                    log_f = log_f.masked_fill(ds_k.unsqueeze(1), 0.0)
+                if tv_k is not None:
+                    log_f = log_f * tv_k.float().unsqueeze(1)
+                g_new = log_f.cumsum(dim=-1)
+                if layer_cache is not None and layer_cache.g is not None:
+                    g_new = g_new + layer_cache.g[:, :, -1:]
+                    g_all = torch.cat([layer_cache.g, g_new], dim=-1)
+                else:
+                    g_all = g_new
+                attn = forgetting_causal_attention(q_h, k_all, v_all, g_new, g_all, attn_mask)
+                if use_cache or layer_cache is not None:
+                    next_cache = LayerCache(k=k_all, v=v_all, g=g_all)
+            elif self.mixer_type == "selective":
+                attn = selective_causal_attention(q_h, k_all, v_all, attn_mask, doc_starts, tok_valid)
+                if use_cache or layer_cache is not None:
+                    next_cache = LayerCache(k=k_all, v=v_all)
+            else:
+                causal_flag = (attn_mask is None) and (q_h.shape[2] == k_all.shape[2])
+                attn = causal_attention(q_h, k_all, v_all, attn_mask, is_causal=causal_flag)
+                if use_cache or layer_cache is not None:
+                    next_cache = LayerCache(k=k_all, v=v_all)
+
+            mixed = self.o_proj(merge_heads(attn))
+            z = z + self.attn_post_norm(mixed).view(bsz, k_cells, seq_len, dim)
 
         h = self.ffn_pre_norm(z)
+        has_niche = daughters is not None and daughters.niche_dam is not None
+        h_dam = unit_rms(h.float()).to(dtype) if (self.is_dam or has_niche) else h
+
         cell_energy: Optional[torch.Tensor] = None
-        if self.ffn_type in ("hybrid_dam", "hetero_dam", "mh_gdam"):
-            ffn, cell_energy = self.ffn(h, return_energy=return_energy)
+        if self.is_dam:
+            ffn, cell_energy = self.ffn(h_dam, return_energy=return_energy, temp_scale=temp_scale)
         else:
             ffn = self.ffn(h)
 
-        if daughters is not None and daughters.niche_dam is not None:
-            h_d = h[:, 1:].transpose(0, 1).flatten(1, 2)
+        if has_niche:
+            h_d = h_dam[:, 1:].transpose(0, 1).flatten(1, 2)
             xi_d, gate_d, beta_d = daughters.niche_dam
-            niche, niche_e = _daughter_niche_dam(h_d, xi_d, gate_d, beta_d, daughters.niche_gain, self.dam_mode)
+            niche = _daughter_niche_dam(h_d, xi_d, gate_d, beta_d, daughters.niche_gain, self.dam_mode)
             ffn = self._add_to_daughters(ffn, niche)
-            if return_energy:
-                gate_strength = torch.tanh(gate_d).float().abs().mean(dim=-1)[:, None]
-                niche_e_bkt = (niche_e * gate_strength).view(k_cells - 1, bsz, seq_len).transpose(0, 1)
-                if cell_energy is None:
-                    cell_energy = torch.cat([niche_e_bkt.new_zeros((bsz, 1, seq_len)), niche_e_bkt], dim=1)
-                else:
-                    cell_energy = torch.cat([cell_energy[:, :1], cell_energy[:, 1:] + niche_e_bkt], dim=1)
 
-        return z + self.ffn_post_norm(ffn), cell_energy
-
-
-class CTMSynchronization(nn.Module):
-    """Continuous-Thought-Machine readout (optional, off by default)."""
-
-    def __init__(self, d_model: int = 256, history_len: int = 6, n_sync_pairs: int = 256, seed: int = 2026) -> None:
-        super().__init__()
-        self.history_len = max(2, int(history_len))
-        self.n_sync_pairs = int(n_sync_pairs)
-
-        self.nlm_w1 = nn.Parameter(torch.randn(d_model, self.history_len, 8) * (0.08 / math.sqrt(self.history_len)))
-        self.nlm_w2 = nn.Parameter(torch.randn(d_model, 8, 1) * 0.02)
-        self.nlm_gate = nn.Parameter(torch.full((d_model,), 0.15))
-
-        gen = torch.Generator().manual_seed(seed)
-        first = torch.arange(self.n_sync_pairs) % d_model
-        offset = torch.randint(1, d_model, (self.n_sync_pairs,), generator=gen)
-        self.register_buffer("pair_a", first)
-        self.register_buffer("pair_b", (first + offset) % d_model)
-
-        self.r_decay = nn.Parameter(torch.zeros(self.n_sync_pairs))
-        self.sync_proj = nn.Linear(self.n_sync_pairs, d_model, bias=False)
-        nn.init.normal_(self.sync_proj.weight, mean=0.0, std=0.02)
-        self.sync_norm = RMSNorm(d_model)
-        self.sync_gate = nn.Parameter(torch.full((d_model,), 0.15))
-
-    def temporal_filter(self, history: Tuple[torch.Tensor, ...]) -> torch.Tensor:
-        stacked = torch.stack(history, dim=-1)
-        dtype = stacked.dtype
-        hidden = F.silu(torch.einsum("...dh,dhr->...dr", stacked, self.nlm_w1.to(dtype)))
-        delta = torch.einsum("...dr,dro->...do", hidden, self.nlm_w2.to(dtype)).squeeze(-1)
-        return torch.tanh(self.nlm_gate).to(dtype) * delta
-
-    def init_sync(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        num = z.new_zeros((*z.shape[:-1], self.n_sync_pairs), dtype=torch.float32)
-        return num, z.new_zeros((self.n_sync_pairs,), dtype=torch.float32)
-
-    def update(self, z: torch.Tensor, num: torch.Tensor, den: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        decay = torch.exp(-0.25 * F.softplus(self.r_decay.float()))
-        zf = z.float()
-        return decay * num + zf[..., self.pair_a] * zf[..., self.pair_b], decay * den + 1.0
-
-    def readout(
-        self, y: torch.Tensor, num: torch.Tensor, den: torch.Tensor, sync_gain: torch.Tensor
-    ) -> torch.Tensor:
-        sync = (num / den.clamp(min=1e-4).sqrt()).to(y.dtype)
-        gate = torch.tanh(self.sync_gate).to(y.dtype)
-        return y + sync_gain.to(y.dtype) * gate * self.sync_norm(self.sync_proj(sync))
+        return z + self.ffn_post_norm(ffn), cell_energy, next_cache

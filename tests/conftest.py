@@ -45,10 +45,15 @@ def tokenizer(data_dir):
 
 def tiny_config(**overrides) -> SOMAConfig:
     values = dict(
-        vocab_size=256, d_model=64, n_heads=4, n_kv_heads=2, prelude_mlp=96, coda_mlp=96, mem_heads=4, mem_slots=4,
-        mem_slot_dim=32, mem_chunk_size=8, core_layers=2, core_mlp=96, niche_mlp=32, lens_rank=8, morph_dim=16,
-        ctm_history=3, ctm_sync_pairs=32, max_cells=4, max_seq_len=160, default_loops=6, min_train_loops=4,
-        max_train_loops=6, bptt_loops=3, param_cap=0,
+        vocab_size=256, d_model=64, thalamus_dim=32, n_columns=4, tract_rank=8, ffn_tract_rank=8,
+        n_heads=4, n_kv_heads=2, motor_mlp=128,
+        mem_heads=4, mem_slots=4, mem_slot_dim=32, mem_chunk_size=8,
+        ep_capacity=16, ep_chunk_size=8,
+        core_layers=3, core_arch="hybrid", core_mlp=128, core_memories=192,
+        ffn_type="sandwich_mh", dam_mode="hybrid",
+        niche_memories=64, lens_rank=8, morph_dim=16,
+        max_cells=4, branch_loops=2, max_seq_len=160,
+        default_loops=4, min_train_loops=2, max_train_loops=4, bptt_loops=4, param_cap=0,
     )
     return SOMAConfig(**{**values, **overrides})
 
@@ -57,12 +62,20 @@ def awake_organism(**overrides) -> SOMAOrganism:
     """An organism whose zero-initialized paths are switched on, so tests exercise every connection."""
     model = SOMAOrganism(tiny_config(**overrides)).eval()
     with torch.no_grad():
-        for name in ("d_q_up", "d_v_up", "d_niche_w2", "d_persona"):
+        for name in ("d_q_up", "d_v_up", "d_niche_gate", "d_persona"):
             getattr(model, name).normal_(0.0, 0.05)
-        model.engine.perc_proj.weight.normal_(0.0, 0.05)
-        model.exit_head.weight.normal_(0.0, 0.05)
+        model.epigenetic_genes.normal_(0.0, 0.15)
+        model.engine.perc_up.weight.normal_(0.0, 0.05)
+        if model.engine.energy_vote_scale is not None:
+            model.engine.energy_vote_scale.fill_(0.2)
+        if model.exit_head is not None:
+            model.exit_head.weight.normal_(0.0, 0.05)
         for layer in model.core_layers:
-            layer.grad_gate.fill_(0.5)
+            if layer.delta is not None:
+                layer.delta.alpha_proj.weight.normal_(0.0, 0.3)
+                layer.delta.beta_proj.weight.normal_(0.0, 0.3)
+            if layer.f_proj is not None:
+                layer.f_proj.weight.normal_(0.0, 0.3)
         if model.memory.fast is not None:
             model.memory.fast.alpha_proj.weight.normal_(0.0, 0.3)
             model.memory.fast.beta_proj.weight.normal_(0.0, 0.3)

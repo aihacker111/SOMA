@@ -110,7 +110,7 @@ def run_evolution(
     engine = CorticalEvolutionEngine(runtime, seed)
     replay = CorticalReplayPool()
     print(
-        f"\n[SOMA v5.1 | Stage 2 Evolve] {runtime.description} | cells {model.num_cells} -> {goal} | "
+        f"\n[SOMA v6 | Stage 2 Evolve] {runtime.description} | cells {model.num_cells} -> {goal} | "
         f"params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
         f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} chats "
         f"({len(train.multi):,} multi-turn) | bs={batch_size}x{grad_accum} carry={carry_prob:.0%}",
@@ -152,6 +152,8 @@ def run_evolution(
                 if model.cfg.exit_ent_weight > 0.0:
                     loss = loss + model.cfg.exit_ent_weight * out.exit_ent_loss
             scaler.scale(loss / grad_accum).backward()
+            if replayed is None:
+                train.observe_batch_output(batch, out.logits)
             lm_values.append(out.final_lm_loss.detach())
             if store:
                 replay.push(batch, out.streams_out)
@@ -163,9 +165,12 @@ def run_evolution(
         scaler.update()
 
         if model.num_cells > 1:
-            model.update_alive_bias_balance(out.alive_weights, batch.inputs, pad_id)
+            in_apoptosis_window = apoptosis_every > 0 and 0.45 * steps < step <= 0.80 * steps
+            # Avoid artificially propping up starving daughters during the Darwinian selection window
+            if not in_apoptosis_window:
+                model.update_alive_bias_balance(out.alive_weights, batch.inputs, pad_id)
             engine.metabolize(model, model.alive_shares(out.alive_weights, batch.inputs, pad_id))
-            if apoptosis_every > 0 and step % apoptosis_every == 0 and 0.45 * steps < step <= 0.80 * steps:
+            if in_apoptosis_window and step % apoptosis_every == 0:
                 report = engine.apoptosis(model)
                 if report is not None:
                     forget_cell(optimizer, model, report.cell)
@@ -196,6 +201,7 @@ def run_evolution(
                     "step": step, "epoch": step / steps_per_epoch, "num_cells": model.num_cells,
                     "train_lm": train_lm, **scores, "alive_shares": shares,
                     "atp": [round(v, 2) for v in model.cell_atp.tolist()], "genome_commits": commits,
+                    "domain_weights": train.domain_weights,
                 }
             )
             recorder.say(

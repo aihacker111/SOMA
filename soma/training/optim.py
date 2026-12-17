@@ -1,4 +1,4 @@
-"""Hybrid optimizer: Muon for hidden matrices, AdamW for prototype banks & vectors, surviving mitosis."""
+"""Hybrid optimizer: Muon for 2D hidden & prototype matrices, AdamW for embeddings/vectors/3D daughter banks."""
 
 from __future__ import annotations
 
@@ -12,20 +12,21 @@ from ..core.morphogenesis import DAUGHTER_TENSORS, GENOME_TENSORS, ParamRemap
 from ..core.organism import SOMAOrganism
 
 _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("shell", ("adapter.", "prelude.", "coda.")),
+    ("shell", ("adapter.", "motor.", "prelude.", "coda.")),
     ("memory", ("memory.",)),
     (
         "mother",
         (
-            "core_layers.", "ctm.", "step_emb", "loop_norm.", "inject_norm.",
+            "core_layers.", "step_emb", "loop_norm.", "inject_norm.",
             "anchor_gate", "ep_loop_gate", "out_gate", "exit_head.",
         ),
     ),
 )
-# Prototype dictionaries (.xi, tok_emb) use AdamW so sparse row updates never smear across prototypes
-_NEVER_MUON = ("tok_emb", "step_emb", "d_persona", *GENOME_TENSORS)
+# Token/step embeddings, personas, daughter banks, and regulatory genome use AdamW;
+# 2D core/tract matrices and 3D cortical column tensors (G, out, in) use Muon
+_NEVER_MUON = ("tok_emb", "step_emb", "d_persona", "d_q_", "d_v_", "d_niche_", *GENOME_TENSORS)
 _NO_DECAY = (
-    "init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "nca_kernel",
+    "init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "ep_pool_q",
     ".ffn.xi", ".xi_key", "d_niche_xi", "raw_beta", "raw_alpha", "raw_eta", "d_niche_beta",
     *GENOME_TENSORS,
 )
@@ -98,9 +99,16 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             torch._foreach_mul_(buffers, mu)
             torch._foreach_add_(buffers, grads)
             updates = torch.stack(torch._foreach_add(grads, buffers, alpha=mu))
-            directions = list(_orthogonalize(updates, group["ns_steps"]).unbind(0))
+            if len(shape) == 3:
+                n_p, g_cols, rows, cols = updates.shape
+                ortho = _orthogonalize(updates.reshape(n_p * g_cols, rows, cols), group["ns_steps"])
+                directions = list(ortho.reshape(n_p, g_cols, rows, cols).unbind(0))
+                scale = math.sqrt(max(rows, cols))
+            else:
+                directions = list(_orthogonalize(updates, group["ns_steps"]).unbind(0))
+                scale = math.sqrt(max(shape))
             torch._foreach_mul_(ps, 1.0 - lr * group["weight_decay"])
-            torch._foreach_add_(ps, directions, alpha=-lr * 0.2 * math.sqrt(max(shape)))
+            torch._foreach_add_(ps, directions, alpha=-lr * 0.2 * scale)
 
     def _adamw(self, group: Dict[str, Any], params: List[torch.Tensor]) -> None:
         by_step: Dict[int, List[torch.Tensor]] = {}
@@ -130,12 +138,15 @@ def _build_groups(
     weight_decay: float,
     muon_scale: float,
     family_scales: Optional[Dict[str, float]],
+    use_muon: bool = True,
 ) -> List[Dict[str, Any]]:
     groups: Dict[Tuple[bool, float, float], List[nn.Parameter]] = {}
     for name, p in named_params:
         if not p.requires_grad:
             continue
-        is_muon = p.ndim == 2 and min(p.shape) >= 16 and not any(n in name for n in _NEVER_MUON)
+        is_2d = p.ndim == 2 and min(p.shape) >= 16
+        is_3d_col = p.ndim == 3 and min(p.shape[1], p.shape[2]) >= 16
+        is_muon = use_muon and (is_2d or is_3d_col) and not any(n in name for n in _NEVER_MUON)
         no_decay = p.ndim < 2 or any(n in name for n in _NO_DECAY)
         if is_muon:
             decay = 0.0 if no_decay else weight_decay
@@ -155,8 +166,11 @@ def build_optimizer(
     weight_decay: float = 0.04,
     muon_scale: float = 1.0,
     family_scales: Optional[Dict[str, float]] = None,
+    use_muon: bool = True,
 ) -> HybridMuonAdamW:
-    return HybridMuonAdamW(_build_groups(model.named_parameters(), weight_decay, muon_scale, family_scales), lr)
+    return HybridMuonAdamW(
+        _build_groups(model.named_parameters(), weight_decay, muon_scale, family_scales, use_muon=use_muon), lr
+    )
 
 
 @torch.no_grad()
@@ -168,6 +182,7 @@ def rebuild_after_mitosis(
     weight_decay: float,
     muon_scale: float = 1.0,
     family_scales: Optional[Dict[str, float]] = None,
+    use_muon: bool = True,
 ) -> None:
     """Point the optimizer at the grown tensors. Existing cells keep their moments; the newborn starts at zero."""
     for old, new in remap:
@@ -183,7 +198,7 @@ def rebuild_after_mitosis(
             grown[key] = value
         optimizer.state[new] = grown
     optimizer.param_groups.clear()
-    for group in _build_groups(model.named_parameters(), weight_decay, muon_scale, family_scales):
+    for group in _build_groups(model.named_parameters(), weight_decay, muon_scale, family_scales, use_muon=use_muon):
         optimizer.add_param_group(group)
     optimizer.set_lr(lr)
 

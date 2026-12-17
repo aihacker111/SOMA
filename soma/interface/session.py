@@ -99,5 +99,8 @@ class ChatSession:
         thought = re.search(r"<THINK>(.*?)(?:</THINK>|$)", raw, flags=re.DOTALL)
         answer = self.tokenizer.strip_think_tags(raw) if "</THINK>" in raw or thought is None else ""
         if answer:
+            # Strip U+FFFD replacement chars from broken byte-level UTF-8 tokens so re-encoding does not bloat history 3x
+            clean = answer.replace("\ufffd", "").strip()
+            answer = clean or "..."
             self.window += [message, {"role": "assistant", "content": answer}]
         return Reply(thought.group(1).strip() if thought else "", answer, gen)

@@ -1,4 +1,4 @@
-"""Plastic memory: exact math, causality, isolation of documents, and whether it can be trained to remember."""
+"""SOMA v6 plastic memory: exact WY & O(1) cached DeltaNet, KV Episodic LSR2, isolation and cross-window learning."""
 
 import pytest
 import torch
@@ -6,13 +6,18 @@ import torch.nn as nn
 import torch.nn.functional as F
 from conftest import awake_organism, random_ids
 
-from soma.core.memory import GatedDeltaFastWeights, PlasticWorkingMemory, SOMAState
+from soma.core.memory import EpisodicLSRMemory, GatedDeltaFastWeights, PlasticWorkingMemory, SOMAState
+from soma.core.primitives import causal_conv3
 
 
 def sequential_reference(fast: GatedDeltaFastWeights, x: torch.Tensor):
     """The recurrence written out token by token, straight from its definition."""
     xn = fast.norm(x)
-    q, k = (F.normalize(fast._heads(p(xn)), dim=-1) for p in (fast.q_proj, fast.k_proj))
+    q_in, k_in = fast.q_proj(xn), fast.k_proj(xn)
+    if fast.use_mem_conv:
+        q_in = causal_conv3(q_in, fast.q_conv)
+        k_in = causal_conv3(k_in, fast.k_conv)
+    q, k = F.normalize(fast._heads(q_in), dim=-1), F.normalize(fast._heads(k_in), dim=-1)
     v = fast._heads(fast.v_proj(xn))
     alpha = torch.sigmoid(fast.alpha_proj(xn)).transpose(1, 2)
     beta = torch.sigmoid(fast.beta_proj(xn)).transpose(1, 2).clamp(max=0.95)
@@ -24,12 +29,14 @@ def sequential_reference(fast: GatedDeltaFastWeights, x: torch.Tensor):
         w = w + beta[..., t, None, None] * torch.einsum("bhi,bhj->bhij", surprise, k[:, :, t])
         out.append(torch.einsum("bhij,bhj->bhi", w, q[:, :, t]))
     read = torch.stack(out, dim=2).transpose(1, 2).flatten(2)
+    if fast.post_norm is not None:
+        read = fast.post_norm(read)
     return x + torch.tanh(fast.fast_gate) * fast.o_proj(read), w
 
 
 @pytest.fixture
 def fast():
-    module = GatedDeltaFastWeights(d_model=32, n_heads=4, chunk_size=8)
+    module = GatedDeltaFastWeights(d_model=32, n_heads=4, chunk_size=8, use_mem_conv=False)
     nn.init.normal_(module.alpha_proj.weight, std=0.3)
     nn.init.normal_(module.beta_proj.weight, std=0.3)
     return module
@@ -37,7 +44,10 @@ def fast():
 
 @pytest.fixture
 def memory():
-    return PlasticWorkingMemory(d_model=32, mem_heads=4, mem_slots=4, mem_slot_dim=16, chunk_size=8)
+    return PlasticWorkingMemory(
+        d_model=32, mem_heads=4, mem_slots=4, mem_slot_dim=16, chunk_size=8,
+        use_fast_weights=True, use_episodic=True, use_slots=True, ep_capacity=16, ep_chunk_size=8,
+    )
 
 
 @torch.no_grad()
@@ -56,6 +66,50 @@ def test_fast_weights_can_be_split_anywhere(fast):
     second, state, _ = fast(x[:, 19:], state)
     assert torch.allclose(torch.cat([first, second], dim=1), full, atol=1e-5)
     assert torch.allclose(state, full_state, atol=1e-5)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("use_mem_conv", [False, True])
+@pytest.mark.parametrize("use_post_norm", [False, True])
+def test_fast_weights_cached_matches_full(use_mem_conv, use_post_norm):
+    module = GatedDeltaFastWeights(
+        d_model=32, n_heads=4, chunk_size=8, use_mem_conv=use_mem_conv, use_post_norm=use_post_norm
+    ).eval()
+    nn.init.normal_(module.alpha_proj.weight, std=0.3)
+    nn.init.normal_(module.beta_proj.weight, std=0.3)
+    x = torch.randn(2, 29, 32)
+    init_w = torch.randn(2, 4, 8, 8) * 0.1
+
+    full_out, full_w, _ = module(x, init_w)
+    prefill_out, cache, _ = module.forward_cached(x[:, :11], init_state=init_w)
+    parts = [prefill_out]
+    for t in range(11, x.shape[1]):
+        step_out, cache, _ = module.forward_cached(x[:, t : t + 1], cache=cache)
+        parts.append(step_out)
+    cached_out = torch.cat(parts, dim=1)
+    assert torch.allclose(cached_out, full_out, atol=1e-5)
+    assert torch.allclose(cache.fast_weights, full_w, atol=1e-5)
+
+
+@torch.no_grad()
+def test_episodic_kv_cached_matches_full():
+    ep = EpisodicLSRMemory(d_model=32, chunk_size=8, capacity=16).eval()
+    past = torch.randn(2, 20, 32)
+    _, prev_k, prev_v, prev_valid, *_ = ep(past)
+
+    x = torch.randn(2, 32, 32)  # 4 full chunks of 8; prefill=11 splits across chunk boundary
+    full_out, fk, fv, fvalid, *_ = ep(x, prev_k, prev_v, prev_valid)
+
+    pre_out, cache, *_ = ep.forward_cached(x[:, :11], init_keys=prev_k, init_vals=prev_v, init_valid=prev_valid)
+    parts = [pre_out]
+    for t in range(11, x.shape[1]):
+        step_out, cache, *_ = ep.forward_cached(x[:, t : t + 1], cache=cache)
+        parts.append(step_out)
+    cached_out = torch.cat(parts, dim=1)
+    assert torch.allclose(cached_out, full_out, atol=1e-5)
+    assert torch.equal(cache.ep_valid, fvalid)
+    assert torch.allclose(cache.ep_keys[fvalid], fk[fvalid], atol=1e-5)
+    assert torch.allclose(cache.ep_vals[fvalid], fv[fvalid], atol=1e-5)
 
 
 @torch.no_grad()
@@ -83,6 +137,10 @@ def test_memory_is_causal_and_ignores_padding(memory):
     clean = memory(x, tok_valid=valid).state
     assert torch.allclose(padded.fast_weights, clean.fast_weights, atol=1e-6)
     assert torch.allclose(padded.slots, clean.slots, atol=1e-6)
+    # Padding-safe FIFO compaction ensures exact slot alignment, not just set equality
+    assert torch.equal(padded.ep_valid, clean.ep_valid)
+    assert torch.allclose(padded.ep_keys, clean.ep_keys, atol=1e-6)
+    assert torch.allclose(padded.ep_vals, clean.ep_vals, atol=1e-6)
 
 
 @torch.no_grad()
@@ -95,37 +153,54 @@ def test_documents_are_isolated(memory, boundary):
     assert torch.allclose(runs[0].hidden[:, boundary:], runs[1].hidden[:, boundary:], atol=1e-5)
     assert torch.allclose(runs[0].state.fast_weights, runs[1].state.fast_weights, atol=1e-5)
     assert torch.allclose(runs[0].state.slots, runs[1].state.slots, atol=1e-5)
+    assert torch.equal(runs[0].state.ep_valid, runs[1].state.ep_valid)
+    v = runs[0].state.ep_valid[0]
+    assert torch.allclose(runs[0].state.ep_keys[0, v], runs[1].state.ep_keys[0, v], atol=1e-5)
+    assert torch.allclose(runs[0].state.ep_vals[0, v], runs[1].state.ep_vals[0, v], atol=1e-5)
 
 
 def test_state_must_match_the_batch(memory):
     state = memory(torch.randn(2, 10, 32)).state
     with pytest.raises(ValueError, match="2 samples"):
         memory(torch.randn(3, 10, 32), state)
-    assert memory(torch.randn(5, 10, 32), SOMAState(*(t[:1] for t in (state.fast_weights, state.slots))).expand(5))
+    single = SOMAState(
+        state.fast_weights[:1], state.slots[:1], state.ep_keys[:1], state.ep_vals[:1], state.ep_valid[:1]
+    )
+    assert memory(torch.randn(5, 10, 32), single.expand(5))
 
 
 @torch.no_grad()
 def test_encode_memory_equals_the_state_of_a_full_forward():
-    model = awake_organism(init_cells=2)
+    model = awake_organism(init_cells=2, use_slots=True)
     ids = random_ids(2, 30)
     light, full = model.encode_memory(ids), model(ids).mem_state
-    assert torch.equal(light.fast_weights, full.fast_weights) and torch.equal(light.slots, full.slots)
+    assert torch.equal(light.fast_weights, full.fast_weights)
+    assert torch.equal(light.slots, full.slots)
+    assert torch.equal(light.ep_keys, full.ep_keys)
+    assert torch.equal(light.ep_vals, full.ep_vals)
+    assert torch.equal(light.ep_valid, full.ep_valid)
 
 
 def test_gradients_reach_writes_made_in_an_earlier_window():
-    model = awake_organism()
+    model = awake_organism(use_slots=True)
     state = model.encode_memory(random_ids(2, 30))
     x = random_ids(2, 12)
     model(x, target_ids=x, mem_state=state).lm_loss.backward()
-    for name in ("fast.v_proj", "fast.beta_proj", "pbwm.w_v", "pbwm.write_gate"):
-        assert model.memory.get_submodule(name).weight.grad.abs().sum() > 0, name
+    for name in (
+        "fast.v_proj", "fast.beta_proj",
+        "episodic.ep_key_proj", "episodic.ep_val_proj", "episodic.ep_q_proj",
+        "pbwm.w_v", "pbwm.write_gate",
+    ):
+        params = list(model.memory.get_submodule(name).parameters())
+        assert params and all(p.grad is not None and p.grad.abs().sum() > 0 for p in params), name
+    assert model.memory.episodic.ep_pool_q.grad.abs().sum() > 0
 
 
 def test_memory_learns_to_answer_from_the_previous_window():
     """Six key-value facts in window one, one question in window two: solvable through the state only."""
     n, dim = 16, 48
     keys, values, query = nn.Embedding(n, dim), nn.Embedding(n, dim), nn.Parameter(torch.randn(dim) * 0.5)
-    memory = PlasticWorkingMemory(dim, mem_heads=4, mem_slots=8, mem_slot_dim=24, chunk_size=8)
+    memory = PlasticWorkingMemory(dim, mem_heads=4, mem_slots=8, mem_slot_dim=24, chunk_size=8, ep_chunk_size=8)
     head = nn.Linear(dim, n)
     params = [*keys.parameters(), *values.parameters(), query, *memory.parameters(), *head.parameters()]
     optimizer = torch.optim.AdamW(params, lr=4e-3)

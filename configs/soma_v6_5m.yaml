@@ -1,0 +1,136 @@
+# SOMA v6: Columnar Multi-Tier Associative Cortex + Functional Artificial Life.
+# K=1: 4,658,673 params -> K=4: 4,978,281 params (strictly under 5,000,000 hard cap; 21,719 free).
+#   Anatomical Wiring                 : Thalamus (208 <-> 512) + 8 Cortical Columns x 64 neurons + White-Matter Tracts
+#   Tier-1 O(d) Linear Working Memory : Multi-scale Conv-DeltaNet (Sensory + L0 & L2, 32,768 fast-weights, hl 8..1024)
+#   Tier-2 O(e^d) Non-Parametric      : Single-layer Forgetting Attention (FoX, 8x64d, L1) + 512d KV Episodic LSR2
+#   Tier-3 Compositional Generalizer  : 8-Column Gated Hybrid LSE+LSR2 DAM (7,168 protos, 896^8 states) + Epigenetic beta_k
+#   Artificial Life                   : Late-loop branching (branch_loops=2), 5 Epigenetic Genes, RL-ATP & Apoptosis
+model:
+  vocab_size: 3072
+  d_model: 512
+  thalamus_dim: 208
+  n_columns: 8
+  tract_rank: 32
+  ffn_tract_rank: 64
+  n_heads: 8
+  n_kv_heads: 2
+  motor_mlp: 1024
+
+  # Dual-tier sensory memory: O(d) Conv-DeltaNet (32,768 fast-weights) + O(e^d) 512d KV Episodic LSR2
+  mem_heads: 8
+  mem_slots: 12
+  mem_slot_dim: 128
+  mem_chunk_size: 64
+  mem_min_halflife: 8.0
+  mem_max_halflife: 1024.0
+  ep_capacity: 256
+  ep_chunk_size: 16
+  use_fast_weights: true
+  use_mem_conv: true
+  use_episodic: true
+  use_slots: false
+
+  # Unified 8-Column Associative Cortex (3L looped): DeltaNet+ColSwiGLU -> FoX(64d)+8-Col MH-GDAM -> DeltaNet+ColSwiGLU
+  core_layers: 3
+  core_arch: hybrid
+  core_mlp: 2560
+  core_memories: 7168
+  ffn_type: sandwich_mh
+  dam_mode: hybrid
+  niche_memories: 1024
+  lens_rank: 24
+  morph_dim: 32
+  use_step_emb: false
+  max_cells: 4
+  init_cells: 1
+  max_degree: 3
+  branch_loops: 2
+
+  # Native long-context recurrence (1024 window + exact O(1) KV-cache)
+  max_seq_len: 1024
+  rope_base: 50000.0
+  default_loops: 4
+  min_train_loops: 2
+  max_train_loops: 6
+  max_step_emb: 16
+  bptt_loops: 6
+  async_fire_prob: 1.0
+  knockout_prob: 0.20
+  eq_noise_std: 0.0
+  early_exit_tol: 0.0
+  entropy_exit_tol: 0.0
+  ouro_weight: 0.0
+  eq_loss_weight: 0.0
+  exit_ent_weight: 0.0
+  grad_checkpoint: true
+  param_cap: 5000000
+
+# Stage 1: K=1 Embryo Pretraining + Cold-Start Imprinting (breaks pass@G = 0 before RL+Evolution)
+pretrain:
+  epochs: 2.0
+  batch_size: 16
+  grad_accum: 8
+  seq_len: 1024
+  lr: 2.0e-3
+  warmup_steps: 400
+  carry_prob: 0.50
+  imprint_steps: 1500
+  imprint_lr: 4.0e-4
+  eval_every: 500
+  save_every: 2000
+
+# Stage 2 (Unified): RL (Online GRPO + Cross-Window Recall + Interleaved DPO) + Natural Selection (K=1 -> K=4)
+evolve_rl:
+  steps: 4000
+  grpo_group: 4
+  lr: 5.0e-5
+  mother_lr_scale: 0.65
+  shell_lr_scale: 0.75
+  memory_lr_scale: 0.85
+  kl_beta: 0.08
+  dpo_beta: 0.12
+  dpo_batch_size: 8
+  verifiable_prob: 0.75
+  recall_prob: 0.20
+  diff_weight: 0.08
+  target_cells: 4
+  tournament_candidates: 4
+  apoptosis_every: 500
+  es_every: 0
+  loops: 4
+  rollout_tokens: 96
+  eval_every: 200
+  save_every: 500
+
+# Optional classic Stage 2 (SFT + Evolution) — kept for ablations or SFT-heavy experiments
+evolve:
+  epochs: 2.5
+  batch_size: 16
+  grad_accum: 2
+  lr: 6.0e-4
+  mother_lr_scale: 0.65
+  shell_lr_scale: 0.75
+  memory_lr_scale: 0.85
+  carry_prob: 0.30
+  recall_mix: 0.30
+  task_mix: 0.15
+  target_cells: 4
+  tournament_candidates: 4
+  es_every: 400
+  es_pop: 6
+  es_sigma: 0.04
+  apoptosis_every: 1000
+  replay_every: 6
+  eval_every: 500
+  save_every: 1000
+
+# Optional classic Stage 3 (Standalone GRPO + DPO)
+align_rl:
+  grpo_steps: 400
+  grpo_group: 4
+  grpo_lr: 4.0e-5
+  grpo_kl_beta: 0.10
+  dpo_epochs: 1.0
+  dpo_batch_size: 16
+  dpo_lr: 3.0e-5
+  dpo_beta: 0.12

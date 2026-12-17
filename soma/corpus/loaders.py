@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 from pathlib import Path
 from typing import Any, Dict, Generic, List, NamedTuple, Optional, Sequence, Tuple, TypeVar
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from .sources import synthetic_conversation
 from .tasks import TRAIN_CATEGORIES, VerifiableTask, generate_recall_dialogue, generate_verifiable_task
@@ -22,6 +24,159 @@ class Batch(NamedTuple):
     inputs: torch.Tensor
     targets: torch.Tensor
     context: Optional[torch.Tensor] = None  # (B, Tc), precedes `inputs`
+    domains: Optional[Tuple[str, ...]] = None  # per-sample domain tag for homeostatic balancing
+
+
+_SOURCE_TO_DOMAIN: Dict[str, str] = {
+    "smoltalk2-think": "dialogue",
+    "smol-smoltalk": "dialogue",
+    "soda-social": "dialogue",
+    "soda": "dialogue",
+    "tinychat": "dialogue",
+    "no_robots": "dialogue",
+    "oasst2": "dialogue",
+    "scienceqa-qa": "qa_logic",
+    "ecqa": "qa_logic",
+    "strategyqa": "qa_logic",
+    "slimorca": "qa_logic",
+    "gsm8k": "math",
+    "metamath-gsm": "math",
+    "openmath2-gsm": "math",
+    "orca-math": "math",
+    "svamp": "math",
+}
+
+
+def map_source_to_domain(source: str) -> str:
+    return _SOURCE_TO_DOMAIN.get(source, source or "general")
+
+
+class HomeostaticDomainBalancer:
+    """Self-balancing domain sampler (Stratified temperature prior + Homeostatic Loss-EMA DoReMi-style update).
+
+    Prevents large sources from drowning smaller ones (`count**alpha` prior) and dynamically shifts weight
+    toward underperforming (higher-loss) domains while enforcing a floor (anti-forgetting) and oversampling cap.
+    """
+
+    def __init__(
+        self,
+        counts: Dict[str, int],
+        alpha: float = 0.30,
+        eta: float = 1.2,
+        ema_decay: float = 0.90,
+    ) -> None:
+        valid = {k: max(1, int(v)) for k, v in counts.items() if v > 0}
+        if not valid:
+            raise ValueError("HomeostaticDomainBalancer requires at least one non-empty domain.")
+        self.domains = sorted(valid)
+        self.eta = float(eta)
+        self.ema_decay = float(ema_decay)
+
+        raw = {d: float(valid[d]) ** alpha for d in self.domains}
+        total = sum(raw.values())
+        self.base_probs: Dict[str, float] = {d: raw[d] / total for d in self.domains}
+        self.probs: Dict[str, float] = dict(self.base_probs)
+        self.loss_ema: Dict[str, float] = {}
+
+    def sample_domain(self, rng: random.Random) -> str:
+        if len(self.domains) == 1:
+            return self.domains[0]
+        r = rng.random()
+        acc = 0.0
+        for d in self.domains:
+            acc += self.probs[d]
+            if r <= acc:
+                return d
+        return self.domains[-1]
+
+    def observe_loss(self, domain: str, loss: float) -> None:
+        if domain not in self.base_probs or not math.isfinite(loss):
+            return
+        prev = self.loss_ema.get(domain)
+        self.loss_ema[domain] = loss if prev is None else (self.ema_decay * prev + (1.0 - self.ema_decay) * loss)
+        self._recompute()
+
+    def observe_batch(self, domains: Optional[Sequence[str]], per_sample_losses: Sequence[float]) -> None:
+        if not domains:
+            return
+        grouped: Dict[str, List[float]] = {}
+        for dom, val in zip(domains, per_sample_losses):
+            if dom in self.base_probs and math.isfinite(val):
+                grouped.setdefault(dom, []).append(float(val))
+        if not grouped:
+            return
+        for dom, vals in grouped.items():
+            avg = sum(vals) / len(vals)
+            prev = self.loss_ema.get(dom)
+            self.loss_ema[dom] = avg if prev is None else (self.ema_decay * prev + (1.0 - self.ema_decay) * avg)
+        self._recompute()
+
+    def _recompute(self) -> None:
+        if len(self.domains) <= 1 or len(self.loss_ema) < 2:
+            return
+        mean_loss = max(sum(self.loss_ema.values()) / len(self.loss_ema), 1e-4)
+        floor = min(0.08, 0.40 / len(self.domains))
+        weights: Dict[str, float] = {}
+        for d in self.domains:
+            if d in self.loss_ema:
+                rel = max(-1.0, min(1.0, (self.loss_ema[d] - mean_loss) / mean_loss))
+            else:
+                rel = 0.25  # mild exploration boost for domains not yet observed
+            w = self.base_probs[d] * math.exp(self.eta * rel)
+            cap = min(0.65, 2.5 * self.base_probs[d])
+            weights[d] = max(floor, min(cap, w))
+        total = sum(weights.values())
+        self.probs = {d: weights[d] / total for d in self.domains}
+
+
+class HomeostaticRLCurriculum:
+    """Active Zone-of-Proximal-Development (ZPD) curriculum for GRPO verifiable tasks.
+
+    Weights each observed domain by `base_prob * (3.0 * r * (1 - r) + 0.85 * (1 - r) + 0.15)` where `r` is its
+    EMA pass rate (unobserved domains stay neutral at `1.0`): peaks at `r ~ 0.35-0.50` (high GRPO variance +
+    learning need), lifts weak domains (`r = 0.10 -> 1.19`), and throttles mastered domains (`r -> 1.0 -> 0.15`).
+    """
+
+    def __init__(self, base_probs: Dict[str, float], ema_decay: float = 0.90) -> None:
+        total = max(sum(base_probs.values()), 1e-9)
+        self.domains = sorted(base_probs)
+        self.base_probs = {d: base_probs[d] / total for d in self.domains}
+        self.pass_ema: Dict[str, float] = {d: 0.50 for d in self.domains}
+        self._observed: set[str] = set()
+        self.probs: Dict[str, float] = dict(self.base_probs)
+        self.ema_decay = float(ema_decay)
+
+    def sample_domain(self, rng: random.Random) -> str:
+        if len(self.domains) == 1:
+            return self.domains[0]
+        r = rng.random()
+        acc = 0.0
+        for d in self.domains:
+            acc += self.probs[d]
+            if r <= acc:
+                return d
+        return self.domains[-1]
+
+    def observe(self, domain: str, pass_rate: float) -> None:
+        if domain not in self.base_probs or not math.isfinite(pass_rate):
+            return
+        rate = max(0.0, min(1.0, float(pass_rate)))
+        if domain not in self._observed:
+            self._observed.add(domain)
+            self.pass_ema[domain] = rate
+        else:
+            self.pass_ema[domain] = self.ema_decay * self.pass_ema[domain] + (1.0 - self.ema_decay) * rate
+        floor = min(0.03, 0.35 / max(len(self.domains), 1))
+        weights: Dict[str, float] = {}
+        for d in self.domains:
+            if d in self._observed:
+                r = self.pass_ema[d]
+                zpd = 3.0 * r * (1.0 - r) + 0.85 * (1.0 - r) + 0.15
+            else:
+                zpd = 1.0
+            weights[d] = max(floor, self.base_probs[d] * zpd)
+        total = sum(weights.values())
+        self.probs = {d: weights[d] / total for d in self.domains}
 
 
 def read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -121,9 +276,9 @@ class PretrainLoader:
 
 
 class ChatLoader:
-    """Chat samples: real conversations mixed with generated tasks, optionally split between memory and window."""
+    """Homeostatically balanced chat & reasoning loader: stratified by domain with live loss-EMA balancing."""
 
-    _BUCKETS = (64, 128, 192, 256, 384)
+    _BUCKETS = (64, 128, 192, 256, 384, 512, 768)
 
     def __init__(
         self,
@@ -137,22 +292,43 @@ class ChatLoader:
         self.max_seq_len = max_seq_len
         self.task_mix = task_mix      # share of generated tasks in ordinary batches
         self.recall_mix = recall_mix  # share of generated recall dialogues in memory batches
-        conversations = [r["messages"] for r in records]
-        encoded = (tokenizer.encode_conversation(m, max_len=max_seq_len) for m in conversations)
-        self.single = EpochSampler([e for e in encoded if e is not None])
-        self.multi = EpochSampler([m for m in conversations if len(m) >= 4])
-        if not len(self.single):
+
+        all_encoded: List[Encoded] = []
+        by_domain: Dict[str, List[Encoded]] = {}
+        multi_convs: List[List[Dict[str, str]]] = []
+        for r in records:
+            msgs = r["messages"]
+            if len(msgs) >= 4:
+                multi_convs.append(msgs)
+            enc = tokenizer.encode_conversation(msgs, max_len=max_seq_len)
+            if enc is not None:
+                all_encoded.append(enc)
+                dom = map_source_to_domain(str(r.get("source") or "general"))
+                by_domain.setdefault(dom, []).append(enc)
+
+        if not all_encoded:
             raise ValueError("No conversation fits the context window.")
+        self.single = EpochSampler(all_encoded)
+        self.multi = EpochSampler(multi_convs)
+        self._domain_samplers: Dict[str, EpochSampler[Encoded]] = {
+            d: EpochSampler(items) for d, items in by_domain.items()
+        }
+        self.balancer = HomeostaticDomainBalancer({d: len(s) for d, s in self._domain_samplers.items()}, alpha=0.30)
 
     def __len__(self) -> int:
         return len(self.single)
 
-    def _window_sample(self, rng: random.Random) -> Encoded:
+    @property
+    def domain_weights(self) -> Dict[str, float]:
+        return {d: round(p, 3) for d, p in self.balancer.probs.items()}
+
+    def _window_sample(self, rng: random.Random) -> Tuple[str, Encoded]:
         if rng.random() < self.task_mix:
             task = synthetic_conversation(rng, self.tokenizer, self.max_seq_len)
             if task is not None:
-                return task
-        return self.single.draw(rng)
+                return "synthetic", task
+        dom = self.balancer.sample_domain(rng)
+        return dom, self._domain_samplers[dom].draw(rng)
 
     def _split_conversation(self, rng: random.Random) -> Optional[Tuple[List[int], Encoded]]:
         """Cut a real conversation before a user turn: the past goes to memory, the rest is the window."""
@@ -176,12 +352,13 @@ class ChatLoader:
             if window is not None and len(past) <= self.max_seq_len:
                 return past, window
 
-    def _memory_sample(self, rng: random.Random) -> Tuple[List[int], Encoded]:
+    def _memory_sample(self, rng: random.Random) -> Tuple[str, List[int], Encoded]:
         if len(self.multi) and rng.random() >= self.recall_mix:
             sample = self._split_conversation(rng)
             if sample is not None:
-                return sample
-        return self._recall_sample(rng)
+                return "dialogue", sample[0], sample[1]
+        past, win = self._recall_sample(rng)
+        return "recall", past, win
 
     def _pad_width(self, longest: int) -> int:
         """Round up to a few fixed widths, which keeps the CUDA allocator from fragmenting."""
@@ -190,17 +367,31 @@ class ChatLoader:
     def next_batch(self, batch_size: int, device: torch.device, rng: random.Random, with_context: bool = False) -> Batch:
         context = None
         if with_context:
-            pasts, samples = zip(*(self._memory_sample(rng) for _ in range(batch_size)))
+            domains, pasts, samples = zip(*(self._memory_sample(rng) for _ in range(batch_size)))
             width = self._pad_width(max(map(len, pasts)))
             context = pad_rows(pasts, self.tokenizer.PAD_ID, device, width)
         else:
-            samples = tuple(self._window_sample(rng) for _ in range(batch_size))
+            domains, samples = zip(*(self._window_sample(rng) for _ in range(batch_size)))
         width = self._pad_width(max(len(x) for x, _ in samples))
         return Batch(
             pad_rows([x for x, _ in samples], self.tokenizer.PAD_ID, device, width),
             pad_rows([y for _, y in samples], IGNORE_INDEX, device, width),
             context,
+            tuple(domains),
         )
+
+    @torch.no_grad()
+    def observe_batch_output(self, batch: Batch, logits: torch.Tensor) -> None:
+        """Update per-domain EMA losses directly from already-computed logits (+0 extra forward passes)."""
+        if not batch.domains or len(self._domain_samplers) < 2:
+            return
+        targets = batch.targets
+        per_tok = F.cross_entropy(
+            logits.detach().float().transpose(1, 2), targets, ignore_index=IGNORE_INDEX, reduction="none"
+        )
+        valid = (targets != IGNORE_INDEX).float()
+        sample_losses = ((per_tok * valid).sum(dim=-1) / valid.sum(dim=-1).clamp(min=1.0)).tolist()
+        self.balancer.observe_batch(batch.domains, sample_losses)
 
 
 class PreferenceBatch(NamedTuple):
@@ -237,20 +428,62 @@ class PreferenceLoader:
 
 
 class ReasoningTaskPool:
-    """GSM8K problems mixed with generated tasks, for verifiable reinforcement learning."""
+    """Self-balancing verifiable RL task pool: domain-stratified external tasks + programmatic tasks with ZPD curriculum."""
 
-    def __init__(self, path: Path, gsm8k_share: float = 0.45) -> None:
+    def __init__(self, path: Path, gsm8k_share: float = 0.55, size_alpha: float = 0.30) -> None:
         records = read_jsonl(path) if Path(path).exists() else []
-        self.gsm8k = [
-            VerifiableTask("gsm8k", r["question"], r["answer"], steps_depth=3, reference_trace=r.get("trace", ""))
-            for r in records
-        ]
+        self.gsm8k: List[VerifiableTask] = []
+        ext_buckets: Dict[str, List[VerifiableTask]] = {}
+        for r in records:
+            task = VerifiableTask(
+                r.get("category", "gsm8k"),
+                r["question"],
+                r["answer"],
+                context=r.get("context", ""),
+                steps_depth=3,
+                reference_trace=r.get("trace", ""),
+            )
+            self.gsm8k.append(task)
+            bucket = f"ext:{r.get('source') or task.category}"
+            ext_buckets.setdefault(bucket, []).append(task)
+
+        self._ext_samplers: Dict[str, EpochSampler[VerifiableTask]] = {
+            k: EpochSampler(v) for k, v in ext_buckets.items()
+        }
         self.gsm8k_share = gsm8k_share
+
+        base_probs: Dict[str, float] = {}
+        ext_mass = gsm8k_share if self._ext_samplers else 0.0
+        if self._ext_samplers:
+            raw_ext = {k: len(s) ** size_alpha for k, s in self._ext_samplers.items()}
+            ext_sum = sum(raw_ext.values())
+            for k, w in raw_ext.items():
+                base_probs[k] = ext_mass * (w / ext_sum)
+        syn_mass = 1.0 - ext_mass
+        for cat in TRAIN_CATEGORIES:
+            base_probs[f"syn:{cat}"] = syn_mass / len(TRAIN_CATEGORIES)
+
+        self.curriculum = HomeostaticRLCurriculum(base_probs)
+        self.last_domain: str = ""
 
     def __len__(self) -> int:
         return len(self.gsm8k)
 
+    @property
+    def domain_weights(self) -> Dict[str, float]:
+        return {d: round(p, 3) for d, p in self.curriculum.probs.items()}
+
+    def sample_with_domain(self, rng: random.Random) -> Tuple[str, VerifiableTask]:
+        dom = self.curriculum.sample_domain(rng)
+        self.last_domain = dom
+        if dom.startswith("ext:"):
+            return dom, self._ext_samplers[dom].draw(rng)
+        cat = dom.split(":", 1)[1]
+        return dom, generate_verifiable_task(rng, category=cat)
+
     def sample(self, rng: random.Random) -> VerifiableTask:
-        if self.gsm8k and rng.random() < self.gsm8k_share:
-            return rng.choice(self.gsm8k)
-        return generate_verifiable_task(rng, categories=TRAIN_CATEGORIES)
+        _, task = self.sample_with_domain(rng)
+        return task
+
+    def observe(self, domain: str, pass_rate: float) -> None:
+        self.curriculum.observe(domain, pass_rate)

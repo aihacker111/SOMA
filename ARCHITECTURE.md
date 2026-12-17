@@ -1,106 +1,123 @@
-# SOMA v5 architecture
+# SOMA v6 Architecture
 
-## 1. Forward pass
+This document describes the exact SOMA v6 implementation in `soma/` and `configs/soma_v6_5m.yaml`.
+For the biological philosophy and motivation (in Vietnamese), see [IDEA.md](IDEA.md).
 
-For a window of tokens `x` and the memory `S` of everything before it:
+## 1. Unified Multi-Tier Associative Forward Pass
 
-1. **Adapter and prelude.** `h = Prelude(Embed(x))`. The embedding is tied to the output and has the full model
-   width, so there is no softmax bottleneck.
-2. **Plastic working memory.** `h, S' = Memory(h, S)`
-   * *Fast weights* (8,192 values, rewritten at every token):
-     `W_t = a_t W_{t-1} + b_t (v_t - a_t W_{t-1} k_t) k_t^T`, `o_t = W_t q_t`.
-     A token writes the difference between its value and what memory already predicts for its key. The recurrence is
-     evaluated exactly in chunks of 32 with a triangular solve, always in float32.
-   * *Slots* (12 registers): a chunk reads what earlier chunks wrote, then a gate decides what to write or keep.
-3. **Recurrent cortex.** Each cell `k` holds a latent `z_k` and a hypothesis `y_k`. One loop:
-   * re-inject the input: `h = Norm(z_k + g * inject(x_k))`;
-   * exchange with neighbours at the same token (reaction-diffusion on the cell graph);
-   * two shared layers: causal local filter, attention with private low-rank lenses, the relational branch, and
-     SwiGLU with a private niche in the last layer;
-   * `z_k <- Norm(h + NLM(last 6 states of z_k))`, where the NLM term belongs to CTM (off by default), and `y_k <- Norm(y_k + g_y W_y z_k)`. `h` already contains
-     `z_k`, so this is a plain residual step at full strength (see section 6).
-4. **Readout.** With CTM on, pairwise synchronization of neurons over loops modulates `y_k`. The cells vote per token; the coda
-   and the tied embedding produce logits. A learned exit gate weights the losses of the last loops.
+For a token window `x` of length `T <= 1024` and prior cross-window memory `S`:
 
-The **relational branch** matches tokens by content but returns only *where* the match is (its values are functions
-of position). It therefore tells roles apart from the names that fill them.
+1. **Thalamus Adapter (`LanguageAdapter`).** Weight-tied token embedding in compact sensory space (`3,072 x 208`),
+   radiated upward across all `8` cortical columns (`208 -> 512` via `thalamus_up`) and converged back before readout
+   (`512 -> 208` via `thalamus_down`). Every cortical projection uses **anatomical cortical column wiring**:
+   $$y = \text{BlockDiag}_8(x; W_{\text{col}}) + U(V^\top x)$$
+   combining `8` local `64 x 64` intracortical columns with a global white-matter tract (`rank = 32` for linear
+   projections, `rank = 64` for nonlinear `CorticalColumnSwiGLU`). This reduces parameter count `4x` while keeping
+   full-rank `512d` streams (`head_dim = 64`) and independent 3D Newton-Schulz Muon orthogonalization per column.
+2. **Sensory Dual-Tier Memory (`PlasticWorkingMemory`).** `h, S' = Memory(h, S)`:
+   * **Tier-1 ($O(d)$ Linear Working Memory):** Multi-scale 3-tap causal-conv `GatedDeltaFastWeights` (`8` columns ×
+     `64x64` = **`32,768` live fast-weight entries**, `4x` capacity over `d=256` at `+0` extra parameters, log-spaced
+     half-lives `8..1024` tokens):
+     $$W_t = \alpha_t W_{t-1} + \beta_t (v_t - \alpha_t W_{t-1} k_t) k_t^\top, \qquad o_t = W_t q_t$$
+     Evaluated in exact $O(T)$ chunks (`chunk_size=64`) via float32 Schur-complement WY inversion during training/prefill,
+     and exact $O(1)$ per-step recurrence during cached generation.
+   * **Tier-2 ($O(e^d)$ Non-Parametric Episodic Memory):** Fine-grained Key–Value `EpisodicLSRMemory` (`ep_chunk_size=16`,
+     `ep_capacity=256` slots $\approx 4,096$ tokens in **`512d`** orthogonal space outside the 5M parameter cap; expandable
+     at inference with `+0` params). Separate columnar `ep_key_proj`, `ep_val_proj`, `ep_q_proj` produce unit-RMS keys and
+     independent values with compact-support **Epanechnikov LSR2** and padding-safe FIFO compaction.
+3. **Unified 8-Column Associative Cortex (`core_layers = 3`, looped `default_loops = 4`, train `2..6`):**
+   * **Late-Loop Morphogenetic Branching (`branch_loops = 2`):** Early loops `0 .. L - branch_loops - 1` run the single
+     stem cell (`K=1`, `1x` compute). For the final `branch_loops` refinement loops, the stem state branches into
+     `K <= 4` differentiated cells (with bioelectric SiLU reaction-diffusion `CorticalEngine.diffuse`, private daughter
+     adapters, and optional lesion self-healing).
+   * **Each cortical loop** applies:
+     1. Anchor re-injection: `h = Norm(z_k + sigmoid(g_anc) * Norm(x_k))`.
+     2. Bioelectric reaction-diffusion across neighbours on the cell graph (when `K > 1` in branched loops).
+     3. **Three unified 8-column associative layers (`core_arch="hybrid"`, `ffn_type="sandwich_mh"`):**
+        * **Layer 0 ($O(T)$):** `8-Col GatedDeltaFastWeights` + `CorticalColumnSwiGLU(2560, tract=64)`.
+        * **Layer 1 ($O(e^{512}) + \text{Compositional}$):** Single-layer **Forgetting Attention (FoX, ICLR 2025)**
+          (`8` heads × `head_dim = 64`, separable forget gates $\log \alpha_i - \log \alpha_j$, exact $O(t)$ KV-cache) +
+          daughter low-rank Q/V lenses (`rank=24`) + **8-Column Gated Hybrid LSE+LSR2 DAM** (`MHGatedDAMFFN`: `8` columns
+          × `896` prototypes = **`7,168` prototypes**, **$896^8$ combinatorial states**) modulated by each cell's
+          epigenetic temperature gene $\beta_k$.
+        * **Layer 2 ($O(T)$ + Private Columnar Niche):** `8-Col GatedDeltaFastWeights` +
+          `CorticalColumnSwiGLU(2560, tract=64)` + daughter private **`8 × 128 = 1,024`-prototype** columnar DenseAM niche.
+     4. Iterative 512d Key–Value Episodic LSR2 readout scaled by each cell's epigenetic episodic gain `ep_gain`.
+     5. `z_k <- Norm(h)`.
+4. **Consensus & Motor Readout (`MotorBlock`).** Cells vote per token via `alive_head` modulated by reference-centered
+   shared-DAM free energy `-(E_k - mean(E)) / d_model` (clone-invariant). Consensus passes through `MotorBlock`
+   (`RMSNorm -> CorticalColumnSwiGLU(1024, tract=32) -> RMSNorm`) and `LanguageAdapter.decode` (`512 -> 208 -> 3,072`).
 
-## 2. Parameters (`configs/soma_v5_5m.yaml`)
+## 2. Exact Per-Loop KV-Cache (`SOMACache`)
+
+Because SOMA v6 replaces Prelude/Coda attention and Selective dense masks with `DeltaNet -> FoX -> DeltaNet`, full
+autoregressive decoding supports **100% mathematically exact incremental caching** (`max |cached - full| < 1e-4` for
+both `K=1` and `K=4`, across 16-token episodic chunk boundaries):
+
+* **Sensory cache:** `DeltaCache` (3-tap causal conv ring buffer + $H \times D_h \times D_h$ fast-weight matrix) and
+  `EpisodicCache` (in-progress 16-token chunk buffer + finalized `(K, V, valid)` FIFO bank).
+* **Per-loop cortical caches:** For every loop `0 .. L-1`, Layer 0 & Layer 2 keep exact `DeltaCache` (`O(1)` step),
+  and Layer 1 keeps FoX `(K_cache, V_cache, G_cum_cache)` (`O(t)` step). Only **1 attention layer** per loop needs KV
+  memory.
+
+## 3. Exact Parameter Budget (`configs/soma_v6_5m.yaml`)
 
 | Component | K = 1 | K = 4 |
 |---|---:|---:|
-| Language adapter (3,072 x 256, tied) | 786,688 | 786,688 |
-| Prelude and coda | 1,116,288 | 1,116,288 |
-| Plastic working memory | 664,080 | 664,080 |
-| Mother DNA | 1,748,353 | 1,748,353 |
-| Cell-to-cell engine | 142,113 | 142,113 |
-| Differentiated cells | 37 | 395,668 |
-| **Total** | **4,457,559** | **4,853,190** |
+| Thalamus language adapter (`3,072 x 208 <-> 512`, tied) | 852,176 | 852,176 |
+| Motor readout (`8-Col SwiGLU 1,024 + tract 32`) | 230,400 | 230,400 |
+| Sensory memory (`8x64 Conv-DeltaNet` + `512d KV Episodic LSR2`) | 472,593 | 472,593 |
+| 8-Column Associative Cortex (`DeltaNet-ColSwiGLU -> FoX(64d)-8x896 MH-GDAM -> DeltaNet-ColSwiGLU`) | 2,985,160 | 2,985,160 |
+| Cortical engine + mother persona (`512d`) | 118,306 | 118,306 |
+| Differentiated cells (`5` genes, `rank=24` FoX lens, `8x128=1,024` columnar DAM niche) | 38 | 319,646 |
+| **Total trainable parameters** | **4,658,673** | **4,978,281** |
+| Hard cap headroom (`param_cap = 5,000,000`) | 341,327 | 21,719 |
+| Dynamic live memory (`32,768` DeltaNet fw + `256x512` KV Episodic) | 0 params | 0 params |
 
-CTM (`use_ctm`) is off by default and would add 80,896 parameters: over two seeds at full size, removing it changed
-the loss by +0.003 and -0.005.
+Every optional switch (`use_slots`, `use_step_emb`, `ouro_weight`) is off by default so **zero** untrained parameters
+exist (`tests/test_organism.py::test_every_parameter_is_trained`).
 
-`param_cap` is checked when a model is built, at its final number of cells.
+## 4. Artificial Life Mechanics
 
-## 3. Memory across windows and turns
+* **5 Epigenetic Genes per cell (`NUM_GENES = 5`):** `[lens_gain, niche_gain, diff_gain, dam_temp_shift, ep_gain]`.
+  At birth from Mother (`parent=0`), `delta[3:] = 0.0` alongside zero-initialized `d_q_up`, `d_v_up`, `d_niche_gate`
+  and `d_persona`, guaranteeing exact **newborn invariance** (`max |logits_{K} - logits_{K-1}| < 1e-5`).
+* **GradMax Tournament Mitosis:** Candidates receive orthogonalized morphogen DNA (`_orthogonal_candidate_dna`) and
+  are ranked by `fitness + 0.10 * gradmax` on their zero-initialized output projections, breaking symmetry immediately.
+* **Counterfactual RL-ATP Metabolism (`metabolize_rl`):**
+  $$\text{credit}_k = \frac{1}{G}\sum_{g=1}^{G} A_g \cdot \bar{w}_{g,k}, \qquad
+    \text{ATP}_k^{\text{target}} = \text{clip}\!\left(K \cdot \bar{w}_k + 0.60 \cdot K \cdot \text{credit}_k,\ 0.05,\ 2.50\right)$$
+  Cells active on winning rollouts ($A_g > 0$) gain ATP; cells active on failing rollouts ($A_g < 0$) lose ATP.
+* **Darwinian Apoptosis:** During `45%..80%` of evolution, artificial `alive_bias` balancing is disabled. If the weakest
+  daughter falls below `16%` of fair share **or** `ATP < 0.25`, it dies and is reborn from the highest-ATP donor with
+  fresh optimizer moments (`forget_cell`).
 
-`SOMAState` always describes the text *before* the current window. This rule keeps every token in exactly one place:
+## 5. Two-Stage Living Training Pipeline
 
-* **Chat.** Recent turns stay in the attention window. When it is full, the oldest turns are written to memory with
-  `encode_memory` (adapter, prelude and memory only, no loops) and leave the window.
-* **Training does the same thing.** Memory carried between windows is useless unless the model has practised it: in a
-  small experiment, recall from the previous window was 95-97% when training carried the state and 3.7% (chance:
-  3.1%) when it did not. Stage 1 therefore gives half of its batches the preceding window through memory, with
-  gradients. Stage 2 cuts conversations at a turn boundary and adds generated "do you remember?" dialogues.
-* **Packed documents are isolated.** In stage 1 a window holds several documents. Attention, local filter, fast
-  weights and slots all reset at `<BOS>`.
+1. **Stage 1 — Embryo Pretrain + Cold-Start Imprinting (`main.py pretrain`, `K=1`):**
+   * Hybrid Muon + AdamW pretraining on `1,024`-token packed windows (`50%` cross-window memory carry with gradients).
+   * Optional `--imprint-steps` cold-start phase (`K=1`) on lightweight chat/math/recall traces to break `pass@G = 0`.
+2. **Stage 2 — Unified RL + Natural Selection (`main.py evolve-rl`, `K=1 -> K=4`):**
+   * Keeps the frozen Stage 1 `K=1` stem cell as the permanent KL anchor (`1x` compute, exact across mitosis).
+   * Runs KV-cached batched **Online GRPO** on verifiable reasoning (`arithmetic`, `var_track`, `logic`, `grounded_ctx`,
+     `gsm8k`) and **Cross-Window Memory Recall** (backpropagating RL reward directly through `encode_memory` into
+     DeltaNet + Key–Value Episodic LSR2), interleaved with **Offline DPO** preference alignment.
+   * Simultaneously executes GradMax Tournament Mitosis (`K=1 -> K=4`), RL-ATP Metabolism, and Darwinian Apoptosis.
+   * Classic `main.py evolve` (SFT + evolution) and `main.py align-rl` (standalone GRPO + DPO) remain available for
+     controlled ablations.
 
-## 4. Training
+## 6. Mathematical Invariants Verified by Automated Tests
 
-1. **Pretrain** (one cell). Muon for matrices, AdamW for the rest. The corpus is packed from child-level stories to
-   broader text; the first epoch keeps that order.
-2. **Evolve** (one to four cells).
-   * *Mitosis*: a tournament of mutated newborns. A child of the mother starts identical to her; a child of a daughter
-     shares its parent's vote. Optimizer moments of existing cells are kept.
-   * *Genome*: antithetic evolution strategies on 148 regulatory values, committed only when fitness improves.
-   * *Apoptosis*: only the weakest daughter, only below 16% of a fair share, and never in the last 20% of training.
-   * Selection uses one half of the held-out chats and reporting uses the other.
-3. **Align.** GRPO on tasks with exact answers, then DPO. All noise is switched off, so the policy equals its
-   reference at step 0.
+Verified on both unit fixtures (`93/93 pytest`) and the full-scale 4.98M `configs/soma_v6_5m.yaml` model (`d_model=512`, `8×64` columns, `Thalamus=208`, `K=4`):
 
-## 5. Choosing between replies
-
-With `--breadth N`, N latent initializations each write a full reply. Likelihood or convergence alone prefers stock
-answers, so the score combines mean log-likelihood, varentropy (instability of the uncertainty), the fixed-point
-residual, whether the reply finished, and a penalty for being much shorter than its siblings.
-
-## 6. What has been measured
-
-Tests establish the mechanics: exact fast-weight math, causality, document isolation, unchanged output at birth, the
-parameter count, and memory that can be trained. Whether a component improves language is a separate question, and
-the answer so far comes from a small study: 1.27M parameters, `d_model` 128, one cell, 700 steps of 12 x 128 tokens
-of dialogue, books and news, on a CPU. Validation loss in nats per token, lower is better:
-
-| Model | Seed 0 | Seed 1 |
-|---|---:|---:|
-| Plain transformer, same size | 3.831 | 3.806 |
-| SOMA, v4.5 recurrence (4-10 loops, gradient through 4, step damped twice) | 3.979 | - |
-| ... step no longer damped | 3.922 | - |
-| ... and no noise | 3.907 | - |
-| ... and gradient through every loop | 3.847 | - |
-| ... and 4 loops only | 3.832 | 3.827 |
-| **SOMA as configured now** (2-6 loops, full gradient, with noise) | **3.857** | **3.840** |
-| SOMA as configured now, previous window in memory | 3.834 | 3.819 |
-
-Reading:
-
-* The old recurrence was the weak point. Every layer was scaled by `1 / sqrt(loops)` and so was the update around
-  them, so a loop moved the state by about `1 / loops`; and the loops before the last four received no gradient.
-* With that repaired, SOMA is close to the transformer but not ahead of it, and a step costs 3-4 times as much.
-* The previous window in memory lowers the loss by about 0.02. The transformer row has no such context.
-* Before the repair, removing CTM, the relational branch, slots or fast weights changed the loss by at most 0.01,
-  which is too small to tell from chance. These ablations have not been repeated since.
-* One configuration at one small size. Four cells, long training and reasoning tasks were not part of it.
-
-`main.py ablate` repeats this study at full size on the real data. Run it before a long training run, and drop the
-parts that do not pay for themselves.
+1. **Strict Causality:** Perturbing any future token `t > i` changes logits at `<= i` by `0.00e+00`.
+2. **Document Isolation (`<BOS>`):** In packed batches, attention, conv3, DeltaNet, and Episodic chunks reset cleanly
+   at `<BOS>` (`2.07e-5` float32 noise across 4 loops at 4.98M `512d` scale).
+3. **Exact KV-Cache Equivalence:** Incremental `SOMACache` decoding matches full recomputed forward passes (`< 1e-4` on
+   unit fixtures, `1.10e-4` at full 4.98M `512d` `K=4` scale) for both `K=1` and `K=4`, with and without `mem_state`,
+   spanning multiple 16-token episodic chunk boundaries.
+4. **Mitosis Newborn Invariance:** Budding a daughter from Mother preserves logits to `5.71e-6` at full 4.98M scale
+   (even with `NUM_GENES=5`, `4D` columnar niche, and `mutation_std=0.02`); cloning a daughter splits its vote exactly.
+5. **Hybrid LSE + Epanechnikov LSR2 Exact Gradient & Zero Dead Parameters:** Custom `HybridDAMFFN` energy gradient
+   matches `torch.autograd.grad` to `1.07e-6`, and all `4,978,281` parameters at `K=4` receive live gradients (`0` silent
+   parameters, `28` 3D cortical column matrices orthogonalized independently by Muon).

@@ -34,6 +34,10 @@ class CorticalEvolutionEngine:
         self.rng = random.Random(seed)
         self._torch_rng = torch.Generator().manual_seed(seed)
 
+    @staticmethod
+    def _fitness_from_output(out) -> float:
+        return -float(out.final_lm_loss) - 0.15 * out.fp_residual + 0.12 * out.mi_xc - 0.15 * float(out.diff_loss)
+
     @torch.no_grad()
     def fitness(self, model: SOMAOrganism, batch: Batch) -> float:
         """Deterministic multi-objective score, higher is better."""
@@ -42,9 +46,33 @@ class CorticalEvolutionEngine:
         try:
             with autocast_context(self.runtime):
                 out = model(batch.inputs, target_ids=batch.targets, enable_knockout=False)
-            return (
-                -float(out.final_lm_loss) - 0.15 * out.fp_residual + 0.12 * out.mi_xc - 0.15 * float(out.diff_loss)
+            return self._fitness_from_output(out)
+        finally:
+            model.train(was_training)
+
+    def _score_mother_newborn(self, model: SOMAOrganism, cell: int, batch: Batch) -> Tuple[float, float]:
+        """Compute `(rank_score, fitness)` in one pass for a zero-initialized newborn budding from Mother.
+
+        Because `d_q_up`, `d_v_up`, and `d_niche_gate` start at 0.0 for exact newborn invariance, forward logits
+        are identical across candidates. Adding the GradMax RMS w.r.t. those zero output projections measures
+        how strongly the mutated `d_q_down`, `d_v_down`, and `d_niche_xi` align with the loss residual on `batch`.
+        """
+        was_training = model.training
+        model.eval()
+        idx = cell - 1
+        try:
+            with torch.enable_grad(), autocast_context(self.runtime):
+                out = model(batch.inputs, target_ids=batch.targets, enable_knockout=False)
+                grads = torch.autograd.grad(
+                    out.final_lm_loss,
+                    (model.d_q_up, model.d_v_up, model.d_niche_gate),
+                    allow_unused=True,
+                )
+            fit = self._fitness_from_output(out)
+            gradmax = sum(
+                float(g[idx].detach().float().pow(2).mean().sqrt()) for g in grads if g is not None
             )
+            return fit + 0.10 * gradmax, fit
         finally:
             model.train(was_training)
 
@@ -57,17 +85,26 @@ class CorticalEvolutionEngine:
         if parent is None:
             parent = int(model.cell_atp.argmax())
         before = self.fitness(model, batch)
+        existing_dna = model.morphogen_dna.detach().clone()
         seed = self.rng.randrange(1 << 30)
         cell, remap = bud_cell(model, parent, mutation_std=mutation_std, seed=seed)
 
-        best, best_fitness = read_cell(model, cell), self.fitness(model, batch)
+        def score_candidate() -> Tuple[float, float]:
+            if parent == 0 and mutation_std > 0.0:
+                return self._score_mother_newborn(model, cell, batch)
+            fit = self.fitness(model, batch)
+            return fit, fit
+
+        best = read_cell(model, cell)
+        best_rank, best_fitness = score_candidate()
         scores = [best_fitness]
         for i in range(1, max(1, candidates)):
-            child = make_child(model, parent, mutation_std, seed=seed + i)
+            child = make_child(model, parent, mutation_std, seed=seed + i, existing_dna=existing_dna)
             write_cell(model, cell, child)
-            scores.append(self.fitness(model, batch))
-            if scores[-1] > best_fitness:
-                best, best_fitness = child, scores[-1]
+            rank, fit = score_candidate()
+            scores.append(fit)
+            if rank > best_rank:
+                best, best_rank, best_fitness = child, rank, fit
         write_cell(model, cell, best)
         details = f"C{parent} -> C{cell} | candidates: {', '.join(f'{s:.4f}' for s in scores)}"
         return EvolutionReport(details, before, best_fitness, cell=cell), remap
@@ -119,27 +156,51 @@ class CorticalEvolutionEngine:
 
     @torch.no_grad()
     def metabolize(self, model: SOMAOrganism, shares: torch.Tensor) -> None:
-        """Update usage statistics from the current shares `(K,)`.
-
-        ATP drifts towards each cell's share relative to a fair one: 1.0 means it pulls its weight. It does not
-        depend on the loss, which is common to all cells and says nothing about any of them.
-        """
+        """Update usage statistics from the current shares `(K,)`."""
         shares = shares.to(model.cell_alive_ema)
         model.cell_alive_ema.mul_(0.96).add_(0.04 * shares)
         target = (shares * model.num_cells).clamp(0.10, 2.50)
         model.cell_atp.add_(0.01 * (target - model.cell_atp))
 
     @torch.no_grad()
+    def metabolize_rl(
+        self,
+        model: SOMAOrganism,
+        alive_weights: Optional[torch.Tensor],
+        advantages: torch.Tensor,
+        response_mask: torch.Tensor,
+    ) -> None:
+        """Counterfactual RL ATP metabolism: cells earn ATP when participating in winning rollouts (`adv > 0`)."""
+        if model.num_cells < 2 or alive_weights is None:
+            return
+        w = alive_weights.detach().float()                                  # (B, K, T)
+        mask = response_mask.detach().float().unsqueeze(1)                  # (B, 1, T)
+        cell_part = (w * mask).sum(dim=-1) / mask.sum(dim=-1).clamp(min=1.0)  # (B, K)
+        shares = cell_part.mean(dim=0).to(model.cell_alive_ema)
+        adv = advantages.detach().float().unsqueeze(1)                      # (B, 1)
+        rl_credit = (adv * cell_part).mean(dim=0).to(model.cell_atp)        # (K,)
+
+        model.cell_alive_ema.mul_(0.94).add_(0.06 * shares)
+        target = (shares * model.num_cells + 0.60 * model.num_cells * rl_credit).clamp(0.05, 2.50)
+        model.cell_atp.add_(0.05 * (target - model.cell_atp))
+
+    @torch.no_grad()
     def apoptosis(self, model: SOMAOrganism) -> Optional[EvolutionReport]:
-        """Replace the weakest daughter if it starves. The mother cell is protected."""
+        """Replace the weakest daughter if it starves in usage or RL ATP. The mother cell is protected."""
         if model.num_cells < 3:
             return None
         relative = model.cell_alive_ema[1:] * model.num_cells
-        victim = int(relative.argmin()) + 1
-        level = float(relative[victim - 1])
-        if level >= STARVATION_LEVEL:
+        atp = model.cell_atp[1:]
+        # Pick the daughter with lowest health = min(relative_share, atp)
+        health = torch.minimum(relative, atp)
+        victim = int(health.argmin()) + 1
+        rel_level = float(relative[victim - 1])
+        atp_level = float(atp[victim - 1])
+        if rel_level >= STARVATION_LEVEL and atp_level >= 0.25:
             return None
         donor = int(model.cell_atp.argmax())
         donor = 0 if donor == victim else donor
         rebirth_cell(model, victim, donor, seed=self.rng.randrange(1 << 30))
-        return EvolutionReport(f"C{victim} starved at {level:.0%} of a fair share -> reborn from C{donor}", cell=victim)
+        return EvolutionReport(
+            f"C{victim} starved (share={rel_level:.0%}, atp={atp_level:.2f}) -> reborn from C{donor}", cell=victim
+        )

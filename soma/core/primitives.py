@@ -1,4 +1,4 @@
-"""Shared tensor primitives: RMSNorm, RoPE, causal masks, causal short conv, GQA and Selective Attention."""
+"""Shared tensor primitives: RMSNorm, CorticalColumnLinear, RoPE, masks, causal conv3, GQA, FoX, and Selective Attn."""
 
 from __future__ import annotations
 
@@ -23,6 +23,72 @@ class RMSNorm(nn.Module):
 def unit_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Scale the last dimension to unit RMS (i.e. norm sqrt(dim)) without learnable parameters."""
     return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+
+
+class CorticalColumnLinear(nn.Module):
+    """Anatomical cortical wiring: G local intracortical columns + global white-matter tract (low-rank).
+
+    y = BlockDiag_G(x; col_w) + (x @ tract_down^T) @ tract_up^T
+
+    - When `n_columns <= 1`, degrades cleanly to a standard dense `nn.Linear(in_features, out_features, bias=False)`.
+    - When `n_columns > 1` (e.g. G=8 columns x 64 neurons = 512d, tract_rank=32), cuts parameters 4x while staying
+      full-rank, first-order linear (smooth Muon/AdamW optimization), and fast on GPU via single batched einsum.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        n_columns: int = 1,
+        tract_rank: int = 0,
+        orthogonal: bool = False,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.n_columns = max(1, int(n_columns))
+        self.tract_rank = max(0, int(tract_rank)) if self.n_columns > 1 else 0
+
+        if self.n_columns == 1:
+            self.linear = nn.Linear(in_features, out_features, bias=False)
+            if orthogonal:
+                nn.init.orthogonal_(self.linear.weight)
+            self.col_w = self.tract_down = self.tract_up = None
+        else:
+            if in_features % self.n_columns or out_features % self.n_columns:
+                raise ValueError(
+                    f"in_features ({in_features}) and out_features ({out_features}) must be divisible by "
+                    f"n_columns ({self.n_columns})."
+                )
+            self.linear = None
+            self.col_in = in_features // self.n_columns
+            self.col_out = out_features // self.n_columns
+            self.col_w = nn.Parameter(torch.empty(self.n_columns, self.col_out, self.col_in))
+
+            local_scale = 1.0 / math.sqrt(2.0) if self.tract_rank > 0 else 1.0
+            if orthogonal:
+                with torch.no_grad():
+                    for g in range(self.n_columns):
+                        nn.init.orthogonal_(self.col_w[g], gain=local_scale)
+            else:
+                nn.init.normal_(self.col_w, std=local_scale / math.sqrt(self.col_in))
+
+            if self.tract_rank > 0:
+                self.tract_down = nn.Parameter(torch.empty(self.tract_rank, in_features))
+                self.tract_up = nn.Parameter(torch.empty(out_features, self.tract_rank))
+                nn.init.normal_(self.tract_down, std=1.0 / math.sqrt(in_features))
+                nn.init.normal_(self.tract_up, std=1.0 / math.sqrt(2.0 * self.tract_rank))
+            else:
+                self.tract_down = self.tract_up = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.linear is not None:
+            return self.linear(x)
+        xc = x.unflatten(-1, (self.n_columns, self.col_in))
+        out = torch.einsum("...gi,goi->...go", xc, self.col_w.to(x.dtype)).flatten(-2)
+        if self.tract_down is not None and self.tract_up is not None:
+            out = out + F.linear(F.linear(x, self.tract_down.to(x.dtype)), self.tract_up.to(x.dtype))
+        return out
 
 
 def build_rope_cache(
@@ -63,18 +129,55 @@ def causal_conv3(
     x: torch.Tensor,
     kernel: torch.Tensor,
     doc_starts: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Strictly causal 3-tap depthwise filter on `(B, T, D)` that resets cleanly at `<BOS>` boundaries."""
-    starts = None if doc_starts is None else doc_starts.unsqueeze(-1)
+    conv_state: Optional[torch.Tensor] = None,
+    tok_valid: Optional[torch.Tensor] = None,
+    need_state: bool = False,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Strictly causal 3-tap depthwise filter on `(B, T, D)` supporting `<BOS>` resets and O(1) streaming cache.
 
-    def shift(t: torch.Tensor) -> torch.Tensor:
-        s = F.pad(t[:, :-1], (0, 0, 1, 0))
-        return s if starts is None else s.masked_fill(starts, 0.0)
+    `conv_state` holds the previous 2 tokens `(B, 2, D)` (oldest at index 0, most recent at index 1).
+    Returns `(filtered, next_conv_state)` where `next_conv_state` is computed only when `need_state=True`.
+    """
+    bsz, seq_len, dim = x.shape
+    prev = x.new_zeros((bsz, 2, dim)) if conv_state is None else conv_state.to(x.dtype)
 
-    back1 = shift(x)
-    back2 = shift(back1)
+    if seq_len == 1 and doc_starts is None:
+        k0, k1, k2 = kernel.to(x.dtype)
+        x0 = x[:, 0]
+        out = (k0 * x0 + k1 * prev[:, 1] + k2 * prev[:, 0]).unsqueeze(1)
+        if not need_state:
+            return out, None
+        cand_next = torch.stack([prev[:, 1], x0], dim=1)
+        if tok_valid is not None:
+            v = (tok_valid[:, 0] > 0.5).view(bsz, 1, 1)
+            next_state = torch.where(v, cand_next, prev)
+        else:
+            next_state = cand_next
+        return out, next_state
+
+    full = torch.cat([prev, x], dim=1)  # (B, T + 2, D)
+    back1 = full[:, 1 : seq_len + 1]
+    back2 = full[:, 0:seq_len]
+    if doc_starts is not None:
+        s0 = doc_starts.unsqueeze(-1)
+        back1 = back1.masked_fill(s0, 0.0)
+        s1 = F.pad(doc_starts[:, :-1], (1, 0), value=False).unsqueeze(-1)
+        back2 = back2.masked_fill(s0 | s1, 0.0)
+
     k0, k1, k2 = kernel.to(x.dtype)
-    return k0 * x + k1 * back1 + k2 * back2
+    out = k0 * x + k1 * back1 + k2 * back2
+
+    if not need_state:
+        return out, None
+    if tok_valid is None:
+        return out, full[:, -2:].clone()
+    valid_b = tok_valid > 0.5
+    next_state = prev.clone()
+    for t in range(seq_len):
+        vt = valid_b[:, t].view(bsz, 1, 1)
+        cand = torch.stack([next_state[:, 1], x[:, t]], dim=1)
+        next_state = torch.where(vt, cand, next_state)
+    return out, next_state
 
 
 def split_heads(x: torch.Tensor, n_heads: int) -> torch.Tensor:
@@ -87,18 +190,62 @@ def merge_heads(x: torch.Tensor) -> torch.Tensor:
     return x.transpose(1, 2).flatten(2)
 
 
+def _repeat_kv(k: torch.Tensor, v: torch.Tensor, n_heads: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    repeat = n_heads // k.shape[1]
+    if repeat > 1:
+        k = k.repeat_interleave(repeat, dim=1)
+        v = v.repeat_interleave(repeat, dim=1)
+    return k, v
+
+
 def causal_attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     attn_mask: Optional[torch.Tensor] = None,
+    is_causal: Optional[bool] = None,
 ) -> torch.Tensor:
     """Scaled dot-product attention; repeats grouped key/value heads to match the query heads."""
-    repeat = q.shape[1] // k.shape[1]
-    if repeat > 1:
-        k = k.repeat_interleave(repeat, dim=1)
-        v = v.repeat_interleave(repeat, dim=1)
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=attn_mask is None)
+    k, v = _repeat_kv(k, v, q.shape[1])
+    causal = (attn_mask is None) if is_causal is None else is_causal
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=causal)
+
+
+def forgetting_causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g_q: torch.Tensor,
+    g_k: Optional[torch.Tensor] = None,
+    attn_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Forgetting Attention (FoX, Lin et al., ICLR 2025, arXiv:2503.02130).
+
+    Non-parametric O(e^d) LSE Associative Memory with data-dependent per-head forget gates:
+        logit_{h,i,j} = <q_{h,i}, k_{h,j}> / sqrt(d_h) + (g_{h,i} - g_{h,j})    for j <= i
+    where `g_{h,t} = sum_{s <= t} log(sigmoid(f_{h,s})) <= 0`. Because the forget bias is strictly
+    separable (`g_i - g_j`), it is automatically document-isolated within each packed document and supports
+    exact O(t) single-token incremental KV-caching (`g_q: (N, H, T_q)`, `g_k: (N, H, T_k)`).
+    """
+    n_batch, n_heads, t_q, _ = q.shape
+    t_k = k.shape[2]
+    g_key = g_q if g_k is None else g_k
+
+    # Separable log-decay bias: (N, H, T_q, T_k) — for incremental T_q=1 this is just (N, H, 1, T_k)!
+    bias = (g_q.float().unsqueeze(-1) - g_key.float().unsqueeze(-2)).clamp(min=-60.0, max=0.0)
+
+    if attn_mask is not None:
+        if attn_mask.shape[0] != n_batch:
+            attn_mask = attn_mask.repeat_interleave(n_batch // attn_mask.shape[0], dim=0)
+        bias = bias.masked_fill(~attn_mask, float("-inf"))
+    elif t_q > 1:
+        # Causal mask aligned to the right edge when t_k >= t_q (prefill or chunked decode)
+        offset = t_k - t_q
+        causal = torch.ones((t_q, t_k), device=q.device, dtype=torch.bool).tril(diagonal=offset)
+        bias = bias.masked_fill(~causal[None, None], float("-inf"))
+
+    k_rep, v_rep = _repeat_kv(k, v, n_heads)
+    return F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=bias.to(q.dtype), is_causal=False)
 
 
 def selective_causal_attention(
@@ -109,21 +256,14 @@ def selective_causal_attention(
     doc_starts: Optional[torch.Tensor] = None,
     tok_valid: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Selective Attention (Leviathan et al., ICLR 2025, arXiv:2410.02703) with +0 extra parameters.
-
-    Head 0 produces strictly causal per-key suppression scores S = ReLU(L_0) (never suppressing self,
-    position 0 / `<BOS>` sinks, future tokens, or across packed document boundaries). Cumulative suppression
-    F_{i,j} = sum_{k <= i} S_{k,j} is subtracted from all heads' attention logits via fused SDPA.
-    """
+    """Selective Attention (Leviathan et al., ICLR 2025, arXiv:2410.02703) with +0 extra parameters (ablation)."""
     n_batch, n_heads, seq_len, head_dim = q.shape
     scale = 1.0 / math.sqrt(head_dim)
-
-    # Head 0 pre-softmax logits only: (N, 1, T, T) — 8x lighter than materializing all heads
     l0 = (q[:, :1].float() @ k[:, :1].float().transpose(-1, -2)) * scale
 
     tril = torch.ones((seq_len, seq_len), device=q.device, dtype=torch.bool).tril()
     col_gt0 = torch.arange(seq_len, device=q.device) > 0
-    strict_causal = tril.tril(-1) & col_gt0.unsqueeze(0)  # j < i and j > 0 (never self or pos 0)
+    strict_causal = tril.tril(-1) & col_gt0.unsqueeze(0)
 
     if attn_mask is not None:
         base_causal = attn_mask
@@ -136,21 +276,17 @@ def selective_causal_attention(
         ds = doc_starts if doc_starts.shape[0] == n_batch else doc_starts.repeat_interleave(
             n_batch // doc_starts.shape[0], dim=0
         )
-        valid_sel = valid_sel & (~ds[:, None, None, :])  # never suppress any packed <BOS> sink
+        valid_sel = valid_sel & (~ds[:, None, None, :])
 
     if tok_valid is not None:
         tv = tok_valid if tok_valid.shape[0] == n_batch else tok_valid.repeat_interleave(
             n_batch // tok_valid.shape[0], dim=0
         )
-        valid_sel = valid_sel & (tv[:, None, :, None] > 0.5)  # padding queries never suppress keys
+        valid_sel = valid_sel & (tv[:, None, :, None] > 0.5)
 
     s_mat = F.relu(l0).masked_fill(~valid_sel, 0.0)
-    f_mat = s_mat.cumsum(dim=-2).clamp(max=60.0)  # strictly causal cumulative suppression
-
+    f_mat = s_mat.cumsum(dim=-2).clamp(max=60.0)
     bias = (-f_mat).masked_fill(~base_causal, -1e9).to(q.dtype)
 
-    repeat = n_heads // k.shape[1]
-    if repeat > 1:
-        k = k.repeat_interleave(repeat, dim=1)
-        v = v.repeat_interleave(repeat, dim=1)
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, is_causal=False)
+    k_rep, v_rep = _repeat_kv(k, v, n_heads)
+    return F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=bias, is_causal=False)

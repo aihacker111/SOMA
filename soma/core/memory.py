@@ -1,12 +1,15 @@
-"""Plastic working memory + Non-parametric Episodic Epanechnikov LSR2 DenseAM (arXiv:2506.10801).
+"""Dual-tier associative memory (SOMA v6): O(d) Conv-DeltaNet + O(e^d) Key-Value Epanechnikov LSR2.
 
-  GatedDeltaFastWeights   O(n) working scratchpad with multi-scale retention (half-lives 8..512 tokens),
-                          3-tap causal key/query mixing, and exact parallel Schur-complement WY solve.
-  EpisodicLSRMemory       O(e^n) non-parametric episodic buffer of compressed chunk/turn vectors read via
-                          exact compact-support Epanechnikov LSR2 gradient (0.0 outside ball radius).
-  PBWMWorkingMemory       Optional prefrontal registers (off by default in v5.2).
+  GatedDeltaFastWeights   Tier-1 O(d) linear working scratchpad with multi-scale retention (half-lives 8..1024),
+                          3-tap causal key/query mixing, exact parallel Schur-complement WY solve (training),
+                          and exact O(1) single-step recurrence (cached autoregressive decoding).
+  EpisodicLSRMemory       Tier-2 O(e^d) non-parametric Key-Value Episodic DenseAM using compact-support
+                          Epanechnikov LSR2 (arXiv:2506.10801). Fine-grained 16-token chunks are compressed into
+                          unit-RMS keys and values stored in a padding-safe FIFO bank outside the 5M param cap.
+  PBWMWorkingMemory       Optional prefrontal registers (off by default in v6).
 
-All mechanisms are strictly causal, ignore padding, and isolate packed documents at `<BOS>`.
+All mechanisms are strictly causal, ignore padding, isolate packed documents at `<BOS>`, and support exact
+incremental caching during generation.
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .primitives import RMSNorm, causal_conv3, unit_rms
+from .primitives import CorticalColumnLinear, RMSNorm, causal_conv3, unit_rms
 
 _RESET_LOG_DECAY = -40.0
 
@@ -28,16 +31,18 @@ _RESET_LOG_DECAY = -40.0
 class SOMAState:
     """Memory content after some prefix of the stream. Disabled mechanisms leave their fields as None."""
 
-    fast_weights: Optional[torch.Tensor] = None  # (B, H, D/H, D/H)
+    fast_weights: Optional[torch.Tensor] = None  # (B, H, D/H, D/H) float32
     slots: Optional[torch.Tensor] = None         # (B, S, D)
-    episodic: Optional[torch.Tensor] = None      # (B, Cap, D) unit-RMS episode bank (float32)
+    ep_keys: Optional[torch.Tensor] = None       # (B, Cap, D) unit-RMS episode keys (float32)
+    ep_vals: Optional[torch.Tensor] = None       # (B, Cap, D) episode values (float32)
     ep_valid: Optional[torch.Tensor] = None      # (B, Cap) bool
 
     def _map(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> "SOMAState":
         return SOMAState(
             fast_weights=None if self.fast_weights is None else fn(self.fast_weights),
             slots=None if self.slots is None else fn(self.slots),
-            episodic=None if self.episodic is None else fn(self.episodic),
+            ep_keys=None if self.ep_keys is None else fn(self.ep_keys),
+            ep_vals=None if self.ep_vals is None else fn(self.ep_vals),
             ep_valid=None if self.ep_valid is None else fn(self.ep_valid),
         )
 
@@ -52,13 +57,35 @@ class SOMAState:
         return self._map(lambda t: t if t.shape[0] == batch_size else t.expand(batch_size, *t.shape[1:]))
 
 
+@dataclass
+class DeltaCache:
+    """Exact O(1) incremental state for one GatedDeltaFastWeights module."""
+
+    fast_weights: torch.Tensor                  # (N, H, D/H, D/H) float32
+    q_conv: Optional[torch.Tensor] = None       # (N, 2, D)
+    k_conv: Optional[torch.Tensor] = None       # (N, 2, D)
+
+
+@dataclass
+class EpisodicCache:
+    """Exact incremental chunk-accumulation state for Key-Value EpisodicLSRMemory."""
+
+    ep_keys: torch.Tensor                       # (B, Cap, D) float32
+    ep_vals: torch.Tensor                       # (B, Cap, D) float32
+    ep_valid: torch.Tensor                      # (B, Cap) bool
+    pending_x: torch.Tensor                     # (B, r, D) where 0 <= r < chunk_size
+
+
 class MemoryResult(NamedTuple):
     hidden: torch.Tensor
     state: SOMAState
     surprise_lr: torch.Tensor
     slot_write: torch.Tensor
-    ep_bank: Optional[torch.Tensor] = None       # (B, Cap + N_c, D) for looped LSR2 reads
-    ep_read_mask: Optional[torch.Tensor] = None  # (B, T, Cap + N_c) bool (causal & doc-isolated)
+    ep_key_bank: Optional[torch.Tensor] = None   # (B, M, D) for looped LSR2 reads
+    ep_val_bank: Optional[torch.Tensor] = None   # (B, M, D) for looped LSR2 reads
+    ep_read_mask: Optional[torch.Tensor] = None  # (B, T, M) bool (causal & doc-isolated)
+    delta_cache: Optional[DeltaCache] = None
+    ep_cache: Optional[EpisodicCache] = None
 
 
 def _masked_mean(values: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
@@ -97,7 +124,7 @@ def _invert_unit_lower_triangular(a: torch.Tensor) -> torch.Tensor:
 
 
 class GatedDeltaFastWeights(nn.Module):
-    """Multi-scale Delta-rule fast weights: O(n) working scratchpad updated at every token."""
+    """Multi-scale Delta-rule fast weights: O(d) capacity, O(T) training, and O(1) incremental decoding."""
 
     def __init__(
         self,
@@ -105,8 +132,11 @@ class GatedDeltaFastWeights(nn.Module):
         n_heads: int = 8,
         chunk_size: int = 64,
         min_halflife: float = 8.0,
-        max_halflife: float = 512.0,
+        max_halflife: float = 1024.0,
         use_mem_conv: bool = True,
+        use_post_norm: bool = False,
+        n_columns: int = 1,
+        tract_rank: int = 0,
     ) -> None:
         super().__init__()
         if d_model % n_heads:
@@ -117,10 +147,10 @@ class GatedDeltaFastWeights(nn.Module):
         self.use_mem_conv = bool(use_mem_conv)
 
         self.norm = RMSNorm(d_model)
-        self.q_proj = nn.Linear(d_model, d_model, bias=False)
-        self.k_proj = nn.Linear(d_model, d_model, bias=False)
-        self.v_proj = nn.Linear(d_model, d_model, bias=False)
-        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+        self.q_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
+        self.k_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
+        self.v_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
+        self.o_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
 
         if self.use_mem_conv:
             self.q_conv = nn.Parameter(torch.zeros(3, d_model))
@@ -137,7 +167,7 @@ class GatedDeltaFastWeights(nn.Module):
         nn.init.zeros_(self.beta_proj.weight)
         nn.init.constant_(self.beta_proj.bias, -1.0)  # sigmoid ~ 0.27
 
-        # Multi-scale log-spaced half-lives across heads (8..512 tokens)
+        # Multi-scale log-spaced half-lives across heads (short local scratchpad -> long-horizon context)
         with torch.no_grad():
             lo, hi = max(2.0, float(min_halflife)), max(4.0, float(max_halflife))
             if n_heads == 1:
@@ -147,7 +177,8 @@ class GatedDeltaFastWeights(nn.Module):
             target_alpha = torch.exp(math.log(0.5) / half_lives).clamp(1e-4, 1.0 - 1e-4)
             self.alpha_proj.bias.copy_(torch.log(target_alpha / (1.0 - target_alpha)))
 
-        self.fast_gate = nn.Parameter(torch.full((d_model,), 0.25))
+        self.post_norm = RMSNorm(d_model) if use_post_norm else None
+        self.fast_gate = None if use_post_norm else nn.Parameter(torch.full((d_model,), 0.25))
 
         tril = torch.ones((self.chunk_size, self.chunk_size), dtype=torch.bool).tril()
         self.register_buffer("_tril_mask", tril, persistent=False)
@@ -156,22 +187,26 @@ class GatedDeltaFastWeights(nn.Module):
     def _heads(self, x: torch.Tensor) -> torch.Tensor:
         return x.float().unflatten(-1, (self.n_heads, self.head_dim)).transpose(1, 2)
 
-    def forward(
+    def _run(
         self,
         x: torch.Tensor,
-        state: Optional[torch.Tensor] = None,
-        tok_valid: Optional[torch.Tensor] = None,
-        doc_starts: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        state: Optional[torch.Tensor],
+        tok_valid: Optional[torch.Tensor],
+        doc_starts: Optional[torch.Tensor],
+        q_conv_state: Optional[torch.Tensor],
+        k_conv_state: Optional[torch.Tensor],
+        need_cache: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[DeltaCache]]:
         xn = self.norm(x)
         if tok_valid is not None:
             xn = xn * tok_valid.to(xn.dtype).unsqueeze(-1)
 
         q_in = self.q_proj(xn)
         k_in = self.k_proj(xn)
+        next_q_buf = next_k_buf = None
         if self.use_mem_conv:
-            q_in = causal_conv3(q_in, self.q_conv, doc_starts)
-            k_in = causal_conv3(k_in, self.k_conv, doc_starts)
+            q_in, next_q_buf = causal_conv3(q_in, self.q_conv, doc_starts, q_conv_state, tok_valid, need_cache)
+            k_in, next_k_buf = causal_conv3(k_in, self.k_conv, doc_starts, k_conv_state, tok_valid, need_cache)
 
         q = F.normalize(self._heads(q_in), dim=-1)
         k = F.normalize(self._heads(k_in), dim=-1)
@@ -190,11 +225,62 @@ class GatedDeltaFastWeights(nn.Module):
             state = x.new_zeros((x.shape[0], self.n_heads, self.head_dim, self.head_dim), dtype=torch.float32)
 
         with torch.autocast(device_type=x.device.type, enabled=False):
-            out, state = self._recurrence(q, k, v, log_alpha, beta, state.float())
+            if q.shape[2] == 1:
+                out, state = self._step_recurrence(q, k, v, log_alpha, beta, state.float())
+            else:
+                out, state = self._recurrence(q, k, v, log_alpha, beta, state.float())
 
-        gate = torch.tanh(self.fast_gate).to(x.dtype)
-        y = x + gate * self.o_proj(out.transpose(1, 2).flatten(2).to(x.dtype))
-        return y, state, _masked_mean(beta, valid)
+        proj = self.o_proj(out.transpose(1, 2).flatten(2).to(x.dtype))
+        if self.post_norm is not None:
+            y = x + self.post_norm(proj)
+        else:
+            y = x + torch.tanh(self.fast_gate).to(x.dtype) * proj
+        cache = DeltaCache(state, next_q_buf, next_k_buf) if need_cache else None
+        return y, state, _masked_mean(beta, valid), cache
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        state: Optional[torch.Tensor] = None,
+        tok_valid: Optional[torch.Tensor] = None,
+        doc_starts: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        y, state, surprise, _ = self._run(x, state, tok_valid, doc_starts, None, None, need_cache=False)
+        return y, state, surprise
+
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        cache: Optional[DeltaCache] = None,
+        init_state: Optional[torch.Tensor] = None,
+        tok_valid: Optional[torch.Tensor] = None,
+        doc_starts: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, DeltaCache, torch.Tensor]:
+        state = init_state if cache is None else cache.fast_weights
+        q_buf = None if cache is None else cache.q_conv
+        k_buf = None if cache is None else cache.k_conv
+        y, _, surprise, next_cache = self._run(x, state, tok_valid, doc_starts, q_buf, k_buf, need_cache=True)
+        return y, next_cache, surprise
+
+    @staticmethod
+    def _step_recurrence(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        log_alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact O(1) single-token recurrence matching the chunked WY solve."""
+        alpha = torch.exp(log_alpha).unsqueeze(-1)              # (N, H, 1, 1)
+        b = beta.unsqueeze(-1)                                  # (N, H, 1, 1)
+        q0, k0, v0 = q[:, :, 0], k[:, :, 0], v[:, :, 0]        # (N, H, Dh)
+        state = alpha * state
+        pred = torch.einsum("bhij,bhj->bhi", state, k0)
+        surprise = v0 - pred
+        state = state + b * torch.einsum("bhi,bhj->bhij", surprise, k0)
+        out = torch.einsum("bhij,bhj->bhi", state, q0).unsqueeze(2)
+        return out, state
 
     def _recurrence(
         self,
@@ -256,16 +342,23 @@ class GatedDeltaFastWeights(nn.Module):
 
 
 class EpisodicLSRMemory(nn.Module):
-    """Non-parametric O(e^n) Episodic DenseAM using compact-support Epanechnikov LSR2 (arXiv:2506.10801).
+    """Non-parametric O(e^d) Key-Value Episodic DenseAM using compact-support Epanechnikov LSR2 (arXiv:2506.10801).
 
-    Compresses each chunk into one unit-RMS episode vector stored in a fixed-capacity FIFO bank carried in
-    `SOMAState`. Reading performs an exact Epanechnikov LSR2 gradient step:
-        r_mu = ReLU(1 - beta_ep * ||u - xi_mu||^2 / (2 d))   (EXACTLY 0.0 outside the Epanechnikov ball!)
-        delta = (sum_mu r_mu * xi_mu - (sum_mu r_mu) * u) / (1 + sum_mu r_mu^2)
-    so unrelated older episodes contribute zero interference while matching long-range memories snap cleanly.
+    Compresses fine-grained 16-token chunks into separate unit-RMS keys `xi_key` and content values `xi_val`
+    stored in a padding-safe FIFO bank carried in `SOMAState` (capacity 256..1024+ outside the 5M param cap):
+        r_mu = ReLU(1 - beta_ep * ||u - xi_key_mu||^2 / (2 d))   (EXACTLY 0.0 outside the Epanechnikov ball!)
+        delta = (sum_mu r_mu * xi_val_mu) / (1 + sum_mu r_mu^2)
+    so unrelated memories contribute zero interference while matching long-range episodes snap cleanly.
     """
 
-    def __init__(self, d_model: int = 256, chunk_size: int = 64, capacity: int = 64) -> None:
+    def __init__(
+        self,
+        d_model: int = 256,
+        chunk_size: int = 16,
+        capacity: int = 256,
+        n_columns: int = 1,
+        tract_rank: int = 0,
+    ) -> None:
         super().__init__()
         self.d_model = d_model
         self.chunk_size = max(4, int(chunk_size))
@@ -273,69 +366,110 @@ class EpisodicLSRMemory(nn.Module):
 
         self.ep_norm = RMSNorm(d_model)
         self.ep_pool_q = nn.Parameter(torch.randn(d_model) / math.sqrt(d_model))
-        self.ep_write_proj = nn.Linear(d_model, d_model, bias=False)
-        nn.init.orthogonal_(self.ep_write_proj.weight)
+        self.ep_key_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, orthogonal=True)
+        self.ep_val_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, orthogonal=True)
+        self.ep_q_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, orthogonal=True)
 
-        # Initial beta_ep ~ 1.15 -> Epanechnikov ball activates for cosine > ~0.13 (0.0 for unrelated turns!)
-        self.raw_beta_ep = nn.Parameter(torch.tensor(math.log(math.expm1(1.15))))
+        # Initial beta_ep = 1.0 -> activates for cos(u, k) > 0.0 so gradients flow cleanly from step 0
+        self.raw_beta_ep = nn.Parameter(torch.tensor(math.log(math.expm1(1.0))))
         self.ep_gate = nn.Parameter(torch.full((d_model,), 0.20))
 
-    def read_lsr2(
-        self, h: torch.Tensor, bank: torch.Tensor, read_mask: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Exact compact-support Epanechnikov LSR2 retrieval gradient.
+    def _pool_chunks(
+        self, x_chunks: torch.Tensor, writable: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pool `(B, N_c, C, D)` into `(keys, vals, valid)` where keys lie on the unit-RMS sphere."""
+        dtype = x_chunks.dtype
+        xn = self.ep_norm(x_chunks)
+        scores = (xn @ self.ep_pool_q.to(xn.dtype)).float() / math.sqrt(self.d_model)
+        scores = scores.masked_fill(~writable, -1e4)
+        new_valid = writable.any(dim=-1)
+        weights = F.softmax(scores, dim=-1).to(xn.dtype) * new_valid.unsqueeze(-1)
+        pooled = (weights.unsqueeze(-1) * xn).sum(dim=-2)                     # (B, N_c, D)
+        new_k = unit_rms(self.ep_key_proj(pooled).float()).to(dtype) * new_valid.to(dtype).unsqueeze(-1)
+        new_v = self.ep_val_proj(pooled).to(dtype) * new_valid.to(dtype).unsqueeze(-1)
+        return new_k, new_v, new_valid
 
-        Supports `h` of shape `(B, T, D)` or `(B, K, T, D)`, `bank: (B, M, D)`, `read_mask: (B, T, M)`.
-        Returns `(delta_like_h, mean_active_fraction)`.
+    def _compact_fifo(
+        self, key_bank: torch.Tensor, val_bank: torch.Tensor, out_valid: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Keep valid episodes in exact chronological order at the right end of the FIFO (padding-safe)."""
+        order = out_valid.to(torch.int8).argsort(dim=1, stable=True)
+        idx = order.unsqueeze(-1).expand_as(key_bank)
+        next_k = key_bank.gather(1, idx)[:, -self.capacity:].float()
+        next_v = val_bank.gather(1, idx)[:, -self.capacity:].float()
+        next_valid = out_valid.gather(1, order)[:, -self.capacity:]
+        return next_k, next_v, next_valid
+
+    def read_lsr2(
+        self,
+        h: torch.Tensor,
+        key_bank: torch.Tensor,
+        val_bank: torch.Tensor,
+        read_mask: torch.Tensor,
+        ep_gain: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact compact-support Key-Value Epanechnikov LSR2 retrieval.
+
+        Supports `h` of shape `(B, T, D)` or `(B, K, T, D)`, `key_bank`/`val_bank`: `(B, M, D)`,
+        `read_mask`: `(B, T, M)`. Optional `ep_gain: (1, K, 1, 1)` scales per-cell episodic sensitivity.
         """
         dtype = h.dtype
         is_4d = h.ndim == 4
+        q = self.ep_q_proj(h)
+        u = unit_rms(q.float()).to(dtype)
+        k_d = key_bank.to(dtype)
+        v_d = val_bank.to(dtype)
+
         if is_4d:
-            u = unit_rms(h.float()).to(dtype)                                # (B, K, T, D)
-            dot = torch.einsum("bktd,bmd->bktm", u, bank.to(dtype)).float()
-            u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)                # (B, K, T, 1)
-            b_sq = bank.float().pow(2).sum(dim=-1)[:, None, None, :]         # (B, 1, 1, M)
-            mask = read_mask[:, None, :, :]                                  # (B, 1, T, M)
+            dot = torch.einsum("bktd,bmd->bktm", u, k_d).float()
+            u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)
+            k_sq = key_bank.float().pow(2).sum(dim=-1)[:, None, None, :]
+            mask = read_mask[:, None, :, :]
         else:
-            u = unit_rms(h.float()).to(dtype)                                # (B, T, D)
-            dot = (u @ bank.to(dtype).transpose(-1, -2)).float()             # (B, T, M)
-            u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)                # (B, T, 1)
-            b_sq = bank.float().pow(2).sum(dim=-1).unsqueeze(1)              # (B, 1, M)
-            mask = read_mask                                                 # (B, T, M)
+            dot = (u @ k_d.transpose(-1, -2)).float()
+            u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)
+            k_sq = key_bank.float().pow(2).sum(dim=-1).unsqueeze(1)
+            mask = read_mask
 
         beta = F.softplus(self.raw_beta_ep).float().clamp(min=0.25, max=16.0)
-        d_bar = ((u_sq + b_sq) * 0.5 - dot).clamp(min=0.0) / self.d_model
+        d_bar = ((u_sq + k_sq) * 0.5 - dot).clamp(min=0.0) / self.d_model
         r = F.relu(1.0 - beta * d_bar).masked_fill(~mask, 0.0)               # EXACT 0.0 outside ball or masked!
         denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
         w = (r / denom).to(dtype)
-        w_sum = w.sum(dim=-1, keepdim=True)
 
         if is_4d:
-            retrieved = torch.einsum("bktm,bmd->bktd", w, bank.to(dtype))
+            delta = torch.einsum("bktm,bmd->bktd", w, v_d)
+            if ep_gain is not None:
+                delta = delta * ep_gain.to(dtype)
         else:
-            retrieved = w @ bank.to(dtype)
-        delta = retrieved - w_sum * u
-        activity = (r.detach() > 0).float().mean()
+            delta = w @ v_d
+
+        # Activity averaged over slots that were actually visible/valid (avoids diluting by empty FIFO slots)
+        valid_slots = mask.float().sum().clamp(min=1.0)
+        activity = (r.detach() > 0).float().sum() / valid_slots
         return delta, activity
 
     def forward(
         self,
         x: torch.Tensor,
-        episodic: Optional[torch.Tensor] = None,
+        ep_keys: Optional[torch.Tensor] = None,
+        ep_vals: Optional[torch.Tensor] = None,
         ep_valid: Optional[torch.Tensor] = None,
         tok_valid: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return `(x_out, next_ep, next_valid, bank, read_mask, activity)`."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(x_out, next_k, next_v, next_valid, key_bank, val_bank, read_mask, activity)`."""
         bsz, seq_len, dim = x.shape
         c = self.chunk_size
         valid = torch.ones((bsz, seq_len), device=x.device, dtype=torch.bool) if tok_valid is None else tok_valid > 0.5
 
-        if episodic is None or ep_valid is None:
-            prev_ep = x.new_zeros((bsz, self.capacity, dim))
+        if ep_keys is None or ep_vals is None or ep_valid is None:
+            prev_k = x.new_zeros((bsz, self.capacity, dim))
+            prev_v = x.new_zeros((bsz, self.capacity, dim))
             prev_valid = torch.zeros((bsz, self.capacity), dtype=torch.bool, device=x.device)
         else:
-            prev_ep = episodic.to(x.dtype)
+            prev_k = ep_keys.to(x.dtype)
+            prev_v = ep_vals.to(x.dtype)
             prev_valid = ep_valid.to(device=x.device, dtype=torch.bool)
 
         pad = (-seq_len) % c
@@ -347,32 +481,24 @@ class EpisodicLSRMemory(nn.Module):
             ds_pad = F.pad(doc_starts, (0, pad), value=False) if pad else doc_starts
             doc_ids_full = ds_pad.to(torch.int32).cumsum(dim=1)
             doc_ids_c = doc_ids_full.unflatten(1, (n_chunks, c))
-            chunk_doc_id = doc_ids_c[:, :, -1]                               # (B, N_c)
+            chunk_doc_id = doc_ids_c[:, :, -1]
             writable = v_pad.unflatten(1, (n_chunks, c)) & (doc_ids_c == chunk_doc_id.unsqueeze(-1))
-            tok_doc_id = doc_ids_full[:, :seq_len]                           # (B, T)
+            tok_doc_id = doc_ids_full[:, :seq_len]
         else:
             chunk_doc_id = None
             writable = v_pad.unflatten(1, (n_chunks, c))
             tok_doc_id = None
 
-        # Attention-pool every chunk in parallel into 1 unit-RMS episode vector
-        xn = self.ep_norm(x_pad.unflatten(1, (n_chunks, c)))                 # (B, N_c, C, D)
-        scores = (xn @ self.ep_pool_q.to(xn.dtype)).float() / math.sqrt(dim) # (B, N_c, C)
-        scores = scores.masked_fill(~writable, -1e4)
-        new_valid = writable.any(dim=-1)                                     # (B, N_c)
-        weights = F.softmax(scores, dim=-1).to(xn.dtype) * new_valid.unsqueeze(-1)
-        pooled = (weights.unsqueeze(-1) * xn).sum(dim=-2)                    # (B, N_c, D)
-        new_ep = unit_rms(self.ep_write_proj(pooled).float()).to(x.dtype)
-        new_ep = new_ep * new_valid.to(x.dtype).unsqueeze(-1)
+        new_k, new_v, new_valid = self._pool_chunks(x_pad.unflatten(1, (n_chunks, c)), writable)
+        key_bank = torch.cat([prev_k, new_k], dim=1)
+        val_bank = torch.cat([prev_v, new_v], dim=1)
+        bank_valid = torch.cat([prev_valid, new_valid], dim=1)
 
-        bank = torch.cat([prev_ep, new_ep], dim=1)                           # (B, Cap + N_c, D)
-        bank_valid = torch.cat([prev_valid, new_valid], dim=1)               # (B, Cap + N_c)
-
-        # Strictly causal slot visibility: token t in chunk c_t only reads prev_ep + chunks < c_t
+        # Strictly causal visibility: token t in chunk c_t only reads prev_ep + completed chunks < c_t
         tok_chunk = torch.arange(seq_len, device=x.device) // c
         slot_idx = torch.arange(self.capacity + n_chunks, device=x.device)
-        causal_slot = slot_idx.unsqueeze(0) < (self.capacity + tok_chunk).unsqueeze(1)  # (T, Cap + N_c)
-        read_mask = causal_slot.unsqueeze(0) & bank_valid.unsqueeze(1)       # (B, T, Cap + N_c)
+        causal_slot = slot_idx.unsqueeze(0) < (self.capacity + tok_chunk).unsqueeze(1)
+        read_mask = causal_slot.unsqueeze(0) & bank_valid.unsqueeze(1)
 
         if tok_doc_id is not None and chunk_doc_id is not None:
             prev_doc_id = torch.zeros((bsz, self.capacity), dtype=torch.int32, device=x.device)
@@ -383,16 +509,95 @@ class EpisodicLSRMemory(nn.Module):
         else:
             out_valid = bank_valid
 
-        delta, activity = self.read_lsr2(x, bank, read_mask)
+        delta, activity = self.read_lsr2(x, key_bank, val_bank, read_mask)
         y = x + torch.tanh(self.ep_gate).to(x.dtype) * delta
 
-        next_ep = bank[:, -self.capacity:].float()
-        next_valid = out_valid[:, -self.capacity:]
-        return y, next_ep, next_valid, bank, read_mask, activity
+        next_k, next_v, next_valid = self._compact_fifo(key_bank, val_bank, out_valid)
+        return y, next_k, next_v, next_valid, key_bank, val_bank, read_mask, activity
+
+    def forward_cached(
+        self,
+        x: torch.Tensor,
+        cache: Optional[EpisodicCache] = None,
+        init_keys: Optional[torch.Tensor] = None,
+        init_vals: Optional[torch.Tensor] = None,
+        init_valid: Optional[torch.Tensor] = None,
+        tok_valid: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, EpisodicCache, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact incremental prefill or single-step episodic read/write matching full forward."""
+        bsz, seq_len, dim = x.shape
+        c = self.chunk_size
+        if cache is None:
+            if init_keys is None or init_vals is None or init_valid is None:
+                prev_k = x.new_zeros((bsz, self.capacity, dim), dtype=torch.float32)
+                prev_v = x.new_zeros((bsz, self.capacity, dim), dtype=torch.float32)
+                prev_valid = torch.zeros((bsz, self.capacity), dtype=torch.bool, device=x.device)
+            else:
+                prev_k = init_keys.float()
+                prev_v = init_vals.float()
+                prev_valid = init_valid.to(device=x.device, dtype=torch.bool)
+            pending = x.new_zeros((bsz, 0, dim))
+        else:
+            prev_k, prev_v, prev_valid, pending = cache.ep_keys, cache.ep_vals, cache.ep_valid, cache.pending_x
+
+        if seq_len == 1:
+            # Token at current partial chunk reads only already-completed episodes in prev_k/prev_v
+            read_mask = prev_valid.unsqueeze(1)                               # (B, 1, Cap)
+            delta, activity = self.read_lsr2(x, prev_k, prev_v, read_mask)
+            y = x + torch.tanh(self.ep_gate).to(x.dtype) * delta
+            key_bank, val_bank = prev_k, prev_v
+
+            # Append x into pending chunk; if a full chunk of `c` tokens finishes, commit it for future tokens
+            pending_next = torch.cat([pending, x], dim=1)
+            if pending_next.shape[1] >= c:
+                chunk = pending_next[:, :c].unsqueeze(1)                      # (B, 1, C, D)
+                writable = torch.ones((bsz, 1, c), device=x.device, dtype=torch.bool)
+                new_k, new_v, new_valid = self._pool_chunks(chunk, writable)
+                if tok_valid is not None:
+                    new_valid = new_valid & (tok_valid[:, 0] > 0.5).unsqueeze(1)
+                next_k, next_v, next_valid = self._compact_fifo(
+                    torch.cat([prev_k.to(x.dtype), new_k], dim=1),
+                    torch.cat([prev_v.to(x.dtype), new_v], dim=1),
+                    torch.cat([prev_valid, new_valid], dim=1),
+                )
+                pending_next = pending_next[:, c:]
+            else:
+                next_k, next_v, next_valid = prev_k, prev_v, prev_valid
+            return y, EpisodicCache(next_k, next_v, next_valid, pending_next), key_bank, val_bank, read_mask, activity
+
+        # Prefill path (`seq_len > 1`, `pending` is empty): commit only FULL chunks into next cache; keep remainder
+        combined = torch.cat([pending, x], dim=1)
+        total = combined.shape[1]
+        n_full = total // c
+        rem = total % c
+        if n_full > 0:
+            full_chunks = combined[:, : n_full * c].unflatten(1, (n_full, c))
+            if tok_valid is not None:
+                v_full = F.pad(tok_valid > 0.5, (pending.shape[1], 0), value=True)[:, : n_full * c].unflatten(1, (n_full, c))
+            else:
+                v_full = torch.ones((bsz, n_full, c), device=x.device, dtype=torch.bool)
+            new_k, new_v, new_valid = self._pool_chunks(full_chunks, v_full)
+            key_bank = torch.cat([prev_k.to(x.dtype), new_k], dim=1)
+            val_bank = torch.cat([prev_v.to(x.dtype), new_v], dim=1)
+            bank_valid = torch.cat([prev_valid, new_valid], dim=1)
+            next_k, next_v, next_valid = self._compact_fifo(key_bank, val_bank, bank_valid)
+        else:
+            key_bank, val_bank, bank_valid = prev_k.to(x.dtype), prev_v.to(x.dtype), prev_valid
+            next_k, next_v, next_valid = prev_k, prev_v, prev_valid
+
+        tok_chunk = (torch.arange(seq_len, device=x.device) + pending.shape[1]) // c
+        slot_idx = torch.arange(self.capacity + n_full, device=x.device)
+        causal_slot = slot_idx.unsqueeze(0) < (self.capacity + tok_chunk).unsqueeze(1)
+        read_mask = causal_slot.unsqueeze(0) & bank_valid.unsqueeze(1)
+
+        delta, activity = self.read_lsr2(x, key_bank, val_bank, read_mask)
+        y = x + torch.tanh(self.ep_gate).to(x.dtype) * delta
+        pending_next = combined[:, n_full * c :] if rem > 0 else x.new_zeros((bsz, 0, dim))
+        return y, EpisodicCache(next_k, next_v, next_valid, pending_next), key_bank, val_bank, read_mask, activity
 
 
 class PBWMWorkingMemory(nn.Module):
-    """Prefrontal registers (optional, disabled by default in v5.2)."""
+    """Prefrontal registers (optional, disabled by default in v6)."""
 
     def __init__(self, d_model: int = 256, n_slots: int = 12, d_slot: int = 128, chunk_size: int = 32) -> None:
         super().__init__()
@@ -474,7 +679,7 @@ class PBWMWorkingMemory(nn.Module):
 
 
 class PlasticWorkingMemory(nn.Module):
-    """Dual-tier memory: O(n) DeltaNet scratchpad + O(e^n) Episodic Epanechnikov LSR2 bank (+ optional slots)."""
+    """Sensory dual-tier memory: O(d) Conv-DeltaNet scratchpad + O(e^d) Key-Value Episodic LSR2 bank."""
 
     def __init__(
         self,
@@ -486,18 +691,28 @@ class PlasticWorkingMemory(nn.Module):
         use_fast_weights: bool = True,
         use_slots: bool = False,
         min_halflife: float = 8.0,
-        max_halflife: float = 512.0,
+        max_halflife: float = 1024.0,
         use_mem_conv: bool = True,
         use_episodic: bool = True,
-        ep_capacity: int = 64,
+        ep_chunk_size: int = 16,
+        ep_capacity: int = 256,
+        n_columns: int = 1,
+        tract_rank: int = 0,
     ) -> None:
         super().__init__()
         self.fast = (
-            GatedDeltaFastWeights(d_model, mem_heads, chunk_size, min_halflife, max_halflife, use_mem_conv)
+            GatedDeltaFastWeights(
+                d_model, mem_heads, chunk_size, min_halflife, max_halflife, use_mem_conv,
+                n_columns=n_columns, tract_rank=tract_rank,
+            )
             if use_fast_weights
             else None
         )
-        self.episodic = EpisodicLSRMemory(d_model, chunk_size, ep_capacity) if use_episodic else None
+        self.episodic = (
+            EpisodicLSRMemory(d_model, ep_chunk_size, ep_capacity, n_columns=n_columns, tract_rank=tract_rank)
+            if use_episodic
+            else None
+        )
         self.pbwm = PBWMWorkingMemory(d_model, mem_slots, mem_slot_dim, chunk_size) if use_slots else None
 
     def forward(
@@ -506,23 +721,44 @@ class PlasticWorkingMemory(nn.Module):
         state: Optional[SOMAState] = None,
         tok_valid: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
+        delta_cache: Optional[DeltaCache] = None,
+        ep_cache: Optional[EpisodicCache] = None,
+        use_cache: bool = False,
     ) -> MemoryResult:
         state = state or SOMAState()
-        for held in (state.fast_weights, state.slots, state.episodic):
+        for held in (state.fast_weights, state.slots, state.ep_keys):
             if held is not None and held.shape[0] != x.shape[0]:
                 raise ValueError(f"Memory state holds {held.shape[0]} samples but the batch has {x.shape[0]}.")
 
         surprise = slot_write = x.new_zeros((), dtype=torch.float32)
-        fast_weights = slots = next_ep = next_valid = ep_bank = ep_read_mask = None
+        fast_weights = slots = next_k = next_v = next_valid = ep_k_bank = ep_v_bank = ep_read_mask = None
+        next_delta_cache = next_ep_cache = None
+
         if self.fast is not None:
-            x, fast_weights, surprise = self.fast(x, state.fast_weights, tok_valid, doc_starts)
+            if use_cache or delta_cache is not None:
+                x, next_delta_cache, surprise = self.fast.forward_cached(
+                    x, delta_cache, state.fast_weights, tok_valid, doc_starts
+                )
+                fast_weights = next_delta_cache.fast_weights
+            else:
+                x, fast_weights, surprise = self.fast(x, state.fast_weights, tok_valid, doc_starts)
+
         if self.episodic is not None:
-            x, next_ep, next_valid, ep_bank, ep_read_mask, ep_act = self.episodic(
-                x, state.episodic, state.ep_valid, tok_valid, doc_starts
-            )
+            if use_cache or ep_cache is not None:
+                x, next_ep_cache, ep_k_bank, ep_v_bank, ep_read_mask, ep_act = self.episodic.forward_cached(
+                    x, ep_cache, state.ep_keys, state.ep_vals, state.ep_valid, tok_valid
+                )
+                next_k, next_v, next_valid = next_ep_cache.ep_keys, next_ep_cache.ep_vals, next_ep_cache.ep_valid
+            else:
+                x, next_k, next_v, next_valid, ep_k_bank, ep_v_bank, ep_read_mask, ep_act = self.episodic(
+                    x, state.ep_keys, state.ep_vals, state.ep_valid, tok_valid, doc_starts
+                )
             slot_write = ep_act
+
         if self.pbwm is not None:
             x, slots, slot_write = self.pbwm(x, state.slots, tok_valid, doc_starts)
+
         return MemoryResult(
-            x, SOMAState(fast_weights, slots, next_ep, next_valid), surprise, slot_write, ep_bank, ep_read_mask
+            x, SOMAState(fast_weights, slots, next_k, next_v, next_valid), surprise, slot_write,
+            ep_k_bank, ep_v_bank, ep_read_mask, next_delta_cache, next_ep_cache,
         )

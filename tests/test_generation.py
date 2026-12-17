@@ -1,8 +1,8 @@
-"""Decoding: stopping, thinking, streaming, breadth selection and memory during chat."""
+"""Decoding: stopping, thinking, streaming, exact KV-cached generation, breadth selection and memory during chat."""
 
 import pytest
 import torch
-from conftest import script_model, tiny_config
+from conftest import awake_organism, script_model, tiny_config
 
 from soma.core import SOMAOrganism
 from soma.core.generation import _Branch, generate, score_responses
@@ -36,6 +36,20 @@ def test_replies_stop_and_stream_in_order(model, tokenizer, prompt):
     assert not short.ended_naturally and len(short.gen_ids) == 3
 
 
+@pytest.mark.parametrize("cells", [1, 4])
+def test_cached_generation_matches_uncached_exactly(tokenizer, cells):
+    """Greedy generation with SOMACache must produce identical tokens to uncached full recomputation."""
+    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=cells, default_loops=4, branch_loops=2)
+    prompt = tokenizer.encode_prompt([{"role": "user", "content": "Tell me about math and numbers."}])
+    past = torch.tensor([tokenizer.encode_history([{"role": "user", "content": "My lucky number is 42."}])])
+    with torch.no_grad():
+        state = model.encode_memory(past)
+    cached = generate(model, prompt, max_new_tokens=18, loops=4, mem_state=state, temperature=0.0, use_cache=True)
+    uncached = generate(model, prompt, max_new_tokens=18, loops=4, mem_state=state, temperature=0.0, use_cache=False)
+    assert cached.gen_ids == uncached.gen_ids
+    assert cached.ended_naturally == uncached.ended_naturally
+
+
 def test_think_modes(model, tokenizer, prompt):
     thought, answer = tokenizer.encode_raw("1 + 1 = 2"), tokenizer.encode_raw("It is 2.")
     endless = [tokenizer.THINK_ID, *thought * 20]
@@ -46,7 +60,7 @@ def test_think_modes(model, tokenizer, prompt):
     assert close <= 12 and len(gen.gen_ids) > close + 1, "an endless thought is closed and an answer follows"
     off = generate(model, prompt, 10, temperature=0.0, think_mode="off")
     assert tokenizer.THINK_ID not in off.gen_ids
-    on = generate(model, prompt, 10, think_mode="on")
+    on = generate(model, prompt, 10, temperature=0.0, think_mode="on")
     assert on.gen_ids[0] == tokenizer.THINK_ID and on.gen_ids.count(tokenizer.THINK_ID) >= 1
     assert answer
 
@@ -75,12 +89,19 @@ def test_breadth_returns_the_whole_winning_reply(model, tokenizer, prompt):
     assert gen.gen_ids == reply[:-1] == streamed and gen.ended_naturally
 
 
-def test_scores_cover_exactly_the_response(model, tokenizer, prompt):
+def test_scores_cover_exactly_the_response(tokenizer, prompt):
+    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=3, default_loops=4)
     reply = _reply(tokenizer, "", "It is 2.")
     ids = torch.tensor([[*prompt, *reply, 0, 0, 0]])
+    past = torch.tensor([tokenizer.encode_history([{"role": "user", "content": "My name is Minh."}])])
+    state = model.encode_memory(past)
     score = score_responses(model.eval(), ids, torch.tensor([len(prompt)]))
+    score_mem = score_responses(model.eval(), ids, torch.tensor([len(prompt)]), mem_state=state)
     assert int(score.mask.sum()) == len(reply)
     assert score.sum_logprob.item() == pytest.approx((score.token_logprob * score.mask).sum().item())
+    assert score.alive_weights is not None and score.alive_weights.shape[:2] == (1, 3)
+    assert score.diff_loss is not None
+    assert not torch.allclose(score.token_logprob, score_mem.token_logprob)
 
 
 # ---------------------------------------------------------------------- chat session

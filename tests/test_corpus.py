@@ -1,4 +1,4 @@
-"""Tokenizer, generated tasks, dataset extractors, packing and loaders."""
+"""Tokenizer, planning tasks, SOMA v6 reasoning extractors, verifiable RL pool, packing and loaders."""
 
 import sys
 import types
@@ -8,8 +8,10 @@ import pytest
 import torch
 
 from soma.corpus import sources as src
-from soma.corpus.loaders import ChatLoader, PretrainLoader, read_jsonl
-from soma.corpus.prepare import PRETRAIN_TRAIN, SFT_TRAIN, load_tokenizer, prepare_all_datasets
+from soma.corpus.loaders import (
+    ChatLoader, HomeostaticDomainBalancer, PretrainLoader, ReasoningTaskPool, read_jsonl,
+)
+from soma.corpus.prepare import GSM8K_TASKS, PRETRAIN_TRAIN, SFT_TRAIN, load_tokenizer, prepare_all_datasets, write_jsonl
 from soma.corpus.tasks import (
     TRAIN_CATEGORIES, VerifiableTask, generate_recall_dialogue, generate_verifiable_task, verify_reasoning_answer,
 )
@@ -63,10 +65,12 @@ def test_users_cannot_inject_control_tags(any_tokenizer):
 
 
 def test_reference_solutions_verify_and_wrong_ones_do_not(rng):
+    assert "word_math" in TRAIN_CATEGORIES
     for category in TRAIN_CATEGORIES:
         for depth in (2, 4, 7):
             for _ in range(40):
                 task = generate_verifiable_task(rng, category, depth, depth)
+                assert "Plan:" in task.reference_trace
                 assert verify_reasoning_answer(task.reference_reply, task) == (True, 1.0), task
                 assert not verify_reasoning_answer("I do not know.", task)[0]
                 if task.context:
@@ -97,6 +101,7 @@ def test_recall_answers_come_from_the_past(rng):
 
 
 def test_extractors_read_the_published_formats():
+    # Legacy + base extractors
     chat = {"text": "<A>Hello! <end> <B>Hi! <end> <A>How are you? <end> <B>I'm fine. <end> <A>Good. <end>"}
     assert [m["content"] for m in src.tiny_chat_messages(chat)] == ["Hello!", "Hi!", "How are you?", "I'm fine."]
     dialogue = {"text": '**Child**: "Paint!"\\n\\n**Mom**: *smiles* Yes, "red" paint.'}
@@ -109,32 +114,151 @@ def test_extractors_read_the_published_formats():
     assert gsm[1]["content"] == "<THINK>He has 2+3=5.</THINK>The answer is 5."
     assert src.is_robotic([{"role": "assistant", "content": "Hello! How can I help you today?"}])
 
+    # New SOMA v6 reasoning extractors
+    smol_think = {
+        "messages": [
+            {"role": "user", "content": "I am stressed about my test."},
+            {"role": "assistant", "content": "<think>Old thought to strip.</think>Take a deep breath, what subject is it?"},
+            {"role": "user", "content": "It is algebra."},
+            {"role": "assistant", "content": "<think>Offer a calm study plan.</think>Let us review one rule at a time."},
+        ]
+    }
+    st = src.smoltalk_think_messages(smol_think)
+    assert st is not None and len(st) == 4
+    assert "<think>" not in st[1]["content"] and "<THINK>" not in st[1]["content"]
+    assert st[3]["content"] == "<THINK>Offer a calm study plan.</THINK>Let us review one rule at a time."
+
+    sqa_row = {
+        "image": None, "question": "Which tense?", "choices": ["past", "future"], "answer": 1,
+        "hint": "", "lecture": "Will marks future.", "solution": "Uses will -> future tense.",
+    }
+    assert "Concept: Will marks future." in src.scienceqa_text(sqa_row)
+    assert src.scienceqa_text({**sqa_row, "image": {"bytes": b"123"}}) is None
+    sqa_m = src.scienceqa_messages(sqa_row)
+    assert "<THINK>" in sqa_m[1]["content"] and sqa_m[1]["content"].endswith("The answer is future.")
+
+    ecqa_row = {
+        "q_text": "Where do fish live?", "q_op1": "water", "q_op2": "desert", "q_ans": "water",
+        "taskA_pos": "Fish breathe in water.", "taskA_neg": "Deserts have no water.",
+    }
+    ec = src.ecqa_messages(ecqa_row)
+    assert "<THINK>" in ec[1]["content"] and ec[1]["content"].endswith("The answer is water.")
+
+    strat = src.strategyqa_messages({"question": "Can fish fly?", "facts": "Fish lack wings.", "answer": False})
+    assert strat[1]["content"].endswith("</THINK>No.")
+
+    mm = src.metamath_messages({
+        "type": "GSM_Rephrased", "query": "2+3?", "response": "Add 2 and 3 to get 5.\nThe answer is: 5"
+    })
+    assert mm[1]["content"] == "<THINK>Add 2 and 3 to get 5.</THINK>The answer is 5."
+    assert src.metamath_messages({"type": "MATH_AnsAug", "query": "x", "response": "y"}) is None
+
+    om = src.openmath2_messages({
+        "problem_source": "augmented_gsm8k", "problem": "Compute $2 \\times 3$.",
+        "generated_solution": "We compute $2 \\times 3 = 6$.", "expected_answer": "6",
+    })
+    assert om is not None and "2 * 3 = 6" in om[1]["content"] and om[1]["content"].endswith("The answer is 6.")
+    assert src.openmath2_messages({
+        "problem_source": "augmented_math", "problem": "x", "generated_solution": "y", "expected_answer": "6"
+    }) is None
+
+    sv = src.svamp_messages({"Body": "Al has 5 pears.", "Question": "Buys 3 more?", "Equation": "(5 + 3)", "Answer": "8"})
+    assert sv[1]["content"].endswith("The answer is 8.")
+
+    so = src.slimorca_messages({
+        "conversations": [
+            {"from": "system", "value": "You are an AI assistant."},
+            {"from": "human", "value": "Explain gravity briefly."},
+            {"from": "gpt", "value": "Gravity pulls objects with mass toward each other."},
+        ]
+    })
+    assert so == [
+        {"role": "user", "content": "Explain gravity briefly."},
+        {"role": "assistant", "content": "Gravity pulls objects with mass toward each other."},
+    ]
+
 
 # ---------------------------------------------------------------------- packing with a fake hub
 
 def _fake_hub(monkeypatch, broken=()):
-    """Serve rows in the documented schema of every registered dataset."""
+    """Serve rows in the live-verified schema of every registered SOMA v6 dataset."""
     story = "Tom and Lily went to the park. They saw a big red kite and laughed. "
     rows = {
         "noanabeshima/TinyStoriesV2": {"text": story * 3},
         "roneneldan/TinyStories": {"text": story * 3},
         "styfeng/TinyDialogues": {"text": "**Child**: Look, a dog!\\n\\n**Mom**: Yes, it is a big dog."},
-        "raincandy-u/TinyChat": {"text": "<A>Do you have a pet? <end> <B>Yes, I have a cat. <end>"},
         "allenai/soda": {
-            "narrative": "Al helps Bo.", "dialogue": ["I lost my keys.", "Let me help you look."] * 2,
+            "narrative": "Al helps Bo find keys.", "tail": "to feel relieved",
+            "dialogue": ["I lost my keys.", "Let me help you look."] * 2,
             "speakers": ["Bo", "Al"] * 2,
         },
         "HuggingFaceTB/smollm-corpus": {"text": "The water cycle describes how water moves on Earth. " * 12},
         "HuggingFaceFW/fineweb-edu": {"text": "Plants turn light into food. " * 12},
-        "HuggingFaceH4/no_robots": {"messages": [{"role": "user", "content": "Name a fruit."}, {"role": "assistant", "content": "An apple is a fruit."}]},
-        "openai/gsm8k": {"question": "Tom has 2 and gets 3.", "answer": "2+3=<<2+3=5>>5\n#### 5"},
+        "HuggingFaceTB/finemath": {"text": "To add fractions with the same denominator, add the numerators and keep the denominator. " * 4},
+        "derek-thomas/ScienceQA": {
+            "image": None, "question": "Which change is physical?", "choices": ["melting ice", "burning wood"],
+            "answer": 0, "hint": "", "lecture": "Melting changes state but not matter.",
+            "solution": "Ice melting stays water, so it is a physical change.",
+        },
+        "meta-math/MetaMathQA": {
+            "type": "GSM_Rephrased", "query": "Sara has 4 apples and buys 5 more. How many?",
+            "response": "She starts with 4 and adds 5, so 4 + 5 = 9.\nThe answer is: 9",
+        },
+        "HuggingFaceTB/smoltalk2": {
+            "SFT": {
+                "messages": [
+                    {"role": "user", "content": "Can you give me a quick study tip?"},
+                    {"role": "assistant", "content": "<think>Give one practical, concise tip.</think>Practice active recall by testing yourself without notes."},
+                ]
+            },
+            "Preference": {
+                "chosen": [
+                    {"role": "user", "content": "Explain photosynthesis."},
+                    {"role": "assistant", "content": "<think>Keep it clear.</think>Plants convert sunlight, water, and CO2 into glucose and oxygen."},
+                ],
+                "rejected": [
+                    {"role": "user", "content": "Explain photosynthesis."},
+                    {"role": "assistant", "content": "<think>Say nothing useful.</think>It is a plant thing."},
+                ],
+            },
+        },
+        "HuggingFaceTB/smol-smoltalk": {
+            "messages": [
+                {"role": "user", "content": "Why is the sky blue?"},
+                {"role": "assistant", "content": "Sunlight scatters in the atmosphere, and blue light scatters more than red."},
+            ]
+        },
+        "tasksource/ecqa": {
+            "q_text": "What keeps rain off your head?", "q_op1": "umbrella", "q_op2": "shoe",
+            "q_ans": "umbrella", "taskA_pos": "An umbrella shields you from rain.", "taskA_neg": "A shoe goes on your foot.",
+        },
+        "ChilleD/StrategyQA": {
+            "question": "Does water boil at a lower temperature on Mount Everest than at sea level?",
+            "facts": "Air pressure is much lower on Mount Everest, which lowers the boiling point of water.",
+            "answer": True,
+        },
+        "Open-Orca/SlimOrca-Dedup": {
+            "conversations": [
+                {"from": "system", "value": "You are an AI assistant."},
+                {"from": "human", "value": "What is the opposite of hot?"},
+                {"from": "gpt", "value": "The opposite of hot is cold."},
+            ]
+        },
+        "openai/gsm8k": {"question": "Tom has 2 apples and gets 3 more.", "answer": "2+3=<<2+3=5>>5\n#### 5"},
+        "nvidia/OpenMathInstruct-2": {
+            "problem_source": "augmented_gsm8k", "problem": "Emma has 12 candies and eats 4. How many remain?",
+            "generated_solution": "Subtract 4 from 12: 12 - 4 = 8.", "expected_answer": "8",
+        },
         "microsoft/orca-math-word-problems-200k": {"question": "What is 4 + 4?", "answer": "We add 4 and 4. The sum is 8."},
+        "ChilleD/SVAMP": {
+            "Body": "A box holds 6 pencils and 2 erasers.", "Question": "How many pencils are in 3 boxes?",
+            "Equation": "(6 * 3)", "Answer": "18",
+        },
         "HuggingFaceH4/ultrafeedback_binarized": {
-            "chosen": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hey, nice to see you."}],
+            "chosen": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hey, nice to see you! What is on your mind?"}],
             "rejected": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "No."}],
         },
     }
-    rows["Trelis/oasst2_top1_chat_format_en"] = rows["HuggingFaceH4/no_robots"]
 
     class Stream:
         def __init__(self, row, n):
@@ -149,33 +273,43 @@ def _fake_hub(monkeypatch, broken=()):
     def load_dataset(repo, config=None, split=None, data_files=None, streaming=False):
         if repo in broken:
             raise ConnectionError("offline")
-        return Stream(rows[repo], 300 if "TinyChat" in repo else 6_000)
+        row = rows[repo][config] if repo == "HuggingFaceTB/smoltalk2" else rows[repo]
+        n = 80 if repo == "derek-thomas/ScienceQA" else 4_000
+        return Stream(row, n)
 
     monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=load_dataset))
 
 
 def test_preparation_hits_token_shares_and_reports_exhaustion(tmp_path, monkeypatch, capsys):
     _fake_hub(monkeypatch)
-    manifest = prepare_all_datasets(tmp_path, 400, pretrain_tokens=400_000, max_sft_convs=600, max_dpo_pairs=20, max_seq_len=160)
+    manifest = prepare_all_datasets(
+        tmp_path, 400, pretrain_tokens=300_000, max_sft_convs=600, max_dpo_pairs=20, max_seq_len=256
+    )
     shares = manifest["pretrain"]["token_shares"]
-    assert shares["tinystories"] == pytest.approx(0.33, abs=0.08) and shares["synthetic"] == pytest.approx(0.05, abs=0.05)
-    assert shares["soda"] == pytest.approx(0.14, abs=0.05)
-    assert "tinychat is exhausted" in capsys.readouterr().out
+    assert shares["tinystories"] == pytest.approx(0.17, abs=0.06)
+    assert shares["finemath"] == pytest.approx(0.13, abs=0.05)
+    assert shares["synthetic"] == pytest.approx(0.08, abs=0.05)
+    assert "scienceqa-text is exhausted" in capsys.readouterr().out
     assert manifest["pretrain"]["val_tokens"] > 0 and manifest["dpo_pairs"] == 20
+    # Verifiable RL pool combines GSM8K + OpenMathInstruct-2 + SVAMP + StrategyQA (both numeric & logic)
+    assert set(manifest["verifiable_tasks"]) == {"gsm8k", "openmath2_gsm", "svamp", "strategyqa"}
+    pool = ReasoningTaskPool(tmp_path / GSM8K_TASKS)
+    assert {t.category for t in pool.gsm8k} == {"gsm8k", "logic"}
     tok = load_tokenizer(tmp_path)
     tokens = np.fromfile(tmp_path / PRETRAIN_TRAIN, dtype=np.uint16)
     assert tokens.max() < tok.vocab_size and tokens[0] == tok.BOS_ID
-    assert {r["source"] for r in read_jsonl(tmp_path / SFT_TRAIN)} >= {"soda", "no_robots", "gsm8k", "orca-math"}
+    sft_sources = {r["source"] for r in read_jsonl(tmp_path / SFT_TRAIN)}
+    assert sft_sources >= {"smoltalk2-think", "smol-smoltalk", "soda-social", "ecqa", "strategyqa", "metamath-gsm", "openmath2-gsm", "svamp"}
 
 
 def test_a_missing_source_is_loud(tmp_path, monkeypatch, capsys):
     _fake_hub(monkeypatch, broken={"allenai/soda", "noanabeshima/TinyStoriesV2"})
     with pytest.raises(RuntimeError, match="soda"):
-        prepare_all_datasets(tmp_path, 400, 100_000, 100, 5)
+        prepare_all_datasets(tmp_path, 400, 100_000, 100, 5, max_seq_len=256)
     output = capsys.readouterr().out
     assert "[FAILED] soda" in output and "roneneldan/TinyStories" in output, "a fallback is used and shown"
     assert not (tmp_path / PRETRAIN_TRAIN).exists()
-    manifest = prepare_all_datasets(tmp_path, 400, 100_000, 100, 5, allow_missing=True)
+    manifest = prepare_all_datasets(tmp_path, 400, 100_000, 100, 5, max_seq_len=256, allow_missing=True)
     assert "soda" not in manifest["pretrain"]["token_shares"]
 
 
@@ -208,6 +342,68 @@ def test_chat_batches(data_dir, tokenizer, rng):
     loader = ChatLoader(records, tokenizer, 160, recall_mix=0.5)
     plain = loader.next_batch(6, torch.device("cpu"), rng)
     assert plain.context is None and plain.inputs.shape == plain.targets.shape
+    assert plain.domains is not None and len(plain.domains) == 6
     memory = loader.next_batch(6, torch.device("cpu"), rng, with_context=True)
     assert memory.context.shape[0] == 6 and (memory.context[:, 0] == tokenizer.BOS_ID).all()
     assert (memory.inputs[:, 0] == tokenizer.BOS_ID).all()
+
+
+def test_homeostatic_balancer_prevents_size_dominance_and_lifts_high_loss_domains():
+    bal = HomeostaticDomainBalancer({"math": 20_000, "dialogue": 4_000, "svamp": 700}, alpha=0.30)
+    # 28.6x raw size disparity must be compressed to < 3.5x by temperature stratification
+    assert bal.base_probs["math"] / bal.base_probs["svamp"] < 3.5
+    before_math = bal.probs["math"]
+    before_dlg = bal.probs["dialogue"]
+    for _ in range(40):
+        bal.observe_loss("math", 0.8)
+        bal.observe_loss("dialogue", 3.2)
+        bal.observe_loss("svamp", 2.8)
+    assert bal.probs["dialogue"] > before_dlg
+    assert bal.probs["math"] < before_math
+    assert bal.probs["math"] >= 0.08, "anti-forgetting floor must protect mastered domains"
+
+
+def test_homeostatic_rl_curriculum_peaks_at_zpd_and_throttles_mastered(tmp_path):
+    records = (
+        [{"source": "openmath2_gsm", "category": "gsm8k", "question": f"q{i}", "answer": "5"} for i in range(200)]
+        + [{"source": "strategyqa", "category": "logic", "question": f"l{i}", "answer": "Yes"} for i in range(20)]
+        + [{"source": "svamp", "category": "gsm8k", "question": f"s{i}", "answer": "3"} for i in range(10)]
+    )
+    path = tmp_path / "tasks.jsonl"
+    write_jsonl(path, records)
+    pool = ReasoningTaskPool(path)
+    p0 = dict(pool.curriculum.probs)
+    # 20x size disparity (200 vs 10) must not let openmath2_gsm crush svamp
+    assert p0["ext:openmath2_gsm"] / p0["ext:svamp"] < 3.0
+
+    for _ in range(50):
+        pool.observe("ext:openmath2_gsm", 1.0)  # mastered -> throttle down to maintenance
+        pool.observe("ext:strategyqa", 0.5)     # ZPD peak -> high GRPO variance
+        pool.observe("ext:svamp", 0.1)          # weak -> pull up
+    p1 = pool.curriculum.probs
+    assert p1["ext:openmath2_gsm"] < p0["ext:openmath2_gsm"] * 0.6
+    assert p1["ext:strategyqa"] > p0["ext:strategyqa"]
+    assert p1["ext:svamp"] > p0["ext:svamp"]
+    assert p1["ext:openmath2_gsm"] >= 0.02
+
+
+def test_chat_loader_updates_balancer_from_logits(tokenizer, rng):
+    records = [
+        {"source": "smol-smoltalk", "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there!"}]}
+        for _ in range(10)
+    ] + [
+        {"source": "gsm8k", "messages": [{"role": "user", "content": "1+1?"}, {"role": "assistant", "content": "<THINK>1+1=2</THINK>The answer is 2."}]}
+        for _ in range(10)
+    ]
+    loader = ChatLoader(records, tokenizer, max_seq_len=128, task_mix=0.0)
+    v = tokenizer.vocab_size
+    for _ in range(25):
+        batch = loader.next_batch(8, torch.device("cpu"), rng)
+        logits = torch.zeros(batch.inputs.shape[0], batch.inputs.shape[1], v)
+        # Give dialogue near-zero loss and math high loss
+        for i, dom in enumerate(batch.domains):
+            if dom == "dialogue":
+                tgt = batch.targets[i].clamp(min=0)
+                logits[i, torch.arange(batch.inputs.shape[1]), tgt] = 10.0
+        loader.observe_batch_output(batch, logits)
+    assert loader.balancer.probs["math"] > loader.balancer.probs["dialogue"] + 0.15

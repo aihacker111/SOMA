@@ -1,4 +1,4 @@
-"""The recurrent cortex: parameter budget, causality, document isolation, losses and gradient checkpointing."""
+"""SOMA v6 recurrent associative cortex: budget, causality, isolation, exact KV-cache, epigenetics and checkpointing."""
 
 import copy
 from collections import deque
@@ -11,7 +11,7 @@ import yaml
 from conftest import ROOT, awake_organism, random_ids, tiny_config
 
 from soma.core import SOMAConfig, SOMAOrganism, load_checkpoint, save_checkpoint
-from soma.core.cortex import RelationalAttention
+from soma.core.cortex import HybridDAMFFN, RelationalAttention, _daughter_niche_dam
 from soma.core.graph import build_cortical_graph
 from soma.core.losses import differentiation_loss
 from soma.core.morphogenesis import bud_cell
@@ -20,23 +20,28 @@ from soma.evaluation import TransformerBaseline
 
 
 def shipped_config() -> dict:
-    return yaml.safe_load((ROOT / "configs/soma_v5_5m.yaml").read_text())["model"]
+    return yaml.safe_load((ROOT / "configs/soma_v6_5m.yaml").read_text())["model"]
 
 
 def test_shipped_config_has_the_documented_size():
     model = SOMAOrganism(SOMAConfig.from_dict(shipped_config()))
-    assert model.count_parameters() == 4_457_559
-    assert model.projected_parameters_at(4) == 4_853_190
+    assert model.count_parameters() == 4_658_673
+    assert model.projected_parameters_at(4) == 4_978_281
     while model.num_cells < 4:
         bud_cell(model)
     parts = model.parameter_breakdown()
-    assert model.count_parameters() == 4_853_190 == sum(list(parts.values())[:6])
+    part_keys = (
+        "language_adapter", "motor_readout", "sensory_memory", "associative_cortex",
+        "cortical_engine", "differentiated_cells",
+    )
+    assert model.count_parameters() == 4_978_281 == sum(parts[k] for k in part_keys)
+    assert model.count_parameters() <= model.cfg.param_cap
     reference = TransformerBaseline.matching(model.cfg, model.count_parameters())
     assert abs(reference.count_parameters() / model.count_parameters() - 1) < 0.01
 
 
 def test_config_mistakes_are_errors():
-    with pytest.raises(ValueError, match="v4.5"):
+    with pytest.raises(ValueError, match="v4/v5"):
         SOMAConfig.from_dict({"emb_dim": 128})
     with pytest.raises(ValueError, match="param_cap"):
         SOMAOrganism(SOMAConfig.from_dict({**shipped_config(), "vocab_size": 8192}))
@@ -69,7 +74,7 @@ def test_no_token_sees_the_future(cells, tol):
     x = random_ids(2, 40)
     changed = x.clone()
     changed[:, 23:] = random_ids(2, 17)
-    state = model.encode_memory(random_ids(2, 15))
+    state = model.encode_memory(random_ids(2, 20))
     a, b = (model(ids, mem_state=state).logits[:, :23] for ids in (x, changed))
     assert torch.allclose(a, b, atol=1e-4)
 
@@ -96,6 +101,65 @@ def test_padding_changes_nothing():
     assert a.fp_residual == pytest.approx(b.fp_residual, abs=1e-4)
 
 
+@torch.no_grad()
+@pytest.mark.parametrize("cells", [1, 4])
+@pytest.mark.parametrize("with_mem", [False, True])
+def test_exact_incremental_cache_matches_full_forward(cells, with_mem):
+    """Per-loop SOMACache (DeltaNet + FoX + KV Episodic LSR2) must match full forward across chunk boundaries."""
+    model = awake_organism(init_cells=cells, default_loops=4, branch_loops=2)
+    x = random_ids(2, 32)  # 4 full episodic chunks of size 8 (prefill=13 cuts across chunk boundary)
+    mem_state = model.encode_memory(random_ids(2, 20)) if with_mem else None
+
+    full = model(x, loops=4, mem_state=mem_state)
+
+    # Prefill first 13 tokens (1.625 episodic chunks), then decode 19 tokens one-by-one using SOMACache
+    prefill = model(x[:, :13], loops=4, mem_state=mem_state, use_cache=True)
+    assert prefill.cache is not None and prefill.cache.seq_pos == 13
+    chunks = [prefill.logits]
+    cache = prefill.cache
+    last_out = prefill
+    for t in range(13, x.shape[1]):
+        last_out = model(x[:, t : t + 1], loops=4, cache=cache, use_cache=True)
+        cache = last_out.cache
+        chunks.append(last_out.logits)
+    cached_logits = torch.cat(chunks, dim=1)
+    assert torch.allclose(cached_logits, full.logits, atol=1e-4), (
+        f"max diff={(cached_logits - full.logits).abs().max().item():.2e}"
+    )
+    assert torch.allclose(last_out.mem_state.fast_weights, full.mem_state.fast_weights, atol=1e-4)
+    assert torch.equal(last_out.mem_state.ep_valid, full.mem_state.ep_valid)
+    v = full.mem_state.ep_valid
+    assert torch.allclose(last_out.mem_state.ep_keys[v], full.mem_state.ep_keys[v], atol=1e-4)
+    assert torch.allclose(last_out.mem_state.ep_vals[v], full.mem_state.ep_vals[v], atol=1e-4)
+
+
+@torch.no_grad()
+def test_epigenetic_temperature_and_episodic_genes_differentiate_cells():
+    """Epigenetic genes [3]=dam_temp_shift and [4]=ep_gain must modulate only the mutated cell."""
+    model = awake_organism(init_cells=3, default_loops=4, branch_loops=2)
+    model.engine.perc_up.weight.zero_()  # isolate cell streams from reaction-diffusion
+    x = random_ids(2, 24)
+    mem_state = model.encode_memory(random_ids(2, 20))
+
+    mother_before = model(x, mem_state=mem_state, forced_cell=0).logits
+    d1_before = model(x, mem_state=mem_state, forced_cell=1).logits
+
+    # Mutate Daughter 1's DAM temperature shift (memorization vs generalization)
+    model.epigenetic_genes[1, 3].add_(1.5)
+    mother_after_temp = model(x, mem_state=mem_state, forced_cell=0).logits
+    d1_after_temp = model(x, mem_state=mem_state, forced_cell=1).logits
+    assert torch.allclose(mother_before, mother_after_temp, atol=1e-5)
+    assert not torch.allclose(d1_before, d1_after_temp, atol=1e-3)
+
+    # Mutate Daughter 1's episodic recall gain
+    d1_mid = d1_after_temp
+    model.epigenetic_genes[1, 4].add_(1.5)
+    mother_after_ep = model(x, mem_state=mem_state, forced_cell=0).logits
+    d1_after_ep = model(x, mem_state=mem_state, forced_cell=1).logits
+    assert torch.allclose(mother_before, mother_after_ep, atol=1e-5)
+    assert not torch.allclose(d1_mid, d1_after_ep, atol=1e-3)
+
+
 def test_relational_branch_can_focus_on_one_match():
     """Regression: unit-length queries and keys kept this attention within 1.4x of uniform."""
     branch = RelationalAttention(d_model=32, rel_heads=1, head_dim=32)
@@ -106,13 +170,12 @@ def test_relational_branch_can_focus_on_one_match():
         branch.role_proj.weight.copy_(torch.eye(32))
         branch.gate.fill_(100.0)
         h = F.one_hot(torch.arange(24) % 24, 32).float()[None] * 5.0
-        h[:, -1] = h[:, 6]  # the last token repeats token 6
+        h[:, -1] = h[:, 6]
         cos, sin = build_rope_cache(24, 32, h.device, h.dtype, base=1e9)
-        cos, sin = torch.ones_like(cos), torch.zeros_like(sin)  # no rotation: isolate content matching
+        cos, sin = torch.ones_like(cos), torch.zeros_like(sin)
         position = torch.eye(24, 32)
-        roles = (cos, sin)
         branch.role_proj.forward = lambda _: position[None]
-        out = branch(h, *roles, None)[0, -1]
+        out = branch(h, cos, sin, None)[0, -1]
     assert out[6] + out[23] > 0.9, out
 
 
@@ -120,10 +183,65 @@ def test_relational_branch_can_focus_on_one_match():
 def test_all_components_can_be_switched_off():
     x = random_ids(2, 20)
     full = SOMAOrganism(tiny_config()).count_parameters()
-    for switch in ("use_fast_weights", "use_slots", "use_relational", "use_ctm"):
-        model = awake_organism(init_cells=2, **{switch: False})
-        assert model.count_parameters() < full + 2 * full
-        assert torch.isfinite(model(x, target_ids=x).lm_loss), switch
+    for overrides in (
+        {"n_columns": 1, "thalamus_dim": 0, "tract_rank": 0, "ffn_tract_rank": 0},
+        {"tract_rank": 0, "ffn_tract_rank": 0},
+        {"use_fast_weights": False},
+        {"use_mem_conv": False},
+        {"use_episodic": False},
+        {"use_slots": True},
+        {"branch_loops": 0},
+        {"core_arch": "all_fox"},
+        {"core_arch": "all_selective"},
+        {"core_arch": "all_standard"},
+        {"ffn_type": "swiglu", "dam_mode": "lse"},
+        {"ffn_type": "sandwich", "dam_mode": "lse"},
+        {"ffn_type": "hetero_dam", "dam_mode": "lsr"},
+        {"ffn_type": "mh_gdam", "dam_mode": "hybrid"},
+    ):
+        model = awake_organism(init_cells=2, **overrides)
+        assert model.count_parameters() < full * 3
+        assert torch.isfinite(model(x, target_ids=x).lm_loss), overrides
+
+
+def test_hybrid_dam_matches_exact_energy_gradient():
+    dam = HybridDAMFFN(64, n_memories=128, mode="hybrid")
+    u = torch.randn(2, 8, 64, requires_grad=True)
+    out_ana, energy = dam(u, return_energy=True)
+    (auto_g,) = torch.autograd.grad(energy.sum(), u)
+    expected = -F.softplus(dam.raw_eta) * auto_g
+    assert torch.allclose(out_ana, expected, atol=1e-5)
+
+
+@torch.no_grad()
+def test_daughter_niche_dam_is_scale_invariant_and_energy_symmetric():
+    h_d = F.normalize(torch.randn(2, 12, 32), dim=-1) * (32 ** 0.5)
+    gate = torch.full((2, 32), 0.3)
+    raw_beta = torch.zeros(2, 2)
+    gain = torch.ones(2, 1, 1)
+    # 3D dense niche
+    xi = torch.randn(2, 24, 32) / (32 ** 0.5)
+    assert torch.allclose(
+        _daughter_niche_dam(h_d, xi, gate, raw_beta, gain, "hybrid"),
+        _daughter_niche_dam(h_d, xi * 16.0, gate, raw_beta, gain, "hybrid"),
+        atol=1e-5,
+    )
+    # 4D columnar niche (4 columns x 8 neurons)
+    xi_col = torch.randn(2, 4, 12, 8) / (8 ** 0.5)
+    assert torch.allclose(
+        _daughter_niche_dam(h_d, xi_col, gate, raw_beta, gain, "hybrid"),
+        _daughter_niche_dam(h_d, xi_col * 16.0, gate, raw_beta, gain, "hybrid"),
+        atol=1e-5,
+    )
+
+    # Exact mother clone must receive identical shared DAM energy as Mother (no structural offset)
+    model = SOMAOrganism(tiny_config(ffn_type="sandwich_mh", core_layers=3, dam_mode="hybrid")).eval()
+    bud_cell(model, parent=0, mutation_std=0.0)
+    x = random_ids(2, 16)
+    percept = model.perceive(x)
+    h = model.loop_norm(model._cell_inputs(percept.stream))
+    _, e, _ = model.core_layers[1](h, percept.cos, percept.sin, None, return_energy=True)
+    assert e is not None and torch.allclose(e[:, 0], e[:, 1], atol=1e-6)
 
 
 def test_gradient_checkpointing_is_exact():
@@ -152,13 +270,32 @@ def test_checkpointing_works_under_autocast(cache):
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 
 
-def test_every_parameter_is_trained():
-    model = awake_organism(init_cells=3).train()
+@pytest.mark.parametrize(
+    "overrides,check_all_5_genes",
+    [
+        ({"core_arch": "hybrid", "ffn_type": "sandwich_mh", "dam_mode": "hybrid"}, True),
+        ({"n_columns": 1, "thalamus_dim": 0, "tract_rank": 0, "ffn_tract_rank": 0}, True),
+        ({"core_arch": "hybrid", "ffn_type": "swiglu", "dam_mode": "lse"}, False),
+        (
+            {
+                "core_arch": "all_fox", "ffn_type": "hybrid_dam", "dam_mode": "hybrid",
+                "ouro_weight": 0.25, "eq_loss_weight": 0.1, "exit_ent_weight": 0.02,
+                "use_slots": True, "use_step_emb": True,
+            },
+            True,
+        ),
+    ],
+)
+def test_every_parameter_is_trained(overrides, check_all_5_genes):
+    model = awake_organism(init_cells=3, **overrides).train()
     x = random_ids(4, 40)
     out = model(x, target_ids=x, mem_state=model.encode_memory(random_ids(4, 20)))
     (out.lm_loss + out.eq_loss + out.diff_loss + out.exit_ent_loss).backward()
     silent = [n for n, p in model.named_parameters() if p.grad is None or not p.grad.abs().sum() > 0]
     assert silent == []
+    if check_all_5_genes:
+        for col in range(5):
+            assert model.epigenetic_genes.grad[:, col].abs().sum() > 0, f"gene column {col} dead"
 
 
 def test_differentiation_loss_punishes_collapse():

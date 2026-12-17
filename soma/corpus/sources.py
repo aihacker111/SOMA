@@ -1,7 +1,9 @@
-"""Registry of training sources: where each one lives, how to read it, and how much of it to use.
+"""Registry of SOMA v6 Reasoning-First training sources: pretraining, conversational/QA/math reasoning & preferences.
 
-Pretraining weights move linearly from `start` to `end` while the corpus is packed, so the stream goes from
-child-level language towards broader text. Weights are shares of *tokens*, not of documents.
+Every dataset registered here is public, Parquet/JSONL-native (no deprecated HF dataset scripts), open-licensed,
+and normalized into one consistent planning/reasoning format suited for <= 5M models (`max_seq_len = 1024`).
+
+Pretraining weights move linearly from `start` to `end` while the corpus is packed. Weights are shares of *tokens*.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from .tokenizer import SingleDigitBPETokenizer
 Row = Mapping[str, Any]
 Messages = List[Dict[str, str]]
 
-_PROBE_ROWS = 64
+_PROBE_ROWS = 256
 _ROBOTIC_PATTERNS = (
     "how can i help you today",
     "how can i assist you today",
@@ -28,6 +30,8 @@ _ROBOTIC_PATTERNS = (
     "i am an ai assistant",
     "i'm an ai assistant",
 )
+_THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", flags=re.DOTALL | re.IGNORECASE)
+_CLEAN_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 
 @dataclass(frozen=True)
@@ -37,15 +41,26 @@ class HubDataset:
     split: str = "train"
     data_files: Optional[str] = None
     skip_rows: int = 0
+    no_decode_columns: Tuple[str, ...] = ()
 
     def stream(self) -> Iterator[Row]:
         from datasets import load_dataset
 
         ds = load_dataset(self.repo, self.config, split=self.split, data_files=self.data_files, streaming=True)
+        if self.no_decode_columns and hasattr(ds, "cast_column"):
+            try:
+                from datasets import Image
+
+                for col in self.no_decode_columns:
+                    ds = ds.cast_column(col, Image(decode=False))
+            except Exception:
+                pass
         return iter(ds.skip(self.skip_rows) if self.skip_rows else ds)
 
     def __str__(self) -> str:
-        return self.repo + (f" [{self.config or self.data_files}]" if self.config or self.data_files else "")
+        tag = self.config or self.data_files
+        extra = f" [{tag}:{self.split}]" if tag else (f" [{self.split}]" if self.split != "train" else "")
+        return f"{self.repo}{extra}"
 
 
 @dataclass(frozen=True)
@@ -62,11 +77,61 @@ def clean_text(text: Any) -> str:
     return re.sub(r"[ \t]+", " ", str(text or "").replace("\r\n", "\n")).strip()
 
 
+def normalize_math_text(text: Any) -> str:
+    """Turn lightweight LaTeX math into crisp plain arithmetic for the 3K Single-Digit BPE tokenizer."""
+    s = clean_text(text)
+    s = re.sub(r"<<.*?>>", "", s)
+    s = re.sub(r"\\boxed\{([^{}]+)\}", r"\1", s)
+    s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\text\{([^{}]+)\}", r"\1", s)
+    for latex, plain in (
+        (r"\times", "*"), (r"\cdot", "*"), (r"\div", "/"), (r"\approx", "~"),
+        (r"\leq", "<="), (r"\geq", ">="), (r"\neq", "!="), (r"\%", "%"), (r"\$", "$"),
+    ):
+        s = s.replace(latex, plain)
+    s = re.sub(r"\\[\[\]()]", " ", s)
+    s = s.replace("$$", "")
+    # Strip LaTeX inline `$...$` delimiters while keeping natural currency amounts like "$25"
+    s = re.sub(r"\$([^$\n]*[=+\-*/^_{}()a-zA-Z][^$\n]*)\$", r"\1", s)
+    return re.sub(r"[ \t]+", " ", s).strip()
+
+
+def is_clean_number(value: Any) -> bool:
+    s = clean_text(value).replace(",", "").lstrip("$")
+    return bool(_CLEAN_NUM_RE.fullmatch(s))
+
+
+def strip_any_think(text: str) -> str:
+    """Remove any `<think>...</think>` or `<THINK>...</THINK>` blocks from earlier conversation turns."""
+    return clean_text(_THINK_BLOCK_RE.sub("", text))
+
+
+def normalize_think_tag(text: str, max_think_chars: int = 950, max_reply_chars: int = 950) -> Optional[str]:
+    """Convert `<think>...</think>reply` into SOMA's `<THINK>...</THINK>reply`, rejecting overly verbose traces."""
+    raw = clean_text(text)
+    match = _THINK_BLOCK_RE.search(raw)
+    if not match:
+        return raw if raw and len(raw) <= max_reply_chars else None
+    thought = clean_text(match.group(1))
+    reply = clean_text(raw[match.end() :])
+    if not thought or not reply or len(thought) > max_think_chars or len(reply) > max_reply_chars:
+        return None
+    return f"<THINK>{thought}</THINK>{reply}"
+
+
 # ---------------------------------------------------------------------- extractors: pretraining text
 
 def plain_text(row: Row) -> Optional[str]:
     text = clean_text(row.get("text"))
     return text if len(text) >= 40 else None
+
+
+def finemath_text(row: Row) -> Optional[str]:
+    """Educational math text from FineMath, skipping heavy raw-LaTeX or overly long articles."""
+    text = clean_text(row.get("text"))
+    if len(text) < 80 or len(text) > 4500 or text.count("\\") > 35:
+        return None
+    return text
 
 
 def tiny_dialogues_text(row: Row) -> Optional[str]:
@@ -94,7 +159,57 @@ def soda_text(row: Row) -> Optional[str]:
     return f"{clean_text(row.get('narrative'))}\n{turns}".strip()
 
 
-# ---------------------------------------------------------------------- extractors: chat messages
+def scienceqa_text(row: Row) -> Optional[str]:
+    """Text-only ScienceQA items formatted as concept lecture + question + logical deduction."""
+    if row.get("image") is not None:
+        return None
+    question = clean_text(row.get("question"))
+    solution = clean_text(row.get("solution"))
+    choices = [clean_text(c) for c in (row.get("choices") or [])]
+    ans_idx = row.get("answer")
+    if not question or not solution or not choices or not isinstance(ans_idx, int) or not 0 <= ans_idx < len(choices):
+        return None
+    lecture = clean_text(row.get("lecture"))
+    hint = clean_text(row.get("hint"))
+    parts = []
+    if lecture and len(lecture) <= 900:
+        parts.append(f"Concept: {lecture}")
+    if hint:
+        parts.append(f"Context: {hint}")
+    parts.append(f"Question: {question}")
+    parts.append("Options: " + "; ".join(choices))
+    parts.append(f"Reasoning: {solution}")
+    parts.append(f"Answer: {choices[ans_idx]}")
+    text = "\n".join(parts)
+    return text if len(text) <= 2200 else None
+
+
+def metamath_text(row: Row) -> Optional[str]:
+    """Grade-school MetaMathQA (GSM variants) formatted as worked step-by-step pretraining text."""
+    if not str(row.get("type") or "").startswith("GSM"):
+        return None
+    query = normalize_math_text(row.get("query"))
+    resp = normalize_math_text(row.get("response"))
+    if not query or not resp or len(resp) > 1100 or "\\" in resp:
+        return None
+    return f"Question: {query}\nPlan & Steps: {resp}"
+
+
+def openmath2_text(row: Row) -> Optional[str]:
+    """OpenMathInstruct-2 GSM word problems formatted cleanly for Stage 1 mathematical pretraining."""
+    if row.get("problem_source") not in ("gsm8k", "augmented_gsm8k"):
+        return None
+    ans = clean_text(row.get("expected_answer"))
+    if not is_clean_number(ans):
+        return None
+    prob = normalize_math_text(row.get("problem"))
+    sol = normalize_math_text(row.get("generated_solution"))
+    if not prob or not sol or len(sol) > 1100 or "\\" in sol:
+        return None
+    return f"Question: {prob}\nPlan & Steps: {sol}\nAnswer: {ans}"
+
+
+# ---------------------------------------------------------------------- extractors: chat & reasoning messages
 
 def _alternate(turns: Sequence[str]) -> Optional[Messages]:
     """User speaks first and the assistant has the last word."""
@@ -124,66 +239,281 @@ def soda_messages(row: Row) -> Optional[Messages]:
     return _alternate(lines) if two_alternate else None
 
 
+def soda_social_messages(row: Row) -> Optional[Messages]:
+    """Upgraded SODA extractor: turns social `narrative`/`relation`/`tail` into Theory-of-Mind `<THINK>` on 50% of chats."""
+    messages = soda_messages(row)
+    if not messages:
+        return None
+    narrative = clean_text(row.get("narrative"))
+    # Deterministic 50% mix: half direct natural dialogue, half explicit social-intent reasoning
+    if narrative and len(narrative) <= 280 and (sum(ord(ch) for ch in narrative) % 2 == 0):
+        tail = clean_text(row.get("tail"))
+        hint = f" Goal: {tail}." if tail and len(tail) <= 90 else ""
+        reply = messages[-1]["content"]
+        messages[-1] = {
+            "role": "assistant",
+            "content": f"<THINK>Plan: understand the social context. {narrative}{hint}</THINK>{reply}",
+        }
+    return messages
+
+
 def chat_messages(row: Row) -> Optional[Messages]:
-    messages = [
+    raw = [
         {"role": str(m.get("role", "")).lower(), "content": clean_text(m.get("content"))}
         for m in row.get("messages") or []
     ]
-    messages = [m for m in messages if m["content"]]
-    if len(messages) < 2 or messages[-1]["role"] != "assistant":
+    # Drop system turns so SOMA sees pure user/assistant dialogue without ungrounded persona boilerplate
+    messages = [m for m in raw if m["role"] in ("user", "assistant") and m["content"]]
+    if len(messages) < 2 or messages[0]["role"] != "user" or messages[-1]["role"] != "assistant":
+        return None
+    # Reject ultra-long single messages that crowd out 1024-token windows
+    if any(len(m["content"]) > 1600 for m in messages):
+        return None
+    return messages
+
+
+def smoltalk_think_messages(row: Row) -> Optional[Messages]:
+    """Extract SmolTalk2 `<think>` multi-turn chats: strip old thoughts, keep concise final `<THINK>` (fits 1024)."""
+    raw = [
+        {"role": str(m.get("role", "")).lower(), "content": clean_text(m.get("content"))}
+        for m in row.get("messages") or []
+    ]
+    pairs: List[Tuple[str, str]] = []
+    i = 0
+    while i + 1 < len(raw):
+        if raw[i]["role"] == "user" and raw[i + 1]["role"] == "assistant":
+            pairs.append((raw[i]["content"], raw[i + 1]["content"]))
+            i += 2
+        else:
+            i += 1
+    if not pairs:
+        return None
+
+    # Try keeping up to 3 recent exchanges whose final turn has a concise `<think>` trace fitting the 5M budget
+    for end in range(min(len(pairs), 4), 0, -1):
+        sub = pairs[max(0, end - 3) : end]
+        final_reply = normalize_think_tag(sub[-1][1], max_think_chars=950, max_reply_chars=900)
+        if final_reply is None or "<THINK>" not in final_reply:
+            continue
+        out: Messages = []
+        for u_txt, a_txt in sub[:-1]:
+            clean_a = strip_any_think(a_txt)
+            if not u_txt or not clean_a or len(u_txt) > 500 or len(clean_a) > 600:
+                out = []
+                break
+            out.append({"role": "user", "content": u_txt})
+            out.append({"role": "assistant", "content": clean_a})
+        if len(sub) > 1 and not out:
+            continue
+        if len(sub[-1][0]) > 600:
+            continue
+        out.append({"role": "user", "content": sub[-1][0]})
+        out.append({"role": "assistant", "content": final_reply})
+        if sum(len(m["content"]) for m in out) <= 2200:
+            return out
+    return None
+
+
+def scienceqa_messages(row: Row) -> Optional[Messages]:
+    """Text-only ScienceQA QA with concise step-by-step deduction inside `<THINK>`."""
+    if row.get("image") is not None:
+        return None
+    question = clean_text(row.get("question"))
+    solution = clean_text(row.get("solution"))
+    choices = [clean_text(c) for c in (row.get("choices") or [])]
+    ans_idx = row.get("answer")
+    if (
+        not question or not solution or len(solution) > 750 or not choices
+        or not isinstance(ans_idx, int) or not 0 <= ans_idx < len(choices)
+    ):
+        return None
+    hint = clean_text(row.get("hint"))
+    user_parts = ([f"Context: {hint}"] if hint else []) + [question, "Options: " + "; ".join(choices)]
+    gold = choices[ans_idx]
+    return [
+        {"role": "user", "content": "\n".join(user_parts)},
+        {"role": "assistant", "content": f"<THINK>Plan: analyze the question and options. {solution}</THINK>The answer is {gold}."},
+    ]
+
+
+def ecqa_messages(row: Row) -> Optional[Messages]:
+    """Explained CommonsenseQA: positive reasoning + brief distractor elimination inside `<THINK>`."""
+    q_text = clean_text(row.get("q_text"))
+    ans = clean_text(row.get("q_ans"))
+    pos = clean_text(row.get("taskA_pos"))
+    options = [clean_text(row.get(f"q_op{i}")) for i in range(1, 6)]
+    options = [o for o in options if o]
+    if not q_text or not ans or not pos or len(options) < 2 or len(pos) > 500:
+        return None
+    neg_lines = [clean_text(line) for line in str(row.get("taskA_neg") or "").splitlines() if clean_text(line)]
+    thought = f"Plan: compare the options using common sense. {pos}"
+    if neg_lines and len(thought) + len(neg_lines[0]) <= 680:
+        thought = f"{thought} {neg_lines[0]}"
+    return [
+        {"role": "user", "content": f"{q_text}\nOptions: " + "; ".join(options)},
+        {"role": "assistant", "content": f"<THINK>{thought}</THINK>The answer is {ans}."},
+    ]
+
+
+def strategyqa_messages(row: Row) -> Optional[Messages]:
+    """StrategyQA multi-hop Yes/No planning questions."""
+    question = clean_text(row.get("question"))
+    facts = clean_text(row.get("facts"))
+    ans = row.get("answer")
+    if not question or not facts or not isinstance(ans, bool) or len(facts) > 850:
+        return None
+    label = "Yes" if ans else "No"
+    return [
+        {"role": "user", "content": f"{question} Answer Yes or No."},
+        {"role": "assistant", "content": f"<THINK>Plan: check the relevant facts step by step. {facts}</THINK>{label}."},
+    ]
+
+
+def slimorca_messages(row: Row) -> Optional[Messages]:
+    """ShareGPT `conversations` from SlimOrca-Dedup, keeping concise non-robotic QA turns."""
+    convs = row.get("conversations") or []
+    messages: Messages = []
+    for item in convs:
+        sender = str(item.get("from", "")).lower()
+        text = clean_text(item.get("value"))
+        if sender == "human" and text:
+            messages.append({"role": "user", "content": text})
+        elif sender == "gpt" and text:
+            messages.append({"role": "assistant", "content": text})
+    if len(messages) < 2 or messages[0]["role"] != "user" or messages[-1]["role"] != "assistant":
+        return None
+    if sum(len(m["content"]) for m in messages) > 1500:
         return None
     return messages
 
 
 def math_messages(row: Row) -> Optional[Messages]:
-    """Worked solutions become a thought followed by a short conclusion."""
-    question, solution = clean_text(row.get("question")), clean_text(row.get("answer"))
-    if not question or not solution or len(solution) > 700:
+    """Worked math solutions (GSM8K / Orca-Math) -> `<THINK>` steps + crisp conclusion."""
+    question = normalize_math_text(row.get("question"))
+    solution = clean_text(row.get("answer"))
+    if not question or not solution or len(solution) > 950:
         return None
     if "####" in solution:  # GSM8K marks the final answer explicitly
         thought, answer = (part.strip() for part in solution.rsplit("####", 1))
-        thought = re.sub(r"<<.*?>>", "", thought)
+        thought = normalize_math_text(thought)
+        answer = answer.strip()
         reply = f"The answer is {answer}."
     else:
-        thought, reply = solution, re.split(r"(?<=[.!?])\s+", solution)[-1]
+        thought = normalize_math_text(solution)
+        if "\\" in thought:
+            return None
+        reply = re.split(r"(?<=[.!?])\s+", thought)[-1]
     return [
         {"role": "user", "content": question},
         {"role": "assistant", "content": f"<THINK>{thought}</THINK>{reply}"},
     ]
 
 
+def metamath_messages(row: Row) -> Optional[Messages]:
+    """MetaMathQA GSM variants (Rephrased, FOBAR backward reasoning, Self-Verification)."""
+    if not str(row.get("type") or "").startswith("GSM"):
+        return None
+    query = normalize_math_text(row.get("query"))
+    resp = normalize_math_text(row.get("response"))
+    if not query or not resp or len(resp) > 950 or "\\" in resp:
+        return None
+    match = re.search(r"The answer is:\s*([^\n]+)$", resp, flags=re.IGNORECASE)
+    if match:
+        ans = match.group(1).strip().rstrip(".")
+        thought = resp[: match.start()].strip()
+        reply = f"The answer is {ans}."
+    else:
+        thought, reply = resp, re.split(r"(?<=[.!?])\s+", resp)[-1]
+    if not thought:
+        return None
+    return [
+        {"role": "user", "content": query},
+        {"role": "assistant", "content": f"<THINK>{thought}</THINK>{reply}"},
+    ]
+
+
+def openmath2_messages(row: Row) -> Optional[Messages]:
+    """OpenMathInstruct-2 GSM word problems with verified numeric `expected_answer`."""
+    if row.get("problem_source") not in ("gsm8k", "augmented_gsm8k"):
+        return None
+    ans = clean_text(row.get("expected_answer"))
+    if not is_clean_number(ans):
+        return None
+    prob = normalize_math_text(row.get("problem"))
+    sol = normalize_math_text(row.get("generated_solution"))
+    if not prob or not sol or len(sol) > 950 or "\\" in sol:
+        return None
+    return [
+        {"role": "user", "content": prob},
+        {"role": "assistant", "content": f"<THINK>{sol}</THINK>The answer is {ans}."},
+    ]
+
+
+def svamp_messages(row: Row) -> Optional[Messages]:
+    """SVAMP anti-shortcut arithmetic word problems with explicit equation planning."""
+    body, question = clean_text(row.get("Body")), clean_text(row.get("Question"))
+    eq, ans = clean_text(row.get("Equation")), clean_text(row.get("Answer"))
+    if not body or not question or not eq or not is_clean_number(ans):
+        return None
+    return [
+        {"role": "user", "content": f"{body} {question}"},
+        {"role": "assistant", "content": f"<THINK>Plan: identify the relevant values and solve {eq} = {ans}.</THINK>The answer is {ans}."},
+    ]
+
+
 def is_robotic(messages: Messages) -> bool:
     """Stock assistant phrases that a tiny model would otherwise repeat for every input."""
-    replies = [m["content"] for m in messages if m["role"] == "assistant"]
+    replies = [strip_any_think(m["content"]) for m in messages if m["role"] == "assistant"]
     if any(p in r.lower() for r in replies for p in _ROBOTIC_PATTERNS):
         return True
-    return len(replies) == 1 and replies[0].lower().strip("!.? ") in {"hello", "hi", "hey", "sure", "ok"}
+    return len(replies) == 1 and replies[0].lower().strip("!.? ") in {"hello", "hi", "hey", "sure", "ok", "okay"}
 
 
-# ---------------------------------------------------------------------- registry
+# ---------------------------------------------------------------------- SOMA v6 registry
 
 PRETRAIN_SOURCES: Tuple[Source, ...] = (
     Source("tinystories", "CDLA-Sharing-1.0", plain_text,
-           (HubDataset("noanabeshima/TinyStoriesV2"), HubDataset("roneneldan/TinyStories")), 0.50, 0.20),
+           (HubDataset("noanabeshima/TinyStoriesV2"), HubDataset("roneneldan/TinyStories")), 0.26, 0.08),
     Source("tinydialogues", "MIT", tiny_dialogues_text,
-           (HubDataset("styfeng/TinyDialogues", data_files="tinydialogue_train_ordered.txt"),), 0.15, 0.15),
-    Source("tinychat", "Apache-2.0", tiny_chat_text, (HubDataset("raincandy-u/TinyChat"),), 0.12, 0.04),
-    Source("soda", "CC-BY-4.0", soda_text, (HubDataset("allenai/soda"),), 0.08, 0.20),
-    Source("cosmopedia", "ODC-BY", plain_text, (HubDataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2"),),
-           0.05, 0.21),
+           (HubDataset("styfeng/TinyDialogues", data_files="tinydialogue_train_ordered.txt"),), 0.10, 0.06),
+    Source("soda", "CC-BY-4.0", soda_text, (HubDataset("allenai/soda"),), 0.10, 0.14),
+    Source("cosmopedia", "ODC-BY", plain_text,
+           (HubDataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2"),), 0.12, 0.18),
     Source("fineweb-edu", "ODC-BY", plain_text,
            (HubDataset("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup"),
-            HubDataset("HuggingFaceFW/fineweb-edu", "sample-10BT")), 0.05, 0.15),
+            HubDataset("HuggingFaceFW/fineweb-edu", "sample-10BT")), 0.08, 0.14),
+    Source("finemath", "ODC-BY", finemath_text,
+           (HubDataset("HuggingFaceTB/finemath", "finemath-4plus"),
+            HubDataset("HuggingFaceTB/finemath", "infiwebmath-4plus")), 0.10, 0.16),
+    Source("scienceqa-text", "MIT", scienceqa_text,
+           (HubDataset("derek-thomas/ScienceQA", no_decode_columns=("image",)),), 0.06, 0.06),
+    Source("math-reasoning", "MIT/CC-BY-4.0", metamath_text,
+           (HubDataset("meta-math/MetaMathQA"),), 0.10, 0.10),
 )
-SYNTHETIC_SHARE = 0.05  # generated tasks, mixed in at a constant rate on top of the table above
+SYNTHETIC_SHARE = 0.08  # structured planning tasks (arithmetic, word_math, var_track, logic, grounded_ctx)
 
 CHAT_SOURCES: Tuple[Source, ...] = (
-    Source("soda", "CC-BY-4.0", soda_messages, (HubDataset("allenai/soda", skip_rows=400_000),), 0.36),
-    Source("tinychat", "Apache-2.0", tiny_chat_messages, (HubDataset("raincandy-u/TinyChat"),), 0.22),
-    Source("no_robots", "CC-BY-NC-4.0", chat_messages, (HubDataset("HuggingFaceH4/no_robots"),), 0.08),
-    Source("oasst2", "Apache-2.0", chat_messages, (HubDataset("Trelis/oasst2_top1_chat_format_en"),), 0.04),
-    Source("gsm8k", "MIT", math_messages, (HubDataset("openai/gsm8k", "main"),), 0.07),
-    Source("orca-math", "MIT", math_messages, (HubDataset("microsoft/orca-math-word-problems-200k"),), 0.23),
+    # Conversational reasoning & understanding (44%)
+    Source("smoltalk2-think", "Apache-2.0", smoltalk_think_messages,
+           (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think"),
+            HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_systemchats_Qwen3_32B_think")), 0.14),
+    Source("smol-smoltalk", "Apache-2.0", chat_messages,
+           (HubDataset("HuggingFaceTB/smol-smoltalk"),), 0.16),
+    Source("soda-social", "CC-BY-4.0", soda_social_messages,
+           (HubDataset("allenai/soda", skip_rows=400_000),), 0.14),
+    # QA, commonsense & multi-hop logic with explicit planning (24%)
+    Source("scienceqa-qa", "MIT", scienceqa_messages,
+           (HubDataset("derek-thomas/ScienceQA", no_decode_columns=("image",)),), 0.08),
+    Source("ecqa", "MIT", ecqa_messages, (HubDataset("tasksource/ecqa"),), 0.06),
+    Source("strategyqa", "MIT", strategyqa_messages, (HubDataset("ChilleD/StrategyQA"),), 0.04),
+    Source("slimorca", "MIT", slimorca_messages, (HubDataset("Open-Orca/SlimOrca-Dedup"),), 0.06),
+    # Multi-step word math & generalization with planning (32%)
+    Source("gsm8k", "MIT", math_messages, (HubDataset("openai/gsm8k", "main"),), 0.06),
+    Source("metamath-gsm", "MIT", metamath_messages, (HubDataset("meta-math/MetaMathQA"),), 0.10),
+    Source("openmath2-gsm", "CC-BY-4.0", openmath2_messages,
+           (HubDataset("nvidia/OpenMathInstruct-2", split="train_1M"),), 0.10),
+    Source("orca-math", "MIT", math_messages, (HubDataset("microsoft/orca-math-word-problems-200k"),), 0.04),
+    Source("svamp", "MIT", svamp_messages, (HubDataset("ChilleD/SVAMP"),), 0.02),
 )
 
 
@@ -238,10 +568,10 @@ def open_sources(sources: Sequence[Source], allow_missing: bool) -> List[SourceS
         stream, errors = open_source(source)
         if stream is None:
             failures.append(source.name)
-            print(f"  [FAILED] {source.name:14s} {'; '.join(errors)}", flush=True)
+            print(f"  [FAILED] {source.name:16s} {'; '.join(errors)}", flush=True)
         else:
             streams.append(stream)
-            print(f"  [ok]     {source.name:14s} {stream.dataset} ({source.license})", flush=True)
+            print(f"  [ok]     {source.name:16s} {stream.dataset} ({source.license})", flush=True)
     if failures and not allow_missing:
         raise RuntimeError(
             f"Sources not available: {', '.join(failures)}. The mix would silently change, so nothing was written. "
@@ -253,14 +583,14 @@ def open_sources(sources: Sequence[Source], allow_missing: bool) -> List[SourceS
 
 
 def synthetic_document(rng: random.Random) -> str:
-    """A generated task written out as plain text for pretraining."""
+    """A generated planning task written out as plain text for pretraining."""
     task = generate_verifiable_task(rng, categories=TRAIN_CATEGORIES)
     lines = [task.context, f"Question: {task.question}", task.reference_trace, f"Answer: {task.answer}"]
     return "\n".join(line for line in lines if line)
 
 
 def synthetic_conversation(rng: random.Random, tokenizer: SingleDigitBPETokenizer, max_len: int):
-    """A generated task encoded as a chat sample, or None if it does not fit."""
+    """A generated planning task encoded as a chat sample, or None if it does not fit."""
     task = generate_verifiable_task(rng, categories=TRAIN_CATEGORIES)
     messages = [*task.messages, {"role": "assistant", "content": task.reference_reply}]
     return tokenizer.encode_conversation(messages, max_len=max_len, context=task.context)

@@ -27,7 +27,11 @@ build/
 .DS_Store
 Thumbs.db
 Archive.zip
-docs/
+docs/*
+!docs/figures/
+docs/figures/*
+!docs/figures/soma_v6_architecture.png
+!docs/figures/soma_v6_architecture.svg
 .vscode/
 .idea/
 *.swp

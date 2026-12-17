@@ -15,7 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..core import SOMAOrganism, save_checkpoint
-from ..core.generation import generate, score_responses
+from ..core.generation import generate_batch, score_responses
 from ..corpus.loaders import PreferenceLoader, ReasoningTaskPool, pad_rows
 from ..corpus.prepare import DPO_PAIRS, GSM8K_TASKS
 from ..corpus.tasks import VerifiableTask, verify_reasoning_answer
@@ -69,18 +69,19 @@ class _Aligner:
 
 
 def _rollout(aligner: _Aligner, task: VerifiableTask, group: int) -> Optional[Tuple[List[int], List[List[int]], List[float], int]]:
-    """Sample a group of replies. Returns `(prompt, sequences, rewards, passed)`, or None if the prompt is too long."""
+    """Sample a group of replies in one batched pass. Returns `(prompt, sequences, rewards, passed)`, or None."""
     tok, model = aligner.tokenizer, aligner.model
     prompt = tok.encode_prompt(task.messages, task.context)
     if len(prompt) + _ROLLOUT_TOKENS > model.cfg.max_seq_len:
         return None
+    temps = [0.55 + 0.12 * (i % 3) for i in range(group)]
+    with autocast_context(aligner.runtime):
+        gens = generate_batch(
+            model, prompt, temperatures=temps, max_new_tokens=_ROLLOUT_TOKENS, loops=aligner.loops,
+            top_p=0.92, max_think_tokens=_ROLLOUT_TOKENS,  # only tokens the policy chose itself may be scored
+        )
     sequences, rewards, passed = [], [], 0
-    for i in range(group):
-        with autocast_context(aligner.runtime):
-            gen = generate(
-                model, prompt, max_new_tokens=_ROLLOUT_TOKENS, loops=aligner.loops, temperature=0.55 + 0.12 * (i % 3),
-                top_p=0.92, max_think_tokens=_ROLLOUT_TOKENS,  # only tokens the policy chose itself may be scored
-            )
+    for gen in gens:
         correct, score = verify_reasoning_answer(tok.decode(gen.gen_ids, skip_special=False), task)
         passed += correct
         rewards.append(score + (0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10) if correct else 0.0))
@@ -95,13 +96,17 @@ def _run_grpo(
     model, device = aligner.model, aligner.runtime.device
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     bar = LiveProgressBar("GRPO", total=steps)
-    print(f"\n[SOMA v5 | Stage 3A GRPO] {steps} steps | group={group} | gsm8k={len(tasks):,}", flush=True)
+    print(f"\n[SOMA v6 | Stage 3A GRPO] {steps} steps | group={group} | gsm8k={len(tasks):,}", flush=True)
     passed = rolled = 0
     kls: List[float] = []
     for step in range(1, steps + 1):
-        rollout = _rollout(aligner, tasks.sample(rng), group)
+        task = tasks.sample(rng)
+        domain = tasks.last_domain
+        rollout = _rollout(aligner, task, group)
         if rollout is not None:
             prompt, sequences, rewards, correct = rollout
+            if domain:
+                tasks.observe(domain, correct / group)
             passed += correct
             rolled += group
             if 0 < correct < group:  # a group that all pass or all fail teaches nothing
@@ -131,7 +136,7 @@ def _run_dpo(
     model = aligner.model
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     bar = LiveProgressBar("DPO", total=steps)
-    print(f"\n[SOMA v5 | Stage 3B DPO] {steps} steps | {len(pairs):,} pairs | beta={beta}", flush=True)
+    print(f"\n[SOMA v6 | Stage 3B DPO] {steps} steps | {len(pairs):,} pairs | beta={beta}", flush=True)
     losses, accuracies = [], []
     for step in range(1, steps + 1):
         batch = pairs.next_batch(batch_size, aligner.runtime.device, rng)

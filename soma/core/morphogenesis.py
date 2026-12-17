@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .graph import build_cortical_graph, make_orthogonal_dna
+from .graph import build_cortical_graph
 from .organism import SOMAOrganism
 
 ParamRemap = List[Tuple[nn.Parameter, nn.Parameter]]
@@ -59,9 +59,26 @@ def _noise(gen: torch.Generator, like: torch.Tensor, std: float) -> torch.Tensor
     return torch.randn(like.shape, generator=gen).to(like) * std
 
 
+def _orthogonal_candidate_dna(existing: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
+    """Sample a random DNA vector orthogonal to every row in `existing`, scaled to norm 0.5."""
+    dim = existing.shape[-1]
+    vec = torch.randn(dim, generator=gen, dtype=torch.float32)
+    if existing.numel() > 0 and existing.shape[0] < dim:
+        basis, _ = torch.linalg.qr(existing.detach().float().cpu().T, mode="reduced")
+        vec = vec - basis @ (basis.T @ vec)
+    if vec.norm().item() < 1e-6:
+        vec = torch.randn(dim, generator=gen, dtype=torch.float32)
+    return (F.normalize(vec, dim=-1) * 0.5).to(existing)
+
+
 @torch.no_grad()
 def make_child(
-    model: SOMAOrganism, parent: int, mutation_std: float, seed: int, output_scale: float = 1.0
+    model: SOMAOrganism,
+    parent: int,
+    mutation_std: float,
+    seed: int,
+    output_scale: float = 1.0,
+    existing_dna: Optional[torch.Tensor] = None,
 ) -> CellGenes:
     """Genes of a child of `parent` preserving exact newborn invariance when budding from Mother."""
     gen = torch.Generator().manual_seed(seed)
@@ -69,6 +86,7 @@ def make_child(
     genes = model.epigenetic_genes[parent].detach().clone()
     bias = model.alive_bias[parent].detach().clone()
     d = model.d_model
+    d_niche_dim = model.d_niche_xi.shape[-1]
 
     if parent > 0:
         private = {name: getattr(model, name)[parent - 1].detach().clone() for name in DAUGHTER_TENSORS}
@@ -76,30 +94,45 @@ def make_child(
             dna = F.normalize(dna + _noise(gen, dna, 4.0 * mutation_std), dim=-1) * 0.5
             for name in _INPUT_SIDE:
                 private[name] += _noise(gen, private[name], mutation_std)
-            # Mutate prototypes and keep unit-RMS scale
-            xi_mut = private["d_niche_xi"] + _noise(gen, private["d_niche_xi"], 2.0 * mutation_std)
-            private["d_niche_xi"] = F.normalize(xi_mut, dim=-1) * math.sqrt(d)
+            # Mutate prototypes at standard 1/sqrt(col_dim) scale (unit_rms is applied in forward)
+            xi_mut = private["d_niche_xi"] + _noise(gen, private["d_niche_xi"], 2.0 * mutation_std / math.sqrt(d_niche_dim))
+            private["d_niche_xi"] = F.normalize(xi_mut, dim=-1)
             private["d_niche_beta"] = private["d_niche_beta"] + _noise(gen, private["d_niche_beta"], mutation_std)
         for name in ("d_q_up", "d_v_up", "d_niche_gate"):
             private[name] *= output_scale
     else:
         init_std = 0.04 / math.sqrt(d)
         inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
+        if model.cfg.dam_mode == "hybrid":
+            b0 = [inv_sp(4.0), inv_sp(1.15)]
+        elif model.cfg.dam_mode == "lse":
+            b0 = [inv_sp(4.0)]
+        else:
+            b0 = [inv_sp(1.15)]
         private = {}
         for name in DAUGHTER_TENSORS:
             blank = getattr(model, name).new_zeros(getattr(model, name).shape[1:])
             if name in _INPUT_SIDE:
                 private[name] = _noise(gen, blank, init_std)
             elif name == "d_niche_xi":
-                private[name] = F.normalize(_noise(gen, blank, 1.0), dim=-1) * math.sqrt(d)
+                private[name] = _noise(gen, blank, 1.0 / math.sqrt(d_niche_dim))
             elif name == "d_niche_beta":
-                private[name] = torch.tensor([inv_sp(4.0), inv_sp(1.15)]).to(blank)
+                private[name] = torch.tensor(b0, dtype=torch.float32).to(blank)
             else:
                 private[name] = blank  # d_q_up, d_v_up, d_niche_gate, d_persona == 0 -> exact mother clone!
         if mutation_std > 0.0:
-            dna = F.normalize(_noise(gen, dna, 1.0), dim=-1) * 0.5
+            dna = _orthogonal_candidate_dna(
+                model.morphogen_dna if existing_dna is None else existing_dna, gen
+            )
     if mutation_std > 0.0:
-        genes = genes + _noise(gen, genes, mutation_std)
+        if parent == 0:
+            # Preserve exact newborn invariance on shared DAM temp & episodic genes (indices 3, 4);
+            # mutate only daughter-gated genes (lens, niche, diffusion) at birth.
+            delta = _noise(gen, genes, mutation_std)
+            delta[3:] = 0.0
+            genes = genes + delta
+        else:
+            genes = genes + _noise(gen, genes, mutation_std)
     return CellGenes(morphogen_dna=dna, epigenetic_genes=genes, alive_bias=bias, **private)
 
 
@@ -118,10 +151,6 @@ def bud_cell(
         raise ValueError(f"parent={parent} but the organism has {k} cells.")
 
     child = make_child(model, parent, mutation_std, seed=1337 + (k + 1) * 97 if seed is None else seed)
-    if parent == 0 and mutation_std > 0.0:
-        child.morphogen_dna = make_orthogonal_dna(k + 1, model.cfg.morph_dim, seed=1337 + (k + 1) * 31)[k].to(
-            child.morphogen_dna
-        )
     if k > 1:
         model.alive_bias[parent] -= math.log(2.0)
         child.alive_bias = model.alive_bias[parent].detach().clone()
@@ -154,7 +183,11 @@ def rebirth_cell(
         raise ValueError(f"Only daughters 1..{model.num_cells - 1} can be reborn, got {victim}.")
     if donor == victim:
         donor = 0
-    child = make_child(model, donor, mutation_std, seed=7919 + victim * 53 if seed is None else seed, output_scale=0.5)
+    existing = torch.cat([model.morphogen_dna[:victim], model.morphogen_dna[victim + 1 :]], dim=0)
+    child = make_child(
+        model, donor, mutation_std, seed=7919 + victim * 53 if seed is None else seed,
+        output_scale=0.5, existing_dna=existing,
+    )
     child.d_persona = torch.zeros_like(child.d_persona)
     write_cell(model, victim, child)
     model.cell_atp[victim] = 1.0

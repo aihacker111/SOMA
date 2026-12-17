@@ -11,8 +11,8 @@ import torch
 import torch.nn as nn
 
 from ..core import SOMAOrganism
-from ..corpus.loaders import PretrainLoader
-from ..corpus.prepare import PRETRAIN_TRAIN, PRETRAIN_VAL
+from ..corpus.loaders import ChatLoader, PretrainLoader, read_jsonl
+from ..corpus.prepare import PRETRAIN_TRAIN, PRETRAIN_VAL, SFT_TRAIN, SFT_VAL
 from ..corpus.tokenizer import SingleDigitBPETokenizer
 from ..utils import LiveProgressBar, RuntimeDevice, autocast_context
 from .common import (
@@ -26,9 +26,8 @@ _EVAL_BATCHES = 4
 
 def _compile_blocks(model: SOMAOrganism) -> None:
     """Compile fixed-shape blocks one by one: compiling the whole loop would recompile for every depth."""
-    model.prelude = torch.compile(model.prelude)
     model.memory = torch.compile(model.memory)
-    model.coda = torch.compile(model.coda)
+    model.motor = torch.compile(model.motor)
     for i, layer in enumerate(model.core_layers):
         model.core_layers[i] = torch.compile(layer)
 
@@ -69,11 +68,17 @@ def run_pretrain(
     carry_prob: float = 0.5,
     eval_every: int = 500,
     save_every: int = 2000,
+    imprint_steps: int = 0,
+    imprint_lr: float = 4.0e-4,
     preload_gpu: bool = False,
     use_compile: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """`carry_prob` is the share of micro-batches that read the preceding window through memory."""
+    """`carry_prob` is the share of micro-batches that read the preceding window through memory.
+
+    When `imprint_steps > 0`, runs a brief Cold-Start Imprinting phase on the K=1 stem cell at the end of Stage 1
+    so the embryo learns `<USER>/<ASST>/<THINK>/<END>` syntax and breaks `pass@4 = 0` before Stage 2 `evolve-rl`.
+    """
     rng = random.Random(seed)
     model.to(runtime.device)
     seq_len = min(seq_len, model.cfg.max_seq_len)
@@ -85,10 +90,11 @@ def run_pretrain(
     optimizer = build_optimizer(model, lr=lr, weight_decay=0.04)
     scaler = make_scaler(runtime)
     print(
-        f"\n[SOMA v5.1 | Stage 1 Pretrain] {runtime.description} | K={model.num_cells} | "
+        f"\n[SOMA v6 | Stage 1 Embryo] {runtime.description} | K={model.num_cells} | "
         f"{model.count_parameters():,} params\n"
         f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {train.num_tokens:,} tokens | "
-        f"seq={train.seq_len} bs={batch_size}x{grad_accum} carry={carry_prob:.0%}",
+        f"seq={train.seq_len} bs={batch_size}x{grad_accum} carry={carry_prob:.0%}"
+        + (f" + {imprint_steps:,} imprint steps" if imprint_steps > 0 else ""),
         flush=True,
     )
     bar = LiveProgressBar("PRETRAIN", total=steps)
@@ -146,4 +152,34 @@ def run_pretrain(
             recorder.save_last(step)
         bar.update(step, info=f"lm={train_lm:.3f} val={scores.get('val_lm', 0.0):.3f}")
     bar.close()
-    return {"train_lm": train_lm, **scores, "best": recorder.best, "steps": steps}
+
+    imprint_lm = None
+    if imprint_steps > 0 and (Path(data_dir) / SFT_TRAIN).exists():
+        chat = ChatLoader(read_jsonl(Path(data_dir) / SFT_TRAIN), tokenizer, model.cfg.max_seq_len, task_mix=0.25, recall_mix=0.30)
+        imp_opt = build_optimizer(model, lr=imprint_lr, weight_decay=0.02, muon_scale=0.5)
+        imp_bs = min(batch_size, 16)
+        imp_bar = LiveProgressBar("IMPRINT", total=imprint_steps)
+        print(f"\n[SOMA v6 | Stage 1B Cold-Start Imprinting] {imprint_steps:,} steps | K={model.num_cells}", flush=True)
+        model.train()
+        for istep in range(1, imprint_steps + 1):
+            imp_opt.set_lr(imprint_lr * wsd_multiplier(istep, imprint_steps, warmup=min(50, max(1, imprint_steps // 10))))
+            imp_opt.zero_grad(set_to_none=True)
+            batch = chat.next_batch(imp_bs, runtime.device, rng, with_context=rng.random() < 0.30)
+            with autocast_context(runtime):
+                out = run_batch(model, batch, loops=sample_train_loops(model, rng))
+                loss = out.lm_loss
+            scaler.scale(loss).backward()
+            chat.observe_batch_output(batch, out.logits)
+            imprint_lm = float(out.final_lm_loss.detach().item())
+            require_finite(imprint_lm, steps + istep)
+            scaler.unscale_(imp_opt)
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(imp_opt)
+            scaler.update()
+            imp_bar.update(istep, info=f"imprint_lm={imprint_lm:.3f}")
+        imp_bar.close(keep_final=True)
+        # Save imprinted embryo as the Stage 1 checkpoint ready for Stage 2 evolve-rl
+        recorder._save(recorder.run_dir, steps + imprint_steps, {"imprinted": True, "imprint_lm": round(imprint_lm, 4), **scores})
+        recorder.save_last(steps + imprint_steps, imprinted=True)
+
+    return {"train_lm": train_lm, **scores, "best": recorder.best, "steps": steps, "imprint_lm": imprint_lm}
