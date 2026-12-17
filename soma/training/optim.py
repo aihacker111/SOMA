@@ -52,7 +52,7 @@ def _orthogonalize(g: torch.Tensor, steps: int) -> torch.Tensor:
 
 
 class HybridMuonAdamW(torch.optim.Optimizer):
-    """Groups with `is_muon=True` use Nesterov Muon with exact RMS-to-RMS spectral scaling (`sqrt(out / in)`)."""
+    """Groups with `is_muon=True` use Nesterov Muon (Moonlight RMS 0.2 + `sqrt(2)` 3D column alignment); others use AdamW."""
 
     def __init__(
         self,
@@ -103,12 +103,12 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 n_p, g_cols, rows, cols = updates.shape
                 ortho = _orthogonalize(updates.reshape(n_p * g_cols, rows, cols), group["ns_steps"])
                 directions = list(ortho.reshape(n_p, g_cols, rows, cols).unbind(0))
+                # Moonlight RMS 0.2 scaled by sqrt(2) for 3D column blocks (matching dense 256d relative step size
+                # without distorting rectangular 2D projections like w2, tract_down/up, thalamus, or DAM prototypes).
+                scale = 0.2 * math.sqrt(2.0) * math.sqrt(max(rows, cols))
             else:
-                rows, cols = shape
                 directions = list(_orthogonalize(updates, group["ns_steps"]).unbind(0))
-            # Exact RMS-to-RMS spectral muP scaling (Bernstein & Newhouse 2024): every matrix (3D column block,
-            # wide tract_down, tall tract_up, or dense projection) updates output RMS identically (`3.2 * lr`).
-            scale = 3.2 * math.sqrt(rows / cols)
+                scale = 0.2 * math.sqrt(max(shape))
             torch._foreach_mul_(ps, 1.0 - lr * group["weight_decay"])
             torch._foreach_add_(ps, directions, alpha=-lr * scale)
 

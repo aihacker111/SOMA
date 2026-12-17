@@ -336,20 +336,23 @@ def test_checkpoint_round_trip(tmp_path: Path):
 def test_monarch_column_shuffle_gives_full_cross_column_coupling_with_zero_params():
     x = torch.randn(2, 5, 512)
     shuffled = column_shuffle(x, 8)
-    # Exact symmetric involution (P^2 = I) and exact norm preservation
+    # Exact symmetric involution (P^2 = I), exact norm preservation, and 50% self-column anchor
     assert torch.equal(column_shuffle(shuffled, 8), x)
     assert torch.allclose(shuffled.norm(dim=-1), x.norm(dim=-1))
+    assert torch.equal(shuffled.unflatten(-1, (8, 64))[..., :32], x.unflatten(-1, (8, 64))[..., :32])
 
-    # Even with tract_rank=0, a paired local + Monarch projection couples column 0 into ALL 8 output columns
+    # Even with tract_rank=0, a paired local + partial-Monarch projection couples column 0 into ALL 8 output columns
+    # while keeping self-column (column 0) strongest for fixed-point stability across deep loops.
     in_proj = CorticalColumnLinear(512, 512, n_columns=8, tract_rank=0, mix_input=False)
     out_proj = CorticalColumnLinear(512, 512, n_columns=8, tract_rank=0, mix_input=True)
     x_alt = x.clone()
     x_alt[..., :64] += 1.0  # perturb only column 0
     diff = (out_proj(in_proj(x_alt)) - out_proj(in_proj(x))).unflatten(-1, (8, 64)).abs().amax(dim=(0, 1, 3))
     assert (diff > 1e-3).all(), f"Expected all 8 output columns to receive signal, got {diff}"
+    assert diff[0] > diff[1:].mean(), f"Expected diagonal-dominant self-column anchor, got {diff}"
 
 
-def test_spectral_mup_muon_updates_column_and_tract_matrices_uniformly():
+def test_column_muon_balances_3d_blocks_and_2d_tracts():
     layer = CorticalColumnLinear(512, 512, n_columns=8, tract_rank=16, mix_input=True)
     opt = build_optimizer(layer, lr=1e-3, weight_decay=0.0)
     x = torch.randn(4, 16, 512)
@@ -357,16 +360,8 @@ def test_spectral_mup_muon_updates_column_and_tract_matrices_uniformly():
     before = {n: p.detach().clone() for n, p in layer.named_parameters()}
     opt.step()
 
-    # Check RMS-to-RMS operator norm ||dW||_2 * sqrt(in/out) is approximately uniform (~3.2 * lr) across shapes
-    rms_to_rms = {}
-    for name, p in layer.named_parameters():
-        dw = (p.detach() - before[name]).float()
-        if dw.ndim == 3:
-            spec = torch.linalg.matrix_norm(dw, ord=2).mean().item()
-            rows, cols = dw.shape[1], dw.shape[2]
-        else:
-            spec = torch.linalg.matrix_norm(dw, ord=2).item()
-            rows, cols = dw.shape
-        rms_to_rms[name] = spec * (cols / rows) ** 0.5
-    ratio = max(rms_to_rms.values()) / min(rms_to_rms.values())
-    assert ratio < 1.35, f"Expected uniform spectral muP steps across column/tract shapes, got {rms_to_rms}"
+    # Check elementwise RMS update: 2D tracts stay at Moonlight ~0.2*lr while 3D col_w gets sqrt(2)*0.2*lr
+    rms = {n: (p.detach() - before[n]).float().pow(2).mean().sqrt().item() for n, p in layer.named_parameters()}
+    assert 0.14e-3 < rms["tract_down"] < 0.26e-3 and 0.14e-3 < rms["tract_up"] < 0.26e-3
+    assert 0.20e-3 < rms["col_w"] < 0.36e-3
+    assert rms["col_w"] > rms["tract_down"] * 1.15

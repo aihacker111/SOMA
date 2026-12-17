@@ -12,8 +12,8 @@
 ## Core Design
 
 1. **Thalamus + 8 Monarch Cortical Columns (`d_model = 512`, `head_dim = 64`, ≤ 5M):**
-   * Weight-tied **Thalamus Adapter** (`3,072 ↔ 256 ↔ 512`) feeds **8 anatomical cortical columns × 64 neurons** wired with **0-param Monarch association-fiber column mixing** (`P = P^T`) + global white-matter tracts: $y = \mathrm{BlockDiag}_8(P(x); W_{\mathrm{col}}) + U(V^\top x)$.
-   * Cuts static projection parameters **4×** while preserving **100% full-rank `512d` cross-column mixing** across all 8 timescales and memory heads, unlocking **4× larger live fast weights (`32,768`)**, `head_dim = 64`, and **Spectral $\mu$P 3D Column Muon** (`sqrt(out / in)`).
+   * Weight-tied **Thalamus Adapter** (`3,072 ↔ 256 ↔ 512`) feeds **8 anatomical cortical columns × 64 neurons** wired with **0-param 50/50 Monarch association-fiber column mixing** (`P = P^T`, diagonal-dominant fixed-point stability + all-to-all cross-column coupling) + global white-matter tracts: $y = \mathrm{BlockDiag}_8(P(x); W_{\mathrm{col}}) + U(V^\top x)$.
+   * Cuts static projection parameters **4×** while preserving **full-rank `512d` cross-column mixing** across all 8 timescales and memory heads, unlocking **4× larger live fast weights (`32,768`)**, `head_dim = 64`, and **3D Column Muon** (Moonlight RMS `0.2` + `√2` column-width alignment).
 2. **Unified 3-Tier Associative Cortex + Exact Per-Loop KV-Cache:**
    * **Tier-1 ($O(d)$ linear, $O(T)$ train / $O(1)$ decode):** Multi-scale 3-tap `Conv-DeltaNet` in Sensory Memory and Cortex `L0`/`L2` (half-lives `8..1024`).
    * **Tier-2 ($O(e^{512})$ non-parametric):** Single-layer **Forgetting Attention (FoX, ICLR 2025, `8Q / 4KV × 64d`)** at `L1` + **256-slot 512d Key–Value Epanechnikov LSR2** episodic bank (`16`-token chunks, `+0` params, expandable to `1,024+` slots at inference).

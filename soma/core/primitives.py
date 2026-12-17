@@ -26,20 +26,30 @@ def unit_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 
 
 def column_shuffle(x: torch.Tensor, n_columns: int) -> torch.Tensor:
-    """Zero-parameter cortico-cortical association-fiber permutation (Monarch cross-column mixing).
+    """Zero-parameter 50/50 cortico-cortical association-fiber permutation (diagonal-dominant Monarch mixing).
 
-    Routes an equal bundle of neurons from every cortical column into every other column so paired
-    columnar projections (`B_2 @ P @ B_1`) form a full-rank Monarch matrix across all `n_columns`.
-    When `(dim // n_columns) % n_columns == 0`, uses the exact symmetric involution (`P = P^T`, `P^2 = I`).
+    Within each cortical column, preserves the first half of neurons locally (strong diagonal dominance for
+    stable fixed-point extrapolation across 8..24 unseen reasoning loops) and routes the second half evenly
+    across all `n_columns` (all-to-all full-rank Monarch cross-column coupling across timescales & DAM heads).
+    When `(col_dim // 2) % n_columns == 0`, this is an exact symmetric involution (`P = P^T`, `P^2 = I`).
     """
     if n_columns <= 1:
         return x
     dim = x.shape[-1]
     col_dim = dim // n_columns
-    if col_dim % n_columns == 0:
-        sub = col_dim // n_columns
-        return x.unflatten(-1, (n_columns, n_columns, sub)).transpose(-3, -2).flatten(-3)
-    return x.unflatten(-1, (n_columns, col_dim)).transpose(-2, -1).flatten(-2)
+    half = col_dim // 2
+    if half == 0:
+        return x.unflatten(-1, (n_columns, col_dim)).transpose(-2, -1).flatten(-2)
+
+    xc = x.unflatten(-1, (n_columns, col_dim))
+    keep = xc[..., : col_dim - half]
+    assoc = xc[..., col_dim - half :]
+    if half % n_columns == 0:
+        sub = half // n_columns
+        mixed = assoc.unflatten(-1, (n_columns, sub)).transpose(-3, -2).flatten(-2)
+    else:
+        mixed = assoc.transpose(-2, -1).reshape(*xc.shape[:-2], n_columns, half)
+    return torch.cat([keep, mixed], dim=-1).flatten(-2)
 
 
 class CorticalColumnLinear(nn.Module):
