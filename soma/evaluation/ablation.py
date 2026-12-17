@@ -25,10 +25,10 @@ from .baseline import TransformerBaseline
 Model = Union[SOMAOrganism, TransformerBaseline]
 
 VARIANTS: Dict[str, Dict[str, Any]] = {
-    "full": {},                                                      # SOMA v6: d=512 8-Col Monarch All-FoX + Parallel SwiGLU/MH-GDAM + Thalamus 256
+    "full": {},                                                      # SOMA v6: d=512 4L 8-Col Monarch All-FoX + Parallel SwiGLU/MH-GDAM + Thalamus 256
     "dense_256": {                                                   # Matched ~4.61M dense d=256 baseline (ablate Cortical Columns)
         "d_model": 256, "thalamus_dim": 0, "n_columns": 1, "tract_rank": 0, "ffn_tract_rank": 0,
-        "use_column_mix": False, "n_kv_heads": 2, "core_arch": "hybrid", "ffn_type": "sandwich_mh",
+        "use_column_mix": False, "n_kv_heads": 2, "core_layers": 3, "core_arch": "hybrid", "ffn_type": "sandwich_mh",
         "motor_mlp": 384, "core_mlp": 1024, "core_memories": 2816, "niche_memories": 384, "lens_rank": 24,
     },
     "no_monarch": {"use_column_mix": False},                         # Ablate 0-param 50/50 Monarch association-fiber column mixing

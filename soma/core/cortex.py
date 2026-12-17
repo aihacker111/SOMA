@@ -389,7 +389,8 @@ class ParallelSwiGLUDAMFFN(nn.Module):
             d_model, n_memories_per_head=n_memories_per_head, n_mem_heads=n_mem_heads, mode=mode,
             n_columns=n_columns, tract_rank=tract_rank, use_column_mix=use_column_mix,
         )
-        self.dam_gate = nn.Parameter(torch.full((d_model,), 0.40))
+        # Soft-start gate: preserves full SwiGLU sharpness from step 0 while feeding live gradients into DAM prototypes
+        self.dam_gate = nn.Parameter(torch.full((d_model,), 0.05))
 
     def forward(
         self,

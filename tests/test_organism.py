@@ -27,8 +27,8 @@ def shipped_config() -> dict:
 
 def test_shipped_config_has_the_documented_size():
     model = SOMAOrganism(SOMAConfig.from_dict(shipped_config()))
-    assert model.count_parameters() == 4_645_201
-    assert model.projected_parameters_at(4) == 4_975_561
+    assert model.count_parameters() == 4_618_713
+    assert model.projected_parameters_at(4) == 4_969_041
     while model.num_cells < 4:
         bud_cell(model)
     parts = model.parameter_breakdown()
@@ -36,7 +36,7 @@ def test_shipped_config_has_the_documented_size():
         "language_adapter", "motor_readout", "sensory_memory", "associative_cortex",
         "cortical_engine", "differentiated_cells",
     )
-    assert model.count_parameters() == 4_975_561 == sum(parts[k] for k in part_keys)
+    assert model.count_parameters() == 4_969_041 == sum(parts[k] for k in part_keys)
     assert model.count_parameters() <= model.cfg.param_cap
     reference = TransformerBaseline.matching(model.cfg, model.count_parameters())
     assert abs(reference.count_parameters() / model.count_parameters() - 1) < 0.01
