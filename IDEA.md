@@ -41,7 +41,7 @@ Tokens (3,072) ─► Thalamus (208→512) ─► Sensory Memory (512d) ─► 8
 * **Ngoài cửa sổ (`EpisodicLSRMemory`):** Nén từng mảnh **16 token** thành cặp `(Key, Value)` độc lập trong **không gian `512` chiều** ($O(e^{512})$ gần như trực giao tuyệt đối) lưu tại ngân hàng FIFO ngoài ngân sách 5M (`256` slot $\approx 4,096$ token, mở rộng được lên `1,024+` slot lúc chat với `+0` tham số). Truy hồi bằng hàm nhân **Epanechnikov LSR2** có miền hỗ trợ compact.
 
 ### Tầng 3 — Bộ nhớ khái quát hóa tổ hợp (`8-Column MHGatedDAMFFN` + Nhiệt độ Biểu sinh $\beta_k$)
-* Nằm ngay sau FoX ở tầng giữa `L1`: **8 cột Dense Associative Memory có cổng** (mỗi cột `896` nguyên mẫu `64d` $\Rightarrow$ **`7,168` nguyên mẫu thực**), pha trộn **LSE** (khái quát hóa trơn) và **Epanechnikov LSR2** (truy xuất sắc bén không nhiễu), chuẩn hóa per-head `val_norm` + LayerScale + trộn đầu ra toàn hạng `512d` qua sợi liên hợp Monarch 50/50.
+* Nằm ngay sau FoX ở tầng giữa `L1`: **8 cột Dense Associative Memory có cổng** (mỗi cột `896` nguyên mẫu `64d` $\Rightarrow$ **`7,168` nguyên mẫu thực**), pha trộn **LSE** (khái quát hóa trơn) và **Epanechnikov LSR2** (truy xuất sắc bén không nhiễu), chuẩn hóa per-head `val_norm` + Peri-Norm + trộn đầu ra toàn hạng `512d` qua sợi liên hợp Monarch 50/50.
 * 8 cột hoạt động đồng thời tạo ra **$896^8 \approx 4.1 \times 10^{23}$ trạng thái tổ hợp** — cùng với ổ DenseAM riêng **`8 × 96 = 768` nguyên mẫu/tế bào con** ở L2.
 
 ---

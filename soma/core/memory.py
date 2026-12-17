@@ -152,9 +152,10 @@ class GatedDeltaFastWeights(nn.Module):
         self.q_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
         self.k_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
         self.v_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank)
-        # Per-head full-rank data-dependent output gate + GroupRMSNorm (Gated DeltaNet, ICLR 2025)
+        # Per-head full-rank data-dependent output gate + bounded GroupRMSNorm (Gated DeltaNet, ICLR 2025).
+        # eps=1e-2 caps long-horizon heads (hl=1024) at unit RMS while keeping unmatched/empty-state reads near 0.
         self.g_proj = CorticalColumnLinear(d_model, d_model, n_heads, tract_rank=0)
-        self.out_norm = RMSNorm(self.head_dim)
+        self.out_norm = RMSNorm(self.head_dim, eps=1e-2)
         self.o_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, mix_input=use_column_mix)
 
         if self.use_mem_conv:
@@ -184,8 +185,9 @@ class GatedDeltaFastWeights(nn.Module):
             target_alpha = torch.exp(math.log(0.5) / half_lives).clamp(1e-4, 1.0 - 1e-4)
             self.alpha_proj.bias.copy_(torch.log(target_alpha / (1.0 - target_alpha)))
 
-        # Learnable LayerScale for cortical layers (replaces destructive post_norm); tanh gate for sensory layer
-        self.res_scale = nn.Parameter(torch.full((d_model,), 0.35)) if use_post_norm else None
+        # Cortical layers use direct gated residual `x + o_proj(out_norm(out) * silu(g))` (no redundant double norm);
+        # sensory memory applies a gentle tanh gate so cross-window injection starts softly.
+        self.post_norm = None
         self.fast_gate = None if use_post_norm else nn.Parameter(torch.full((d_model,), 0.25))
 
         tril = torch.ones((self.chunk_size, self.chunk_size), dtype=torch.bool).tril()
@@ -222,8 +224,8 @@ class GatedDeltaFastWeights(nn.Module):
             k_in = F.silu(k_in)
             v_in = F.silu(v_in)
 
-        q = F.normalize(self._heads(q_in), dim=-1)
-        k = F.normalize(self._heads(k_in), dim=-1)
+        q = F.normalize(self._heads(q_in), dim=-1, eps=1e-4)
+        k = F.normalize(self._heads(k_in), dim=-1, eps=1e-4)
         v = self._heads(v_in)
 
         log_alpha = F.logsigmoid(self.alpha_proj(xn).float()).transpose(1, 2)
@@ -244,13 +246,13 @@ class GatedDeltaFastWeights(nn.Module):
             else:
                 out, state = self._recurrence(q, k, v, log_alpha, beta, state.float())
 
-        # Per-head GroupRMSNorm balances short vs long half-lives, then SiLU output gate filters noisy readouts
+        # Per-head bounded GroupRMSNorm balances short vs long half-lives, then SiLU output gate filters noisy readouts
         out_normed = self.out_norm(out).transpose(1, 2).flatten(2).to(x.dtype)
         proj = self.o_proj(out_normed * F.silu(self.g_proj(xn)))
-        if self.res_scale is not None:
-            y = x + self.res_scale.to(x.dtype) * proj
-        else:
+        if self.fast_gate is not None:
             y = x + torch.tanh(self.fast_gate).to(x.dtype) * proj
+        else:
+            y = x + proj
         cache = DeltaCache(state, next_q_buf, next_k_buf, next_v_buf) if need_cache else None
         return y, state, _masked_mean(beta, valid), cache
 

@@ -1,9 +1,9 @@
 # SOMA v6: Monarch Columnar Multi-Tier Associative Cortex + Functional Artificial Life.
-# K=1: 4,696,353 params -> K=4: 4,976,025 params (strictly under 5,000,000 hard cap; 23,975 free).
+# K=1: 4,695,329 params -> K=4: 4,975,001 params (strictly under 5,000,000 hard cap; 24,999 free).
 #   Anatomical Wiring                 : Thalamus (256 <-> 512) + 8 Cortical Columns x 64d + 50/50 Monarch Fibers + Tracts
 #   Tier-1 O(d) Linear Working Memory : Full Gated DeltaNet (q/k/v conv+SiLU, beta in (0,2), GroupRMSNorm, SiLU g_proj)
 #   Tier-2 O(e^d) Non-Parametric      : Single-layer Forgetting Attention (FoX, 8Q/4KV x 64d, L1) + 512d KV Episodic LSR2
-#   Tier-3 Compositional Generalizer  : 8-Column Gated Hybrid LSE+LSR2 DAM (7,168 protos, 896^8 states) + LayerScale
+#   Tier-3 Compositional Generalizer  : 8-Column Gated Hybrid LSE+LSR2 DAM (7,168 protos, 896^8 states) + Peri-Norm
 #   Artificial Life                   : Late-loop branching (branch_loops=2), 5 Epigenetic Genes, RL-ATP & Apoptosis
 model:
   vocab_size: 3072

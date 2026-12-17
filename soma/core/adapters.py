@@ -57,7 +57,7 @@ class LanguageAdapter(BaseModalityAdapter):
         self.final_norm = RMSNorm(self.emb_dim)
 
     def encode(self, raw_input: torch.Tensor) -> torch.Tensor:
-        x = self.tok_emb(raw_input) * math.sqrt(self.emb_dim)
+        x = self.tok_emb(raw_input)
         return x if self.thalamus_up is None else self.thalamus_up(x)
 
     def decode(self, hidden: torch.Tensor) -> torch.Tensor:

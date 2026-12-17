@@ -17,7 +17,7 @@
 2. **Unified 3-Tier Associative Cortex + Exact Per-Loop KV-Cache:**
    * **Tier-1 ($O(d)$ linear, $O(T)$ train / $O(1)$ decode):** Full **Gated DeltaNet (ICLR 2025)** in Sensory Memory and Cortex `L0`/`L2` (`q/k/v` causal conv3 + `SiLU`, Householder `β ∈ (0, 2)`, per-head `GroupRMSNorm`, per-head `SiLU` output gate, half-lives `8..1024`).
    * **Tier-2 ($O(e^{512})$ non-parametric):** Single-layer **Forgetting Attention (FoX, ICLR 2025, `8Q / 4KV × 64d`)** at `L1` + **256-slot 512d Key–Value Epanechnikov LSR2** episodic bank (`16`-token chunks, `+0` params, expandable to `1,024+` slots at inference).
-   * **Tier-3 (compositional generalization):** **8-Column Gated Hybrid LSE+LSR2 DAM** (`7,168` prototypes, $896^8$ combinatorial states, per-head `val_norm` + LayerScale) at `L1` + lightweight `MotorBlock` (`Monarch ColSwiGLU 1,024`, zero $O(T^2)$ attention outside `L1`).
+   * **Tier-3 (compositional generalization):** **8-Column Gated Hybrid LSE+LSR2 DAM** (`7,168` prototypes, $896^8$ combinatorial states, per-head `val_norm` + Peri-Norm) at `L1` + lightweight `MotorBlock` (`Monarch ColSwiGLU 1,024`, zero $O(T^2)$ attention outside `L1`).
 3. **Functional Artificial Life:**
    * **Late-Loop Morphogenetic Branching (`branch_loops = 2`):** Stem cell (`K=1`) runs early loops (`1×` compute); last 2 refinement loops branch into `K=4` cells with bioelectric reaction-diffusion, private FoX lenses (`r=24`), `8×96 = 768` columnar DenseAM niches, and clone-invariant energy consensus (`-E_k / d`).
    * **5 Epigenetic Genes** `[lens, niche, diff, β_k, ep]` dynamically specialize sharpness (memorization vs. generalization) and episodic recall sensitivity with exact newborn invariance (`5.71e-6`).
@@ -32,16 +32,16 @@
 
 | Component | `K = 1` | `K = 4` |
 |---|---:|---:|
-| Thalamus Language Adapter (`3,072 × 256 ↔ 512`, tied, `√d` scaled) | 1,048,832 | 1,048,832 |
-| Motor Readout (`8-Col Monarch SwiGLU 1,024 + tract 16 + LayerScale`) | 214,016 | 214,016 |
+| Thalamus Language Adapter (`3,072 × 256 ↔ 512`, tied) | 1,048,832 | 1,048,832 |
+| Motor Readout (`8-Col Monarch SwiGLU 1,024 + tract 16`) | 214,016 | 214,016 |
 | Sensory Memory (`Full 8×64 Gated DeltaNet` + `512d KV Ep-LSR2`) | 392,273 | 392,273 |
-| 8-Column Monarch Cortex (`L0` G-DeltaNet · `L1` FoX `8Q/4KV` + `8×896` MH-GDAM · `L2` G-DeltaNet) | 2,922,888 | 2,922,888 |
+| 8-Column Monarch Cortex (`L0` G-DeltaNet · `L1` FoX `8Q/4KV` + `8×896` MH-GDAM · `L2` G-DeltaNet) | 2,921,864 | 2,921,864 |
 | Cortical Engine + Mother Persona (`512d`) | 118,306 | 118,306 |
 | Differentiated Cells (`5` genes, `r=24` FoX lens, `8×96` columnar DAM niche) | 38 | 279,710 |
-| **Total Trainable Parameters** (`cap = 5,000,000`, `23,975` free) | **4,696,353** | **4,976,025** |
+| **Total Trainable Parameters** (`cap = 5,000,000`, `24,999` free) | **4,695,329** | **4,975,001** |
 | Live Non-Parametric State (`32,768` fast weights + `256×512` KV episodes) | `0` params | `0` params |
 
-Verified on full-scale `4.98M` (`K=4`, `d=512`): strict causality `0.00e+00`, mitosis newborn invariance `2.26e-6`, exact `SOMACache` vs full `2.38e-6`, silent parameters `0 / 4,976,025`.
+Verified on full-scale `4.98M` (`K=4`, `d=512`): strict causality `0.00e+00`, mitosis newborn invariance `2.26e-6`, exact `SOMACache` vs full `2.38e-6`, silent parameters `0 / 4,975,001`.
 
 ---
 

@@ -18,7 +18,7 @@ def sequential_reference(fast: GatedDeltaFastWeights, x: torch.Tensor):
         q_in = F.silu(causal_conv3(q_in, fast.q_conv)[0])
         k_in = F.silu(causal_conv3(k_in, fast.k_conv)[0])
         v_in = F.silu(causal_conv3(v_in, fast.v_conv)[0])
-    q, k = F.normalize(fast._heads(q_in), dim=-1), F.normalize(fast._heads(k_in), dim=-1)
+    q, k = F.normalize(fast._heads(q_in), dim=-1, eps=1e-4), F.normalize(fast._heads(k_in), dim=-1, eps=1e-4)
     v = fast._heads(v_in)
     alpha = torch.sigmoid(fast.alpha_proj(xn)).transpose(1, 2)
     beta = (2.0 * torch.sigmoid(fast.beta_proj(xn))).transpose(1, 2).clamp(max=1.95)
@@ -31,9 +31,9 @@ def sequential_reference(fast: GatedDeltaFastWeights, x: torch.Tensor):
         out.append(torch.einsum("bhij,bhj->bhi", w, q[:, :, t]))
     read = fast.out_norm(torch.stack(out, dim=2)).transpose(1, 2).flatten(2)
     proj = fast.o_proj(read * F.silu(fast.g_proj(xn)))
-    if fast.res_scale is not None:
-        return x + fast.res_scale * proj, w
-    return x + torch.tanh(fast.fast_gate) * proj, w
+    if fast.fast_gate is not None:
+        return x + torch.tanh(fast.fast_gate) * proj, w
+    return x + proj, w
 
 
 @pytest.fixture
