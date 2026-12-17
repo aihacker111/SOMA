@@ -366,3 +366,42 @@ def test_column_muon_balances_3d_blocks_and_2d_tracts():
     assert 0.14e-3 < rms["tract_down"] < 0.26e-3 and 0.14e-3 < rms["tract_up"] < 0.26e-3
     assert 0.20e-3 < rms["col_w"] < 0.36e-3
     assert rms["col_w"] > rms["tract_down"] * 1.15
+
+
+def test_static_kv_cache_and_per_layer_checkpointing_preserve_exact_values_and_grads():
+    """Static pre-allocated KV-cache matches full forward; per-layer multi-cell checkpointing preserves all grads."""
+    model = awake_organism(init_cells=4, default_loops=4, branch_loops=2)
+    x = random_ids(2, 32)
+    mem_state = model.encode_memory(random_ids(2, 16))
+
+    with torch.no_grad():
+        full = model(x, loops=4, mem_state=mem_state)
+        prefill = model(x[:, :13], loops=4, mem_state=mem_state, use_cache=True, max_cache_len=40)
+        assert prefill.cache is not None and prefill.cache.loop_caches[0][0].length == 13
+        chunks = [prefill.logits]
+        cache = prefill.cache
+        for t in range(13, x.shape[1]):
+            step_out = model(x[:, t : t + 1], loops=4, cache=cache, use_cache=True)
+            cache = step_out.cache
+            chunks.append(step_out.logits)
+        static_logits = torch.cat(chunks, dim=1)
+    assert torch.allclose(static_logits, full.logits, atol=1e-4)
+
+    # Per-layer checkpointing at K=4 must match uncheckpointed gradients on mother AND daughter organs
+    from dataclasses import replace as dc_replace
+    m_no_ckpt = copy.deepcopy(model).train()
+    m_no_ckpt.cfg = dc_replace(m_no_ckpt.cfg, grad_checkpoint=False, knockout_prob=0.0, eq_noise_std=0.0, async_fire_prob=1.0)
+    m_ckpt = copy.deepcopy(m_no_ckpt).train()
+    m_ckpt.cfg = dc_replace(m_ckpt.cfg, grad_checkpoint=True)
+
+    y = random_ids(2, 32)
+    out_a = m_no_ckpt(x, target_ids=y, loops=4, enable_knockout=False)
+    (out_a.lm_loss + 0.1 * out_a.diff_loss).backward()
+    out_b = m_ckpt(x, target_ids=y, loops=4, enable_knockout=False)
+    (out_b.lm_loss + 0.1 * out_b.diff_loss).backward()
+
+    for name in ("d_q_up", "d_v_up", "d_niche_gate", "engine.morph_proj.weight", "engine.alive_head.weight"):
+        ga = dict(m_no_ckpt.named_parameters())[name].grad
+        gb = dict(m_ckpt.named_parameters())[name].grad
+        assert ga is not None and gb is not None and ga.norm().item() > 0.0
+        assert torch.allclose(ga, gb, atol=1e-4, rtol=1e-3), name

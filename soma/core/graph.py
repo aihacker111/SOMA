@@ -113,7 +113,12 @@ class CorticalEngine(nn.Module):
             weights = y.new_zeros((bsz, k_cells, seq_len))
             weights[:, forced_cell] = 1.0
         else:
-            logits = self.alive_head(torch.cat([y, self._identity(y, dna)], dim=-1)).squeeze(-1).float()
+            proj = self.morph_proj(y)
+            ident = proj + dna.to(y.dtype)[None, :, None, :]
+            logits = self.alive_head(torch.cat([y, ident], dim=-1)).squeeze(-1).float()
+            # Bilinear token-to-DNA routing (+0 params, exact newborn invariance): breaks linear cancellation so
+            # tokens immediately route to distinct cells after mitosis (`I(X;C) > 0`) instead of constant weights.
+            logits = logits + (proj.float() * dna.float()[None, :, None, :]).sum(dim=-1)
             logits = logits + alive_bias.float()[None, :, None]
             if cell_energy is not None and self.energy_vote_scale is not None:
                 # Lower energy -> deeper attractor basin -> higher specialist confidence.

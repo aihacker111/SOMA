@@ -242,6 +242,23 @@ def causal_attention(
     return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=causal)
 
 
+_CAUSAL_MASK_CACHE: dict[Tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _causal_mask(device: torch.device, size: int) -> torch.Tensor:
+    """Cached lower-triangular causal bool mask `(size, size)` to avoid repeated allocations per layer/loop."""
+    for (dev, cap), mask in _CAUSAL_MASK_CACHE.items():
+        if dev == device and cap >= size:
+            return mask[:size, :size]
+    cap = max(size, 256)
+    mask = torch.ones((cap, cap), device=device, dtype=torch.bool).tril()
+    # Replace smaller cached masks for the same device so memory stays bounded
+    for key in [k for k in _CAUSAL_MASK_CACHE if k[0] == device]:
+        del _CAUSAL_MASK_CACHE[key]
+    _CAUSAL_MASK_CACHE[(device, cap)] = mask
+    return mask[:size, :size]
+
+
 def forgetting_causal_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -262,8 +279,9 @@ def forgetting_causal_attention(
     t_k = k.shape[2]
     g_key = g_q if g_k is None else g_k
 
-    # Separable log-decay bias: (N, H, T_q, T_k) — for incremental T_q=1 this is just (N, H, 1, T_k)!
-    bias = (g_q.float().unsqueeze(-1) - g_key.float().unsqueeze(-2)).clamp(min=-60.0, max=0.0)
+    # Subtract in FP32 to avoid cumulative cancellation, then immediately cast to q.dtype before masking
+    # so BF16 training avoids allocating a second giant FP32 (N, H, T, T) buffer.
+    bias = (g_q.float().unsqueeze(-1) - g_key.float().unsqueeze(-2)).clamp(min=-60.0, max=0.0).to(q.dtype)
 
     if attn_mask is not None:
         if attn_mask.shape[0] != n_batch:
@@ -272,11 +290,11 @@ def forgetting_causal_attention(
     elif t_q > 1:
         # Causal mask aligned to the right edge when t_k >= t_q (prefill or chunked decode)
         offset = t_k - t_q
-        causal = torch.ones((t_q, t_k), device=q.device, dtype=torch.bool).tril(diagonal=offset)
+        causal = _causal_mask(q.device, t_k)[offset:]
         bias = bias.masked_fill(~causal[None, None], float("-inf"))
 
     k_rep, v_rep = _repeat_kv(k, v, n_heads)
-    return F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=bias.to(q.dtype), is_causal=False)
+    return F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=bias, is_causal=False)
 
 
 def selective_causal_attention(

@@ -16,8 +16,8 @@ from ..corpus.prepare import PRETRAIN_TRAIN, PRETRAIN_VAL, SFT_TRAIN, SFT_VAL
 from ..corpus.tokenizer import SingleDigitBPETokenizer
 from ..utils import LiveProgressBar, RuntimeDevice, autocast_context
 from .common import (
-    EVAL_SEED, RunRecorder, make_scaler, mean, require_finite, resolve_steps, run_batch, sample_train_loops,
-    wsd_multiplier,
+    EVAL_SEED, RunRecorder, compile_cortex_blocks, make_scaler, mean, require_finite, resolve_steps, run_batch,
+    sample_train_loops, wsd_multiplier,
 )
 from .optim import build_optimizer
 
@@ -25,11 +25,8 @@ _EVAL_BATCHES = 4
 
 
 def _compile_blocks(model: SOMAOrganism) -> None:
-    """Compile fixed-shape blocks one by one: compiling the whole loop would recompile for every depth."""
-    model.memory = torch.compile(model.memory)
-    model.motor = torch.compile(model.motor)
-    for i, layer in enumerate(model.core_layers):
-        model.core_layers[i] = torch.compile(layer)
+    """Compile cortical blocks with dynamic shapes (skips sensory memory to avoid state=None/SOMAState recompile churn)."""
+    compile_cortex_blocks(model, dynamic=True)
 
 
 @torch.no_grad()

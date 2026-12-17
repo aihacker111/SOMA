@@ -101,7 +101,9 @@ def make_child(
         for name in ("d_q_up", "d_v_up", "d_niche_gate"):
             private[name] *= output_scale
     else:
-        init_std = 0.04 / math.sqrt(d)
+        # Standard 1/sqrt(d) fan-in scale while output projections (d_q_up, d_v_up, d_niche_gate, d_persona)
+        # start at exact 0.0: preserves exact newborn invariance while giving 25x stronger initial gradients.
+        init_std = 1.0 / math.sqrt(d)
         inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
         if model.cfg.dam_mode == "hybrid":
             b0 = [inv_sp(4.0), inv_sp(1.15)]

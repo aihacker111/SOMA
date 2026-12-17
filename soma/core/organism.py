@@ -164,7 +164,7 @@ class SOMAOrganism(nn.Module):
 
         # Private daughter weights: low-rank Q/V lenses on attention layers + specialized DenseAM prototype bank
         n, n_attn, r, m_niche = k - 1, len(self._attn_layer_indices), c.lens_rank, c.niche_memories
-        std = 0.04 / math.sqrt(d)
+        std = 1.0 / math.sqrt(d)
         self.d_q_down = nn.Parameter(torch.randn(n, n_attn, d, r) * std)
         self.d_q_up = nn.Parameter(torch.zeros(n, n_attn, r, d))
         self.d_v_down = nn.Parameter(torch.randn(n, n_attn, d, r) * std)
@@ -383,6 +383,7 @@ class SOMAOrganism(nn.Module):
         return_streams: bool = False,
         cache: Optional[SOMACache] = None,
         use_cache: bool = False,
+        max_cache_len: Optional[int] = None,
         pad_id: int = 0,
         bos_id: int = 1,
     ) -> SOMAOutput:
@@ -452,6 +453,7 @@ class SOMAOrganism(nn.Module):
             live: Optional[torch.Tensor],
             multi_cell: bool,
             prev_layer_caches: Optional[List[Optional[LayerCache]]] = None,
+            ckpt_per_layer: bool = False,
         ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[List[Optional[LayerCache]]]]:
             anc = anchors_cells if multi_cell else anchors_stem
             h = self.loop_norm(z + anc if step_cue is None else z + anc + step_cue)
@@ -471,11 +473,37 @@ class SOMAOrganism(nn.Module):
             for idx, (layer, private) in enumerate(zip(self.core_layers, d_list)):
                 want_e = multi_cell and need_cell_energy and layer.is_dam
                 l_cache = None if prev_layer_caches is None else prev_layer_caches[idx]
-                h, e_layer, next_l_cache = layer(
-                    h, percept.cos, percept.sin, private, a_mask, percept.doc_starts, tok_valid,
-                    return_energy=want_e, temp_scale=t_scale if layer.is_dam else None,
-                    layer_cache=l_cache, use_cache=caching,
-                )
+                if ckpt_per_layer:
+                    ts_arg = t_scale if layer.is_dam else None
+
+                    def _run_layer(h_in: torch.Tensor, _layer=layer, _priv=private, _we=want_e, _ts=ts_arg):
+                        if torch.is_autocast_enabled(h_in.device.type):
+                            with torch.amp.autocast(
+                                device_type=h_in.device.type,
+                                dtype=torch.get_autocast_dtype(h_in.device.type),
+                                cache_enabled=False,
+                            ):
+                                h_out, e_out, _ = _layer(
+                                    h_in, percept.cos, percept.sin, _priv, a_mask, percept.doc_starts, tok_valid,
+                                    return_energy=_we, temp_scale=_ts,
+                                )
+                                return (h_out, e_out) if e_out is not None else (h_out,)
+                        h_out, e_out, _ = _layer(
+                            h_in, percept.cos, percept.sin, _priv, a_mask, percept.doc_starts, tok_valid,
+                            return_energy=_we, temp_scale=_ts,
+                        )
+                        return (h_out, e_out) if e_out is not None else (h_out,)
+
+                    res = checkpoint(_run_layer, h, use_reentrant=False)
+                    h = res[0]
+                    e_layer = res[1] if len(res) > 1 else None
+                    next_l_cache = None
+                else:
+                    h, e_layer, next_l_cache = layer(
+                        h, percept.cos, percept.sin, private, a_mask, percept.doc_starts, tok_valid,
+                        return_energy=want_e, temp_scale=t_scale if layer.is_dam else None,
+                        layer_cache=l_cache, use_cache=caching, max_cache_len=max_cache_len,
+                    )
                 if next_caches is not None:
                     next_caches.append(next_l_cache)
                 if e_layer is not None:
@@ -571,10 +599,16 @@ class SOMAOrganism(nn.Module):
 
             with torch.set_grad_enabled(torch.is_grad_enabled() and step >= grad_start):
                 if use_ckpt and step >= grad_start:
-                    z_new, affinity, cell_energy = checkpoint(
-                        ckpt_step, s.z, step_cue, live, multi, use_reentrant=False
-                    )
-                    step_caches = None
+                    if multi and k_cells > 1:
+                        # Per-layer checkpointing on multi-cell loops keeps peak FoX O(T^2) VRAM 4x lower
+                        z_new, affinity, cell_energy, step_caches = cortical_step(
+                            s.z, step_cue, live, multi, None, ckpt_per_layer=True
+                        )
+                    else:
+                        z_new, affinity, cell_energy = checkpoint(
+                            ckpt_step, s.z, step_cue, live, multi, use_reentrant=False
+                        )
+                        step_caches = None
                 else:
                     z_new, affinity, cell_energy, step_caches = cortical_step(s.z, step_cue, live, multi, prev_lc)
                 if caching and step_caches is not None:

@@ -107,6 +107,19 @@ class RunRecorder:
         save_checkpoint(self.model, path, self.tokenizer, meta={"stage": self.stage, "step": step, **meta})
 
 
+def compile_cortex_blocks(model: SOMAOrganism, dynamic: bool = True) -> None:
+    """Compile fixed-module cortical blocks with symbolic shapes and headroom for K=1..max_cells."""
+    try:
+        import torch._dynamo as dynamo
+
+        dynamo.config.cache_size_limit = max(int(dynamo.config.cache_size_limit), 32)
+    except Exception:
+        pass
+    model.motor = torch.compile(model.motor, dynamic=dynamic)
+    for i, layer in enumerate(model.core_layers):
+        model.core_layers[i] = torch.compile(layer, dynamic=dynamic)
+
+
 def mean(values) -> float:
     values = list(values)
     return sum(values) / max(len(values), 1)

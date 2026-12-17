@@ -27,12 +27,17 @@ from .primitives import (
 
 @dataclass
 class LayerCache:
-    """Exact incremental state for one cortical layer at one loop depth."""
+    """Exact incremental state for one cortical layer at one loop depth.
+
+    When `length` is set, `k`/`v`/`g` are pre-allocated static buffers updated in-place up to `length`
+    (zero `torch.cat` allocations during autoregressive rollouts).
+    """
 
     delta: Optional[DeltaCache] = None
-    k: Optional[torch.Tensor] = None  # (N, n_kv_heads, T, head_dim)
-    v: Optional[torch.Tensor] = None  # (N, n_kv_heads, T, head_dim)
-    g: Optional[torch.Tensor] = None  # (N, n_heads, T) float32 cumulative log-forget gate (FoX)
+    k: Optional[torch.Tensor] = None  # (N, n_kv_heads, T_or_Cap, head_dim)
+    v: Optional[torch.Tensor] = None  # (N, n_kv_heads, T_or_Cap, head_dim)
+    g: Optional[torch.Tensor] = None  # (N, n_heads, T_or_Cap) float32 cumulative log-forget gate (FoX)
+    length: Optional[int] = None
 
 
 class DaughterWeights(NamedTuple):
@@ -666,6 +671,7 @@ class UnifiedAssociativeLayer(nn.Module):
         init_fast_state: Optional[torch.Tensor] = None,
         layer_cache: Optional[LayerCache] = None,
         use_cache: bool = False,
+        max_cache_len: Optional[int] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[LayerCache]]:
         """`z`: (B, K, T, D). Returns `(z_out, cell_energy (B, K, T) or None, next_layer_cache)`."""
         bsz, k_cells, seq_len, dim = z.shape
@@ -715,11 +721,31 @@ class UnifiedAssociativeLayer(nn.Module):
             k_h = apply_rope(self.k_norm(split_heads(k.flatten(0, 1), self.n_kv_heads)), cos, sin)
             v_h = split_heads(v.flatten(0, 1), self.n_kv_heads)
 
+            cache_k_buf: Optional[torch.Tensor] = None
+            cache_v_buf: Optional[torch.Tensor] = None
+            cache_len: Optional[int] = None
+            want_cache = use_cache or (layer_cache is not None)
             if layer_cache is not None and layer_cache.k is not None:
-                k_all = torch.cat([layer_cache.k, k_h], dim=2)
-                v_all = torch.cat([layer_cache.v, v_h], dim=2)
+                if layer_cache.length is not None and layer_cache.length + seq_len <= layer_cache.k.shape[2]:
+                    pos = layer_cache.length
+                    end = pos + seq_len
+                    layer_cache.k[:, :, pos:end] = k_h
+                    layer_cache.v[:, :, pos:end] = v_h
+                    cache_k_buf, cache_v_buf, cache_len = layer_cache.k, layer_cache.v, end
+                    k_all, v_all = cache_k_buf[:, :, :end], cache_v_buf[:, :, :end]
+                else:
+                    prev_k = layer_cache.k if layer_cache.length is None else layer_cache.k[:, :, : layer_cache.length]
+                    prev_v = layer_cache.v if layer_cache.length is None else layer_cache.v[:, :, : layer_cache.length]
+                    k_all = torch.cat([prev_k, k_h], dim=2)
+                    v_all = torch.cat([prev_v, v_h], dim=2)
             else:
                 k_all, v_all = k_h, v_h
+                if want_cache and max_cache_len is not None and max_cache_len >= seq_len:
+                    cache_k_buf = k_h.new_empty(k_h.shape[0], k_h.shape[1], max_cache_len, k_h.shape[3])
+                    cache_v_buf = v_h.new_empty(v_h.shape[0], v_h.shape[1], max_cache_len, v_h.shape[3])
+                    cache_k_buf[:, :, :seq_len] = k_h
+                    cache_v_buf[:, :, :seq_len] = v_h
+                    cache_len = seq_len
 
             if self.mixer_type == "fox":
                 log_f = F.logsigmoid(self.f_proj(h.flatten(0, 1)).float()).transpose(1, 2)  # (N, H, T)
@@ -728,23 +754,46 @@ class UnifiedAssociativeLayer(nn.Module):
                 if tv_k is not None:
                     log_f = log_f * tv_k.float().unsqueeze(1)
                 g_new = log_f.cumsum(dim=-1)
+                cache_g_buf: Optional[torch.Tensor] = None
                 if layer_cache is not None and layer_cache.g is not None:
-                    g_new = g_new + layer_cache.g[:, :, -1:]
-                    g_all = torch.cat([layer_cache.g, g_new], dim=-1)
+                    if layer_cache.length is not None and cache_len is not None and cache_len <= layer_cache.g.shape[2]:
+                        pos = layer_cache.length
+                        g_new = g_new + layer_cache.g[:, :, pos - 1 : pos]
+                        layer_cache.g[:, :, pos:cache_len] = g_new
+                        cache_g_buf = layer_cache.g
+                        g_all = cache_g_buf[:, :, :cache_len]
+                    else:
+                        prev_g = layer_cache.g if layer_cache.length is None else layer_cache.g[:, :, : layer_cache.length]
+                        g_new = g_new + prev_g[:, :, -1:]
+                        g_all = torch.cat([prev_g, g_new], dim=-1)
                 else:
                     g_all = g_new
+                    if cache_len is not None and max_cache_len is not None:
+                        cache_g_buf = g_new.new_empty(g_new.shape[0], g_new.shape[1], max_cache_len)
+                        cache_g_buf[:, :, :seq_len] = g_new
                 attn = forgetting_causal_attention(q_h, k_all, v_all, g_new, g_all, attn_mask)
-                if use_cache or layer_cache is not None:
-                    next_cache = LayerCache(k=k_all, v=v_all, g=g_all)
+                if want_cache:
+                    if cache_len is not None and cache_g_buf is not None:
+                        next_cache = LayerCache(k=cache_k_buf, v=cache_v_buf, g=cache_g_buf, length=cache_len)
+                    else:
+                        next_cache = LayerCache(k=k_all, v=v_all, g=g_all)
             elif self.mixer_type == "selective":
                 attn = selective_causal_attention(q_h, k_all, v_all, attn_mask, doc_starts, tok_valid)
-                if use_cache or layer_cache is not None:
-                    next_cache = LayerCache(k=k_all, v=v_all)
+                if want_cache:
+                    next_cache = (
+                        LayerCache(k=cache_k_buf, v=cache_v_buf, length=cache_len)
+                        if cache_len is not None
+                        else LayerCache(k=k_all, v=v_all)
+                    )
             else:
                 causal_flag = (attn_mask is None) and (q_h.shape[2] == k_all.shape[2])
                 attn = causal_attention(q_h, k_all, v_all, attn_mask, is_causal=causal_flag)
-                if use_cache or layer_cache is not None:
-                    next_cache = LayerCache(k=k_all, v=v_all)
+                if want_cache:
+                    next_cache = (
+                        LayerCache(k=cache_k_buf, v=cache_v_buf, length=cache_len)
+                        if cache_len is not None
+                        else LayerCache(k=k_all, v=v_all)
+                    )
 
             mixed = self.o_proj(merge_heads(attn))
             z = z + self.attn_post_norm(mixed).view(bsz, k_cells, seq_len, dim)

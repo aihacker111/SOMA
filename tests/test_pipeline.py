@@ -80,6 +80,67 @@ def test_unified_evolve_rl_grows_cells_and_trains_with_frozen_k1_anchor(cpu, dat
     assert loaded.num_cells == 3
 
 
+def test_evolve_rl_dpo_micro_batch_exact_and_daughters_differentiate(cpu, tokenizer):
+    """DPO micro-batching must match full-batch updates, and bilinear routing + growth LR must yield I(X;C) > 0."""
+    import copy
+    from soma.core.morphogenesis import bud_cell
+    from soma.corpus.loaders import PreferenceBatch
+    from soma.training.common import make_scaler
+    from soma.training.evolution import CorticalEvolutionEngine
+    from soma.training.optim import build_optimizer
+
+    torch.manual_seed(0)
+    cfg = tiny_config(vocab_size=tokenizer.vocab_size, default_loops=2, branch_loops=1)
+    base = SOMAOrganism(cfg)
+    bud_cell(base, parent=0, mutation_std=0.025, seed=7)
+    ref = copy.deepcopy(base).eval().requires_grad_(False)
+
+    prompt = torch.randint(12, 80, (4, 8))
+    chosen = torch.cat([prompt, torch.randint(12, 30, (4, 20))], dim=1)
+    rejected = torch.cat([prompt, torch.randint(80, 200, (4, 24))], dim=1)
+    # Pad first two rows to test `_trim_pad` invariance
+    chosen[:2, -4:] = tokenizer.PAD_ID
+    rejected[:2, -6:] = tokenizer.PAD_ID
+    batch = PreferenceBatch(torch.full((4,), 8, dtype=torch.long), chosen, rejected)
+
+    # 1. Exact micro-batch equivalence on an awake K=2 organism (micro_batch=2 vs full batch=4 when diff_weight=0)
+    awake = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=2, default_loops=2, branch_loops=1)
+    with deterministic_cortex(awake):
+        ref_awake = copy.deepcopy(awake).eval().requires_grad_(False)
+        m_full, m_mb = copy.deepcopy(awake), copy.deepcopy(awake)
+        for m, mb in ((m_full, 4), (m_mb, 2)):
+            opt = torch.optim.SGD(m.parameters(), lr=1e-2)
+            evolve_rl._dpo_step(
+                m, ref_awake, opt, make_scaler(cpu), CorticalEvolutionEngine(cpu, 0), batch,
+                tokenizer.PAD_ID, 2, 2.0, 0.0, mb, False, 1, cpu,
+            )
+    for (n, pa), (_, pb) in zip(m_full.named_parameters(), m_mb.named_parameters()):
+        assert torch.allclose(pa, pb, atol=1e-5), f"Micro-batch mismatch on {n}: max={(pa - pb).abs().max().item():.2e}"
+
+    # 2. Post-mitosis specialization: I(X;C) > 0, ATP separates, and DPO acc rises with growth_lr_scale=6.0
+    m = copy.deepcopy(base)
+    opt = build_optimizer(
+        m, lr=2e-4, weight_decay=1e-4, use_muon=False,
+        family_scales={"mother": 0.65, "shell": 0.75, "memory": 0.85, "growth": 6.0},
+    )
+    eng = CorticalEvolutionEngine(cpu, 0)
+    scaler = make_scaler(cpu)
+    accs = []
+    for step in range(1, 16):
+        acc = evolve_rl._dpo_step(
+            m, ref, opt, scaler, eng, batch, tokenizer.PAD_ID, 2, 2.0, 0.10, 2, False, step, cpu
+        )
+        accs.append(acc)
+    with torch.no_grad():
+        out = m.eval()(chosen[:, :-1], loops=2, enable_knockout=False)
+    # Verify RL-ATP actually separates when advantage contrasts winning vs losing rollouts
+    eng.metabolize_rl(m, out.alive_weights, torch.tensor([1.5, 1.5, -1.5, -1.5]), (chosen[:, 1:] != tokenizer.PAD_ID).float())
+    assert out.mi_xc > 0.01, f"Expected I(X;C) > 0.01 after differentiation, got {out.mi_xc}"
+    assert float(m.d_q_up.norm()) > 0.05
+    assert float(m.cell_atp.max() - m.cell_atp.min()) > 1e-3, f"Expected ATP separation, got {m.cell_atp.tolist()}"
+    assert accs[-1] >= 0.75, f"Expected DPO acc >= 75%, got {accs}"
+
+
 def test_replay_resumes_from_a_stored_state(rng):
     model = awake_organism(init_cells=3).train()
     x = random_ids(4, 20)

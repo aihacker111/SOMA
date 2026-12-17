@@ -199,6 +199,7 @@ def _decode_branches_fast(
                 out = model(
                     prefill_inp, loops=loops, mem_state=mem_state, forced_cell=forced_cell,
                     init_noise_std=noise, enable_knockout=False, record_trace=False, use_cache=True,
+                    max_cache_len=len(prompt_row) + max_new_tokens,
                 )
                 cache = out.cache
                 logits = out.logits[:, -1].float()
@@ -262,7 +263,7 @@ def _decode_branches_fast(
 
             finished = finished | (active & is_stop)
             last_tok = torch.where(emit, tokens, pad_t)
-            if (step + 1) % 8 == 0 and bool(finished.all()):
+            if (step + 1) % 4 == 0 and bool(finished.all()):
                 break
     finally:
         model.train(was_training)
@@ -524,17 +525,21 @@ def score_responses(
     pad_id: int = 0,
     loops: Optional[int] = None,
     mem_state: Optional[SOMAState] = None,
+    compute_entropy: bool = True,
 ) -> ResponseScore:
     """Log-probabilities of the response part of `prompt + response` sequences (used by GRPO, DPO, and evolve-rl)."""
     inputs, targets = full_ids[:, :-1], full_ids[:, 1:]
     out = model(inputs, loops=loops, mem_state=mem_state, init_noise_std=0.0, enable_knockout=False, pad_id=pad_id)
-    log_p = F.log_softmax(out.logits.float(), dim=-1)
-    token_lp = log_p.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-
     position = torch.arange(targets.shape[1], device=targets.device).unsqueeze(0)
     mask = ((position >= prompt_lens.unsqueeze(1) - 1) & (targets != pad_id)).float()
+    if compute_entropy:
+        log_p = F.log_softmax(out.logits.float(), dim=-1)
+        token_lp = log_p.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        entropy = (-(log_p.exp() * log_p).sum(dim=-1) * mask).sum() / mask.sum().clamp(min=1.0)
+    else:
+        token_lp = -F.cross_entropy(out.logits.float().transpose(1, 2), targets, reduction="none")
+        entropy = token_lp.new_zeros(())
     sum_lp = (token_lp * mask).sum(dim=1)
-    entropy = (-(log_p.exp() * log_p).sum(dim=-1) * mask).sum() / mask.sum().clamp(min=1.0)
     return ResponseScore(
         sum_lp / mask.sum(dim=1).clamp(min=1.0), sum_lp, entropy, token_lp, mask, out.alive_weights, out.diff_loss
     )

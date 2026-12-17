@@ -112,7 +112,7 @@ def cmd_evolve_rl(args: argparse.Namespace) -> None:
     tokenizer = load_tokenizer(Path(args.init_from))
     result = run_evolve_rl(
         model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
-        **stage_settings(config, "evolve_rl", args),
+        use_compile=args.compile, **stage_settings(config, "evolve_rl", args),
     )
     print(f"\nUnified Stage 2 (evolve-rl) done: {result}\nBest checkpoint: {args.run_dir}")
 
@@ -233,8 +233,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = command("evolve-rl", cmd_evolve_rl, "stage 2 (unified): RL (GRPO+DPO) + natural selection mitosis/apoptosis (K=1->K=4)", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 1 run directory")
     p.add_argument("--run-dir", default="runs/v6_stage2_evolved_rl")
-    _add_overrides(p, steps=int, grpo_group=int, lr=float, kl_beta=float, dpo_beta=float, dpo_batch_size=int,
-                   verifiable_prob=float, recall_prob=float, diff_weight=float, target_cells=int,
+    p.add_argument("--compile", action="store_true", help="torch.compile cortical blocks with dynamic shapes (CUDA)")
+    _add_overrides(p, steps=int, grpo_group=int, lr=float, growth_lr_scale=float, kl_beta=float, dpo_beta=float,
+                   dpo_batch_size=int, dpo_micro_batch=int, grpo_micro_batch=int, verifiable_prob=float,
+                   recall_prob=float, diff_weight=float, guided_fail_weight=float, target_cells=int,
                    tournament_candidates=int, apoptosis_every=int, es_every=int, es_pop=int,
                    loops=int, rollout_tokens=int, eval_every=int, save_every=int)
 
