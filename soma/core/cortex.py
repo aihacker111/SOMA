@@ -361,6 +361,48 @@ class MHGatedDAMFFN(nn.Module):
         return out, out_e
 
 
+class ParallelSwiGLUDAMFFN(nn.Module):
+    """Parallel Monarch SwiGLU + 8-Column Compositional DenseAM FFN.
+
+    Combines SwiGLU's high-capacity nonlinear feature mixing (LM sharpness) with MHGatedDAMFFN's
+    combinatorial associative retrieval and exact free-energy landscape (reasoning, proactive-interference
+    resistance, epigenetic beta_k specialization, and energy-guided cell consensus).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        mlp_hidden: int,
+        n_memories_per_head: int = 512,
+        n_mem_heads: int = 8,
+        mode: str = "hybrid",
+        n_columns: int = 1,
+        tract_rank: int = 0,
+        ffn_tract_rank: int = 0,
+        use_column_mix: bool = True,
+    ) -> None:
+        super().__init__()
+        self.swiglu = SwiGLU(
+            d_model, mlp_hidden, n_columns=n_columns, tract_rank=ffn_tract_rank, use_column_mix=use_column_mix
+        )
+        self.dam = MHGatedDAMFFN(
+            d_model, n_memories_per_head=n_memories_per_head, n_mem_heads=n_mem_heads, mode=mode,
+            n_columns=n_columns, tract_rank=tract_rank, use_column_mix=use_column_mix,
+        )
+        self.dam_gate = nn.Parameter(torch.full((d_model,), 0.40))
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        h_dam: Optional[torch.Tensor] = None,
+        return_energy: bool = False,
+        temp_scale: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        u = unit_rms(h.float()).to(h.dtype) if h_dam is None else h_dam
+        dam_out, energy = self.dam(u, return_energy=return_energy, temp_scale=temp_scale)
+        return self.swiglu(h) + torch.tanh(self.dam_gate).to(h.dtype) * dam_out, energy
+
+
 def _daughter_niche_dam(
     h_d: torch.Tensor,
     xi: torch.Tensor,
@@ -512,7 +554,7 @@ class UnifiedAssociativeLayer(nn.Module):
         super().__init__()
         if mixer_type not in ("deltanet", "fox", "selective", "standard"):
             raise ValueError(f"Unknown mixer_type={mixer_type!r}")
-        if ffn_type not in ("mh_gdam", "hetero_dam", "hybrid_dam", "swiglu"):
+        if ffn_type not in ("parallel_mh", "mh_gdam", "hetero_dam", "hybrid_dam", "swiglu"):
             raise ValueError(f"Unknown ffn_type={ffn_type!r}")
         if d_model % n_heads or n_heads % n_kv_heads:
             raise ValueError("d_model must be divisible by n_heads, and n_heads by n_kv_heads")
@@ -567,17 +609,24 @@ class UnifiedAssociativeLayer(nn.Module):
                 self.f_proj = None
 
         self.ffn_pre_norm = RMSNorm(d_model)
-        if ffn_type == "mh_gdam":
+        if ffn_type in ("parallel_mh", "mh_gdam"):
             if n_cols > 1:
                 n_mem_heads = n_cols
                 m_h = max(32, n_memories // n_mem_heads)
             else:
                 n_mem_heads = 4
                 m_h = max(64, (n_memories - 2 * d_model) // 2) if n_memories > 2 * d_model else max(32, n_memories // 4)
-            self.ffn = MHGatedDAMFFN(
-                d_model, n_memories_per_head=m_h, n_mem_heads=n_mem_heads, mode=dam_mode,
-                n_columns=n_cols, tract_rank=tract_rank, use_column_mix=use_column_mix,
-            )
+            if ffn_type == "parallel_mh":
+                self.ffn = ParallelSwiGLUDAMFFN(
+                    d_model, mlp_hidden, n_memories_per_head=m_h, n_mem_heads=n_mem_heads, mode=dam_mode,
+                    n_columns=n_cols, tract_rank=tract_rank, ffn_tract_rank=ffn_tract_rank,
+                    use_column_mix=use_column_mix,
+                )
+            else:
+                self.ffn = MHGatedDAMFFN(
+                    d_model, n_memories_per_head=m_h, n_mem_heads=n_mem_heads, mode=dam_mode,
+                    n_columns=n_cols, tract_rank=tract_rank, use_column_mix=use_column_mix,
+                )
         elif ffn_type == "hetero_dam":
             self.ffn = HeteroDAMFFN(d_model, n_memories=max(64, n_memories // 2), mode=dam_mode)
         elif ffn_type == "hybrid_dam":
@@ -594,7 +643,7 @@ class UnifiedAssociativeLayer(nn.Module):
 
     @property
     def is_dam(self) -> bool:
-        return self.ffn_type in ("mh_gdam", "hetero_dam", "hybrid_dam")
+        return self.ffn_type in ("parallel_mh", "mh_gdam", "hetero_dam", "hybrid_dam")
 
     @staticmethod
     def _add_to_daughters(x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
@@ -704,7 +753,9 @@ class UnifiedAssociativeLayer(nn.Module):
         h_dam = unit_rms(h.float()).to(dtype) if (self.is_dam or has_niche) else h
 
         cell_energy: Optional[torch.Tensor] = None
-        if self.is_dam:
+        if self.ffn_type == "parallel_mh":
+            ffn, cell_energy = self.ffn(h, h_dam=h_dam, return_energy=return_energy, temp_scale=temp_scale)
+        elif self.is_dam:
             ffn, cell_energy = self.ffn(h_dam, return_energy=return_energy, temp_scale=temp_scale)
         else:
             ffn = self.ffn(h)

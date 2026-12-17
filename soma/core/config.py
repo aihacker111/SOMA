@@ -22,9 +22,9 @@ class SOMAConfig:
     n_columns: int = 8                # 1 = dense projections; >1 = G cortical columns + Monarch association fibers
     tract_rank: int = 16              # global white-matter tract rank for CorticalColumnLinear
     ffn_tract_rank: int = 32          # nonlinear white-matter tract rank for CorticalColumnSwiGLU
-    use_column_mix: bool = True       # 0-param Monarch cortico-cortical association-fiber column mixing
+    use_column_mix: bool = True       # 0-param 50/50 Monarch cortico-cortical association-fiber column mixing
     n_heads: int = 8
-    n_kv_heads: int = 4
+    n_kv_heads: int = 2
     motor_mlp: int = 1024
 
     # Dual-tier sensory associative memory: Tier-1 O(d) Conv-DeltaNet + Tier-2 O(e^d) KV Episodic LSR2
@@ -37,17 +37,17 @@ class SOMAConfig:
     mem_slots: int = 12
     mem_slot_dim: int = 128
 
-    # Unified Associative Cortex (looped): 2L DeltaNet + 1L FoX + Compositional 8-Column MH-GDAM + Episodic LSR2
+    # Unified Associative Cortex (looped): 3L Forgetting Attention (FoX) + Parallel SwiGLU/8-Col MH-GDAM + Episodic LSR2
     core_layers: int = 3
-    core_arch: str = "hybrid"         # "hybrid" (DeltaNet -> FoX -> DeltaNet) | "all_fox" | "all_selective" | "all_standard"
-    core_mlp: int = 2560              # Monarch CorticalColumnSwiGLU hidden size on non-DAM layers (8 cols x 320)
-    core_memories: int = 7168         # Total MH-GDAM prototypes across n_columns heads (8 x 896 -> 896^8 states)
-    ffn_type: str = "sandwich_mh"     # "sandwich_mh" | "mh_gdam" | "sandwich" | "hetero_dam" | "hybrid_dam" | "swiglu"
+    core_arch: str = "all_fox"        # "all_fox" (3L FoX O(e^d)) | "hybrid" (DeltaNet -> FoX -> DeltaNet) | "all_selective" | "all_standard"
+    core_mlp: int = 2560              # Monarch CorticalColumnSwiGLU hidden size (8 cols x 320)
+    core_memories: int = 4096         # Parallel 8-Col MH-GDAM prototypes at L1 (8 x 512 -> 512^8 combinatorial states)
+    ffn_type: str = "parallel_mh"     # "parallel_mh" | "sandwich_mh" | "mh_gdam" | "sandwich" | "hetero_dam" | "hybrid_dam" | "swiglu"
     dam_mode: str = "hybrid"          # "hybrid" (LSE + Epanechnikov LSR2) | "lse" | "lsr"
     fox_min_halflife: float = 16.0
     fox_max_halflife: float = 2048.0
     niche_memories: int = 768         # per-daughter private columnar DenseAM prototypes (8 cols x 96)
-    lens_rank: int = 24               # per-daughter low-rank Q/V lenses on attention layer(s)
+    lens_rank: int = 12               # per-daughter low-rank Q/V lenses across all 3 FoX layers
     morph_dim: int = 32
     max_cells: int = 4
     init_cells: int = 1

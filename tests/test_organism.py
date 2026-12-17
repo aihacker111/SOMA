@@ -27,8 +27,8 @@ def shipped_config() -> dict:
 
 def test_shipped_config_has_the_documented_size():
     model = SOMAOrganism(SOMAConfig.from_dict(shipped_config()))
-    assert model.count_parameters() == 4_695_329
-    assert model.projected_parameters_at(4) == 4_975_001
+    assert model.count_parameters() == 4_645_201
+    assert model.projected_parameters_at(4) == 4_975_561
     while model.num_cells < 4:
         bud_cell(model)
     parts = model.parameter_breakdown()
@@ -36,12 +36,12 @@ def test_shipped_config_has_the_documented_size():
         "language_adapter", "motor_readout", "sensory_memory", "associative_cortex",
         "cortical_engine", "differentiated_cells",
     )
-    assert model.count_parameters() == 4_975_001 == sum(parts[k] for k in part_keys)
+    assert model.count_parameters() == 4_975_561 == sum(parts[k] for k in part_keys)
     assert model.count_parameters() <= model.cfg.param_cap
     reference = TransformerBaseline.matching(model.cfg, model.count_parameters())
     assert abs(reference.count_parameters() / model.count_parameters() - 1) < 0.01
     dense_256 = build_variant("dense_256", SOMAConfig.from_dict(shipped_config()))
-    assert dense_256.count_parameters() == 4_634_481
+    assert dense_256.count_parameters() == 4_608_017
 
 
 def test_config_mistakes_are_errors():
@@ -277,9 +277,10 @@ def test_checkpointing_works_under_autocast(cache):
 @pytest.mark.parametrize(
     "overrides,check_all_5_genes",
     [
+        ({"core_arch": "all_fox", "ffn_type": "parallel_mh", "dam_mode": "hybrid"}, True),
         ({"core_arch": "hybrid", "ffn_type": "sandwich_mh", "dam_mode": "hybrid"}, True),
         ({"n_columns": 1, "thalamus_dim": 0, "tract_rank": 0, "ffn_tract_rank": 0}, True),
-        ({"core_arch": "hybrid", "ffn_type": "swiglu", "dam_mode": "lse"}, False),
+        ({"core_arch": "all_fox", "ffn_type": "swiglu", "dam_mode": "lse"}, False),
         (
             {
                 "core_arch": "all_fox", "ffn_type": "hybrid_dam", "dam_mode": "hybrid",

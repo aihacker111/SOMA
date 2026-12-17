@@ -25,18 +25,19 @@ from .baseline import TransformerBaseline
 Model = Union[SOMAOrganism, TransformerBaseline]
 
 VARIANTS: Dict[str, Dict[str, Any]] = {
-    "full": {},                                                      # SOMA v6: d=512 8-Col Monarch + Thalamus 256 + DeltaNet/FoX/MH-GDAM
+    "full": {},                                                      # SOMA v6: d=512 8-Col Monarch All-FoX + Parallel SwiGLU/MH-GDAM + Thalamus 256
     "dense_256": {                                                   # Matched ~4.61M dense d=256 baseline (ablate Cortical Columns)
         "d_model": 256, "thalamus_dim": 0, "n_columns": 1, "tract_rank": 0, "ffn_tract_rank": 0,
-        "use_column_mix": False, "n_kv_heads": 2,
+        "use_column_mix": False, "n_kv_heads": 2, "core_arch": "hybrid", "ffn_type": "sandwich_mh",
         "motor_mlp": 384, "core_mlp": 1024, "core_memories": 2816, "niche_memories": 384, "lens_rank": 24,
     },
-    "no_monarch": {"use_column_mix": False},                         # Ablate 0-param Monarch association-fiber column mixing
+    "no_monarch": {"use_column_mix": False},                         # Ablate 0-param 50/50 Monarch association-fiber column mixing
     "no_tracts": {"tract_rank": 0, "ffn_tract_rank": 0},             # Ablate white-matter inter-column tracts
-    "all_fox": {"core_arch": "all_fox"},                             # Replace cortical DeltaNet layers with FoX attention
+    "hybrid_delta": {"core_arch": "hybrid"},                         # Replace L0/L2 FoX with cortical DeltaNet layers
     "all_selective": {"core_arch": "all_selective"},                 # v5.2 Selective Attention across all 3 core layers
     "all_standard": {"core_arch": "all_standard"},                   # Plain RoPE attention across all 3 core layers
-    "swiglu_core": {"ffn_type": "swiglu"},                           # Ablate MH-GDAM (all CorticalColumnSwiGLU FFNs)
+    "swiglu_core": {"ffn_type": "swiglu"},                           # Ablate Parallel MH-GDAM (pure Monarch ColSwiGLU FFNs)
+    "sandwich_mh": {"ffn_type": "sandwich_mh", "core_memories": 7168},  # Standalone MH-GDAM in L1 (without parallel SwiGLU)
     "sandwich_lse": {"ffn_type": "sandwich", "dam_mode": "lse"},     # Single-head Hetero-DAM LSE in middle layer
     "lse_only": {"dam_mode": "lse"},                                 # Ablate Epanechnikov LSR2 inside MH-GDAM (pure LSE)
     "lsr_only": {"dam_mode": "lsr"},                                 # Pure Epanechnikov LSR2 inside MH-GDAM

@@ -90,6 +90,8 @@ class SOMAOrganism(nn.Module):
             raise ValueError(f"Unknown core_arch={c.core_arch!r}")
 
         def _layer_ffn(idx: int) -> str:
+            if c.ffn_type == "parallel_mh":
+                return "parallel_mh" if idx == mid else "swiglu"
             if c.ffn_type == "sandwich_mh":
                 return "mh_gdam" if idx == mid else "swiglu"
             if c.ffn_type == "sandwich":
