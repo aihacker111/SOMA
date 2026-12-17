@@ -128,6 +128,162 @@ def _telemetry(out: SOMAOutput) -> Telemetry:
 
 
 @torch.no_grad()
+def _decode_branches_fast(
+    model: SOMAOrganism,
+    prompt_ids: Sequence[int],
+    temperatures: Sequence[float],
+    noise: Union[float, torch.Tensor],
+    max_new_tokens: int,
+    mem_state: Optional[SOMAState],
+    loops: Optional[int],
+    top_p: float,
+    repetition_penalty: float,
+    forced_cell: Optional[int],
+    think_mode: str,
+    think_budget: int,
+    stop_ids: Sequence[int],
+) -> List[_Branch]:
+    """Zero-sync-per-token vectorized GPU decoder for cached GRPO rollouts (mathematically exact)."""
+    device = next(model.parameters()).device
+    n_branches = len(temperatures)
+    stop_set = set(stop_ids)
+    forbidden = [t for t in _STRUCTURAL_IDS if t not in stop_set]
+    if think_mode == "off":
+        forbidden += [Tok.THINK_ID, Tok.END_THINK_ID]
+
+    n_forced = 1 if think_mode == "on" else 0
+    if mem_state is not None:
+        mem_state = mem_state.detach().to(device).expand(n_branches)
+
+    temps_t = torch.tensor(temperatures, dtype=torch.float32, device=device)
+    greedy_mask = temps_t <= 1e-4
+    all_greedy = bool(greedy_mask.all())
+    any_greedy = bool(greedy_mask.any())
+    inv_temps = (1.0 / temps_t.clamp_min(1e-4)).unsqueeze(1)
+    forbidden_t = torch.tensor(forbidden, dtype=torch.long, device=device)
+    stop_t = torch.tensor(sorted(stop_set), dtype=torch.long, device=device)
+
+    pad_t = torch.tensor(Tok.PAD_ID, dtype=torch.long, device=device)
+    neg1_t = torch.tensor(-1, dtype=torch.long, device=device)
+    end_think_t = torch.tensor(Tok.END_THINK_ID, dtype=torch.long, device=device)
+
+    gen_buf = torch.full((n_branches, max_new_tokens), Tok.PAD_ID, dtype=torch.long, device=device)
+    gen_len = torch.full((n_branches,), n_forced, dtype=torch.long, device=device)
+    recent = torch.full((n_branches, 48), -1, dtype=torch.long, device=device)
+    finished = torch.zeros(n_branches, dtype=torch.bool, device=device)
+    in_think = torch.full((n_branches,), think_mode == "on", dtype=torch.bool, device=device)
+    closed_think = torch.zeros(n_branches, dtype=torch.bool, device=device)
+    just_closed = torch.zeros(n_branches, dtype=torch.bool, device=device)
+    think_steps = torch.full((n_branches,), n_forced, dtype=torch.long, device=device)
+    res_sum = torch.zeros(n_branches, dtype=torch.float32, device=device)
+    step_cnt = torch.zeros(n_branches, dtype=torch.long, device=device)
+
+    rec_pos = 0
+    if n_forced:
+        gen_buf[:, 0] = Tok.THINK_ID
+        recent[:, 0] = Tok.THINK_ID
+        rec_pos = 1
+
+    prompt_row = [*prompt_ids, *([Tok.THINK_ID] if n_forced else [])]
+    prefill_inp = torch.tensor([prompt_row] * n_branches, dtype=torch.long, device=device)
+    last_tok = torch.full((n_branches,), Tok.PAD_ID, dtype=torch.long, device=device)
+    cache = None
+    stop_mask_v: Optional[torch.Tensor] = None
+    vocab_size = 0
+
+    was_training = model.training
+    model.eval()
+    try:
+        for step in range(max_new_tokens - n_forced):
+            if step == 0:
+                out = model(
+                    prefill_inp, loops=loops, mem_state=mem_state, forced_cell=forced_cell,
+                    init_noise_std=noise, enable_knockout=False, record_trace=False, use_cache=True,
+                )
+                cache = out.cache
+                logits = out.logits[:, -1].float()
+                vocab_size = logits.shape[-1]
+                stop_mask_v = torch.zeros(vocab_size, dtype=torch.bool, device=device)
+                stop_mask_v[stop_t] = True
+            else:
+                out = model(
+                    last_tok.unsqueeze(1), loops=loops, forced_cell=forced_cell,
+                    init_noise_std=noise, enable_knockout=False, record_trace=False, cache=cache,
+                )
+                cache = out.cache
+                logits = out.logits[:, 0].float()
+
+            logits.index_fill_(1, forbidden_t, float("-inf"))
+            block_stop = in_think | just_closed
+            if step == 0:
+                logits.index_fill_(1, stop_t, float("-inf"))
+            else:
+                logits = logits.masked_fill(block_stop.unsqueeze(1) & stop_mask_v.unsqueeze(0), float("-inf"))
+            logits[:, Tok.END_THINK_ID] = torch.where(in_think, logits[:, Tok.END_THINK_ID], float("-inf"))
+
+            if repetition_penalty > 1.0 and rec_pos > 0:
+                valid_r = recent >= 0
+                rep_mask = torch.zeros((n_branches, vocab_size + 1), dtype=torch.bool, device=device)
+                rep_mask.scatter_(1, torch.where(valid_r, recent, vocab_size), True)
+                rm = rep_mask[:, :vocab_size]
+                penalized = torch.where(logits > 0, logits / repetition_penalty, logits * repetition_penalty)
+                logits = torch.where(rm, penalized, logits)
+
+            if all_greedy:
+                tokens = logits.argmax(dim=-1)
+            else:
+                probs, order = torch.sort(F.softmax(logits * inv_temps, dim=-1), dim=-1, descending=True)
+                outside = probs.cumsum(dim=-1) - probs >= top_p
+                probs = probs.masked_fill(outside, 0.0)
+                sampled = order.gather(1, torch.multinomial(probs, 1)).squeeze(1)
+                tokens = torch.where(greedy_mask, logits.argmax(dim=-1), sampled) if any_greedy else sampled
+
+            force_close = in_think & (think_steps > think_budget)
+            tokens = torch.where(force_close, end_think_t, tokens)
+
+            active = ~finished
+            res_sum = res_sum + out.fp_residual_per_sample.float() * active.float()
+            step_cnt = step_cnt + active.long()
+
+            is_stop = stop_mask_v[tokens]
+            emit = active & (~is_stop)
+            pos = n_forced + step
+            gen_buf[:, pos] = torch.where(emit, tokens, pad_t)
+            gen_len = gen_len + emit.long()
+            recent[:, rec_pos % 48] = torch.where(emit, tokens, neg1_t)
+            rec_pos += 1
+
+            hit_end_think = emit & (tokens == Tok.END_THINK_ID)
+            hit_think = emit & (tokens == Tok.THINK_ID)
+            closed_think = closed_think | hit_end_think
+            in_think = (~closed_think) & (in_think | hit_think)
+            just_closed = torch.where(emit, tokens == Tok.END_THINK_ID, just_closed)
+            think_steps = think_steps + (emit & in_think).long()
+
+            finished = finished | (active & is_stop)
+            last_tok = torch.where(emit, tokens, pad_t)
+            if (step + 1) % 8 == 0 and bool(finished.all()):
+                break
+    finally:
+        model.train(was_training)
+
+    buf_cpu = gen_buf.tolist()
+    len_cpu = gen_len.tolist()
+    fin_cpu = finished.tolist()
+    res_cpu = res_sum.tolist()
+    cnt_cpu = step_cnt.tolist()
+    branches: List[_Branch] = []
+    for i in range(n_branches):
+        b = _Branch()
+        b.ids = buf_cpu[i][: len_cpu[i]]
+        b.finished = bool(fin_cpu[i])
+        b.residual = float(res_cpu[i])
+        b.steps = int(cnt_cpu[i])
+        branches.append(b)
+    return branches
+
+
+@torch.no_grad()
 def _decode_branches(
     model: SOMAOrganism,
     prompt_ids: Sequence[int],
@@ -144,6 +300,7 @@ def _decode_branches(
     stop_ids: Sequence[int] = DEFAULT_STOP_IDS,
     on_token: Optional[TokenCallback] = None,
     use_cache: bool = True,
+    fast_rollout: bool = False,
 ) -> Tuple[List[_Branch], Telemetry]:
     if think_mode not in THINK_MODES:
         raise ValueError(f"think_mode must be one of {THINK_MODES}, got {think_mode!r}.")
@@ -152,6 +309,21 @@ def _decode_branches(
         raise ValueError(f"The prompt ({len(prompt_ids)} tokens) leaves no room in a {model.cfg.max_seq_len}-token window.")
     max_new_tokens = min(max_new_tokens, room)
     think_budget = max_new_tokens // 2 if max_think_tokens is None else max_think_tokens
+
+    kv_cached = (
+        use_cache
+        and "forward" not in model.__dict__
+        and model.cfg.core_arch != "all_selective"
+        and not model.cfg.use_slots
+    )
+    if fast_rollout and kv_cached and on_token is None:
+        return (
+            _decode_branches_fast(
+                model, prompt_ids, temperatures, noise, max_new_tokens, mem_state, loops, top_p,
+                repetition_penalty, forced_cell, think_mode, think_budget, stop_ids,
+            ),
+            Telemetry(),
+        )
 
     device = next(model.parameters()).device
     n_branches = len(temperatures)
@@ -168,13 +340,6 @@ def _decode_branches(
     if mem_state is not None:
         mem_state = mem_state.detach().to(device).expand(n_branches)
 
-    # Exact per-loop KV + O(1) DeltaNet caching (disabled automatically for selective ablation or patched forward)
-    kv_cached = (
-        use_cache
-        and "forward" not in model.__dict__
-        and model.cfg.core_arch != "all_selective"
-        and not model.cfg.use_slots
-    )
     cache = None
 
     telemetry = Telemetry()
@@ -270,13 +435,15 @@ def generate_batch(
     max_think_tokens: Optional[int] = None,
     stop_ids: Sequence[int] = DEFAULT_STOP_IDS,
     use_cache: bool = True,
+    fast_rollout: bool = True,
 ) -> List[Generation]:
     """Sample `len(temperatures)` independent replies for the same prompt in one batched cached pass."""
     if not temperatures:
         return []
     branches, telemetry = _decode_branches(
         model, prompt_ids, temperatures, 0.0, max_new_tokens, mem_state, loops, top_p,
-        repetition_penalty, forced_cell, think_mode, max_think_tokens, stop_ids, None, use_cache=use_cache,
+        repetition_penalty, forced_cell, think_mode, max_think_tokens, stop_ids, None,
+        use_cache=use_cache, fast_rollout=fast_rollout,
     )
     typical = float(torch.tensor([len(b.ids) for b in branches], dtype=torch.float32).median())
     return [

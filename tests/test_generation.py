@@ -5,7 +5,7 @@ import torch
 from conftest import awake_organism, script_model, tiny_config
 
 from soma.core import SOMAOrganism
-from soma.core.generation import _Branch, generate, score_responses
+from soma.core.generation import _Branch, generate, generate_batch, score_responses
 from soma.interface.session import ChatSession, ChatSettings, MessageTooLong
 from soma.interface.terminal import ReplyPrinter, TerminalChat
 
@@ -48,6 +48,29 @@ def test_cached_generation_matches_uncached_exactly(tokenizer, cells):
     uncached = generate(model, prompt, max_new_tokens=18, loops=4, mem_state=state, temperature=0.0, use_cache=False)
     assert cached.gen_ids == uncached.gen_ids
     assert cached.ended_naturally == uncached.ended_naturally
+
+
+@pytest.mark.parametrize("think_mode", ["auto", "on", "off"])
+def test_fast_rollout_matches_reference_decoder_bit_for_bit(tokenizer, think_mode):
+    """Vectorized zero-sync GPU GRPO decoder must match the reference decoder identically."""
+    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=4, default_loops=4, branch_loops=2)
+    prompt = tokenizer.encode_prompt([{"role": "user", "content": "Solve 12 + 34 step by step."}])
+    past = torch.tensor([tokenizer.encode_history([{"role": "user", "content": "Remember x = 7."}])])
+    with torch.no_grad():
+        state = model.encode_memory(past)
+
+    fast = generate_batch(
+        model, prompt, temperatures=[0.0, 0.0, 0.0, 0.0], max_new_tokens=20, loops=4,
+        mem_state=state, think_mode=think_mode, max_think_tokens=6, fast_rollout=True,
+    )
+    ref = generate_batch(
+        model, prompt, temperatures=[0.0, 0.0, 0.0, 0.0], max_new_tokens=20, loops=4,
+        mem_state=state, think_mode=think_mode, max_think_tokens=6, fast_rollout=False,
+    )
+    for f, r in zip(fast, ref):
+        assert f.gen_ids == r.gen_ids
+        assert f.ended_naturally == r.ended_naturally
+        assert f.fp_residual == pytest.approx(r.fp_residual, abs=1e-5)
 
 
 def test_think_modes(model, tokenizer, prompt):

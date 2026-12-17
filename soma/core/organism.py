@@ -639,7 +639,11 @@ class SOMAOrganism(nn.Module):
 
         logits = cached_logits if cached_logits is not None else self._decode(readouts[-1], percept)
         fp_per_sample = (((alive.detach().float() * residual.detach()).sum(dim=1)) * tok_valid).sum(dim=-1) / n_tok
-        diff_loss, mutual_info = differentiation_loss(alive, s.z, tok_valid)
+        if caching:
+            zero_t = tok_valid.new_zeros(())
+            diff_loss, mutual_info = zero_t, zero_t
+        else:
+            diff_loss, mutual_info = differentiation_loss(alive, s.z, tok_valid)
 
         if use_ouro:
             eff_loops_t = (exp_depth.detach() * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
