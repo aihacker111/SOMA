@@ -14,7 +14,13 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from .tasks import TRAIN_CATEGORIES, generate_verifiable_task
+from .tasks import (
+    TRAIN_CATEGORIES,
+    format_natural_math_reply,
+    format_natural_qa_reply,
+    format_natural_yesno_reply,
+    generate_verifiable_task,
+)
 from .tokenizer import SingleDigitBPETokenizer
 
 Row = Mapping[str, Any]
@@ -94,8 +100,8 @@ def normalize_math_text(text: Any) -> str:
         s = s.replace(latex, plain)
     s = re.sub(r"\\[\[\]()]", " ", s)
     s = s.replace("$$", "")
-    # Strip LaTeX inline `$...$` delimiters while keeping natural currency amounts like "$25"
-    s = re.sub(r"\$([^$\n]*[=+\-*/^_{}()a-zA-Z][^$\n]*)\$", r"\1", s)
+    # Strip LaTeX inline `$...$` delimiters while keeping natural currency amounts like "$2 ... $18"
+    s = re.sub(r"\$(?!\s)([^$\n]*[=+\-*/^_{}()a-zA-Z][^$\n]*)(?<!\s)\$(?![\da-zA-Z])", r"\1", s)
     return re.sub(r"[ \t]+", " ", s).strip()
 
 
@@ -320,36 +326,61 @@ def smoltalk_think_messages(row: Row) -> Optional[Messages]:
 def dolphin_think_messages(row: Row) -> Optional[Messages]:
     """Extract concise conversational thinking traces from Dolphin-R1 (`reasoning-flash`).
 
-    Supports both a separate `reasoning` column and inline `<think>` / `<|begin_of_thought|>` tags.
+    Live schema uses `columns=['answer', 'messages', 'model', 'reasoning']` where `messages` holds the prompt
+    turns (ending with `user`) and the assistant output is split across `reasoning` + `answer`. Also supports
+    inline `<think>` / `<|begin_of_thought|>` traces inside a final `assistant` turn.
     """
     raw = [
         {"role": str(m.get("role", "")).lower(), "content": clean_text(m.get("content"))}
         for m in row.get("messages") or []
     ]
     messages = [m for m in raw if m["role"] in ("user", "assistant") and m["content"]]
-    if len(messages) < 2 or messages[0]["role"] != "user" or messages[-1]["role"] != "assistant":
+    if not messages or messages[0]["role"] != "user":
         return None
 
-    # Strip thoughts from earlier assistant turns so only the last turn keeps `<THINK>`
+    sep_reason = clean_text(row.get("reasoning"))
+    sep_answer = clean_text(row.get("answer"))
+
+    if messages[-1]["role"] == "user":
+        if not sep_reason or not sep_answer:
+            return None
+        thought = re.sub(r"</?think>", "", sep_reason, flags=re.IGNORECASE).strip()
+        reply = strip_any_think(sep_answer)
+        if not thought or not reply or len(thought) > 1850 or len(reply) > 1200:
+            return None
+        prefix = messages
+        final_reply = f"<THINK>{thought}</THINK>{reply}"
+    else:
+        if len(messages) < 2:
+            return None
+        prefix = messages[:-1]
+        last_reply = messages[-1]["content"]
+        if sep_reason and not _THINK_BLOCK_RE.search(last_reply):
+            thought = re.sub(r"</?think>", "", sep_reason, flags=re.IGNORECASE).strip()
+            reply = strip_any_think(sep_answer or last_reply)
+            if not thought or not reply or len(thought) > 1850 or len(reply) > 1200:
+                return None
+            final_reply = f"<THINK>{thought}</THINK>{reply}"
+        else:
+            norm = normalize_think_tag(last_reply, max_think_chars=1850, max_reply_chars=1200)
+            if norm is None or "<THINK>" not in norm:
+                return None
+            final_reply = norm
+
+    # Keep at most the last 3 exchanges so multi-turn prompts stay within the 1024-token window
+    if len(prefix) > 5:
+        prefix = prefix[-5:]
+        if prefix[0]["role"] != "user":
+            prefix = prefix[1:]
+    if not prefix or prefix[0]["role"] != "user" or prefix[-1]["role"] != "user":
+        return None
+
     cleaned: Messages = []
-    for m in messages[:-1]:
+    for m in prefix:
         txt = strip_any_think(m["content"]) if m["role"] == "assistant" else m["content"]
         if not txt or len(txt) > 650:
             return None
         cleaned.append({"role": m["role"], "content": txt})
-
-    last_reply = messages[-1]["content"]
-    sep_reason = clean_text(row.get("reasoning"))
-    if sep_reason and not _THINK_BLOCK_RE.search(last_reply):
-        reply = strip_any_think(last_reply)
-        if not reply or len(sep_reason) > 1850 or len(reply) > 1200:
-            return None
-        final_reply = f"<THINK>{sep_reason}</THINK>{reply}"
-    else:
-        norm = normalize_think_tag(last_reply, max_think_chars=1850, max_reply_chars=1200)
-        if norm is None or "<THINK>" not in norm:
-            return None
-        final_reply = norm
 
     cleaned.append({"role": "assistant", "content": final_reply})
     if sum(len(m["content"]) for m in cleaned) > 2750:
@@ -373,9 +404,10 @@ def scienceqa_messages(row: Row) -> Optional[Messages]:
     hint = clean_text(row.get("hint"))
     user_parts = ([f"Context: {hint}"] if hint else []) + [question, "Options: " + "; ".join(choices)]
     gold = choices[ans_idx]
+    reply = format_natural_qa_reply(question, gold)
     return [
         {"role": "user", "content": "\n".join(user_parts)},
-        {"role": "assistant", "content": f"<THINK>Plan: analyze the question and options. {solution}</THINK>The answer is {gold}."},
+        {"role": "assistant", "content": f"<THINK>Plan: analyze the question and options. {solution}</THINK>{reply}"},
     ]
 
 
@@ -392,9 +424,10 @@ def ecqa_messages(row: Row) -> Optional[Messages]:
     thought = f"Plan: compare the options using common sense. {pos}"
     if neg_lines and len(thought) + len(neg_lines[0]) <= 680:
         thought = f"{thought} {neg_lines[0]}"
+    reply = format_natural_qa_reply(q_text, ans)
     return [
         {"role": "user", "content": f"{q_text}\nOptions: " + "; ".join(options)},
-        {"role": "assistant", "content": f"<THINK>{thought}</THINK>The answer is {ans}."},
+        {"role": "assistant", "content": f"<THINK>{thought}</THINK>{reply}"},
     ]
 
 
@@ -405,10 +438,10 @@ def strategyqa_messages(row: Row) -> Optional[Messages]:
     ans = row.get("answer")
     if not question or not facts or not isinstance(ans, bool) or len(facts) > 850:
         return None
-    label = "Yes" if ans else "No"
+    reply = format_natural_yesno_reply(question, ans)
     return [
         {"role": "user", "content": f"{question} Answer Yes or No."},
-        {"role": "assistant", "content": f"<THINK>Plan: check the relevant facts step by step. {facts}</THINK>{label}."},
+        {"role": "assistant", "content": f"<THINK>Plan: check the relevant facts step by step. {facts}</THINK>{reply}"},
     ]
 
 
@@ -440,7 +473,7 @@ def math_messages(row: Row) -> Optional[Messages]:
         thought, answer = (part.strip() for part in solution.rsplit("####", 1))
         thought = normalize_math_text(thought)
         answer = answer.strip()
-        reply = f"The answer is {answer}."
+        reply = format_natural_math_reply(question, thought, answer)
     else:
         thought = normalize_math_text(solution)
         if "\\" in thought:
@@ -464,7 +497,7 @@ def metamath_messages(row: Row) -> Optional[Messages]:
     if match:
         ans = match.group(1).strip().rstrip(".")
         thought = resp[: match.start()].strip()
-        reply = f"The answer is {ans}."
+        reply = format_natural_math_reply(query, thought, ans)
     else:
         thought, reply = resp, re.split(r"(?<=[.!?])\s+", resp)[-1]
     if not thought:
@@ -486,9 +519,10 @@ def openmath2_messages(row: Row) -> Optional[Messages]:
     sol = normalize_math_text(row.get("generated_solution"))
     if not prob or not sol or len(sol) > 950 or "\\" in sol:
         return None
+    reply = format_natural_math_reply(prob, sol, ans)
     return [
         {"role": "user", "content": prob},
-        {"role": "assistant", "content": f"<THINK>{sol}</THINK>The answer is {ans}."},
+        {"role": "assistant", "content": f"<THINK>{sol}</THINK>{reply}"},
     ]
 
 
@@ -498,9 +532,12 @@ def svamp_messages(row: Row) -> Optional[Messages]:
     eq, ans = clean_text(row.get("Equation")), clean_text(row.get("Answer"))
     if not body or not question or not eq or not is_clean_number(ans):
         return None
+    prompt = f"{body} {question}"
+    thought = f"Plan: identify the relevant values and solve {eq} = {ans}."
+    reply = format_natural_math_reply(prompt, thought, ans)
     return [
-        {"role": "user", "content": f"{body} {question}"},
-        {"role": "assistant", "content": f"<THINK>Plan: identify the relevant values and solve {eq} = {ans}.</THINK>The answer is {ans}."},
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": f"<THINK>{thought}</THINK>{reply}"},
     ]
 
 

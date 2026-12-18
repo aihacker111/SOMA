@@ -67,14 +67,19 @@ def test_users_cannot_inject_control_tags(any_tokenizer):
 def test_reference_solutions_verify_and_wrong_ones_do_not(rng):
     assert "word_math" in TRAIN_CATEGORIES
     for category in TRAIN_CATEGORIES:
+        visible_replies = set()
         for depth in (2, 4, 7):
             for _ in range(40):
                 task = generate_verifiable_task(rng, category, depth, depth)
                 assert "Plan:" in task.reference_trace
                 assert verify_reasoning_answer(task.reference_reply, task) == (True, 1.0), task
+                reply = SingleDigitBPETokenizer.strip_think_tags(task.reference_reply)
+                assert not reply.startswith("The answer is "), reply
+                visible_replies.add(reply.replace(task.answer, "{ANS}"))
                 assert not verify_reasoning_answer("I do not know.", task)[0]
                 if task.context:
                     assert not verify_reasoning_answer(task.context, task)[0], "copying the context is not an answer"
+        assert len(visible_replies) >= 4, f"Expected diverse natural phrasings for {category}, got {visible_replies}"
 
 
 @pytest.mark.parametrize("text, gold, ok", [
@@ -111,7 +116,16 @@ def test_extractors_read_the_published_formats():
     assert src.soda_messages(soda)[1] == {"role": "assistant", "content": "Hi Bo"}
     assert src.soda_messages({**soda, "speakers": ["Bo", "Bo"]}) is None
     gsm = src.math_messages({"question": "2+3?", "answer": "He has 2+3=<<2+3=5>>5.\n#### 5"})
-    assert gsm[1]["content"] == "<THINK>He has 2+3=5.</THINK>The answer is 5."
+    assert gsm[1]["content"].startswith("<THINK>He has 2+3=5.</THINK>")
+    assert verify_reasoning_answer(gsm[1]["content"], VerifiableTask("gsm8k", "2+3?", "5")) == (True, 1.0)
+    assert not SingleDigitBPETokenizer.strip_think_tags(gsm[1]["content"]).startswith("The answer is ")
+    # Multi-sentence GSM8K keeps its authentic contextual concluding sentence when it ends cleanly on the gold number
+    gsm_ctx = src.math_messages({
+        "question": "How much does Janet earn daily?",
+        "answer": "She has 16 - 3 - 4 = <<16-3-4=9>>9 eggs left. At $2 each, 9 * 2 = <<9*2=18>>18. So Janet earns $18 every day at the market.\n#### 18",
+    })
+    assert gsm_ctx[1]["content"].endswith("</THINK>So Janet earns $18 every day at the market.")
+    assert verify_reasoning_answer(gsm_ctx[1]["content"], VerifiableTask("gsm8k", "", "18")) == (True, 1.0)
     assert src.is_robotic([{"role": "assistant", "content": "Hello! How can I help you today?"}])
 
     # New SOMA v6 reasoning extractors
@@ -135,35 +149,43 @@ def test_extractors_read_the_published_formats():
     assert "Concept: Will marks future." in src.scienceqa_text(sqa_row)
     assert src.scienceqa_text({**sqa_row, "image": {"bytes": b"123"}}) is None
     sqa_m = src.scienceqa_messages(sqa_row)
-    assert "<THINK>" in sqa_m[1]["content"] and sqa_m[1]["content"].endswith("The answer is future.")
+    sqa_reply = SingleDigitBPETokenizer.strip_think_tags(sqa_m[1]["content"])
+    assert "<THINK>" in sqa_m[1]["content"] and "future" in sqa_reply and not sqa_reply.startswith("The answer is ")
 
     ecqa_row = {
         "q_text": "Where do fish live?", "q_op1": "water", "q_op2": "desert", "q_ans": "water",
         "taskA_pos": "Fish breathe in water.", "taskA_neg": "Deserts have no water.",
     }
     ec = src.ecqa_messages(ecqa_row)
-    assert "<THINK>" in ec[1]["content"] and ec[1]["content"].endswith("The answer is water.")
+    ec_reply = SingleDigitBPETokenizer.strip_think_tags(ec[1]["content"])
+    assert "<THINK>" in ec[1]["content"] and "water" in ec_reply and not ec_reply.startswith("The answer is ")
 
     strat = src.strategyqa_messages({"question": "Can fish fly?", "facts": "Fish lack wings.", "answer": False})
-    assert strat[1]["content"].endswith("</THINK>No.")
+    assert "<THINK>" in strat[1]["content"]
+    assert verify_reasoning_answer(strat[1]["content"], VerifiableTask("logic", "", "No")) == (True, 1.0)
+    strat_yes = src.strategyqa_messages({"question": "Do fish swim?", "facts": "Fish live in water.", "answer": True})
+    assert verify_reasoning_answer(strat_yes[1]["content"], VerifiableTask("logic", "", "Yes")) == (True, 1.0)
 
     mm = src.metamath_messages({
         "type": "GSM_Rephrased", "query": "2+3?", "response": "Add 2 and 3 to get 5.\nThe answer is: 5"
     })
-    assert mm[1]["content"] == "<THINK>Add 2 and 3 to get 5.</THINK>The answer is 5."
+    assert mm[1]["content"].startswith("<THINK>Add 2 and 3 to get 5.</THINK>")
+    assert verify_reasoning_answer(mm[1]["content"], VerifiableTask("gsm8k", "2+3?", "5")) == (True, 1.0)
     assert src.metamath_messages({"type": "MATH_AnsAug", "query": "x", "response": "y"}) is None
 
     om = src.openmath2_messages({
         "problem_source": "augmented_gsm8k", "problem": "Compute $2 \\times 3$.",
         "generated_solution": "We compute $2 \\times 3 = 6$.", "expected_answer": "6",
     })
-    assert om is not None and "2 * 3 = 6" in om[1]["content"] and om[1]["content"].endswith("The answer is 6.")
+    assert om is not None and "2 * 3 = 6" in om[1]["content"]
+    assert verify_reasoning_answer(om[1]["content"], VerifiableTask("gsm8k", "", "6")) == (True, 1.0)
     assert src.openmath2_messages({
         "problem_source": "augmented_math", "problem": "x", "generated_solution": "y", "expected_answer": "6"
     }) is None
 
     sv = src.svamp_messages({"Body": "Al has 5 pears.", "Question": "Buys 3 more?", "Equation": "(5 + 3)", "Answer": "8"})
-    assert sv[1]["content"].endswith("The answer is 8.")
+    assert "<THINK>" in sv[1]["content"]
+    assert verify_reasoning_answer(sv[1]["content"], VerifiableTask("gsm8k", "", "8")) == (True, 1.0)
 
     so = src.slimorca_messages({
         "conversations": [
@@ -187,14 +209,19 @@ def test_extractors_read_the_published_formats():
     })
     assert st is not None and st[1]["content"].startswith("<THINK>") and "I'm doing great!" in st[1]["content"]
 
-    dl_sep = src.dolphin_think_messages({
+    dl_live = src.dolphin_think_messages({
         "messages": [
+            {"role": "system", "content": "You are Dolphin."},
             {"role": "user", "content": "Why do cats purr?"},
-            {"role": "assistant", "content": "Cats purr to communicate comfort and sometimes to self-soothe."},
         ],
         "reasoning": "The user asks a friendly biology question. Give a clear, warm answer.",
+        "answer": "Cats purr to communicate comfort and sometimes to self-soothe.",
+        "model": "gemini-2.0-flash-thinking",
     })
-    assert dl_sep is not None and dl_sep[1]["content"].startswith("<THINK>The user asks")
+    assert dl_live == [
+        {"role": "user", "content": "Why do cats purr?"},
+        {"role": "assistant", "content": "<THINK>The user asks a friendly biology question. Give a clear, warm answer.</THINK>Cats purr to communicate comfort and sometimes to self-soothe."},
+    ]
     dl_inline = src.dolphin_think_messages({
         "messages": [
             {"role": "user", "content": "Hi there!"},
@@ -256,10 +283,12 @@ def _fake_hub(monkeypatch, broken=()):
         },
         "cognitivecomputations/dolphin-r1": {
             "messages": [
+                {"role": "system", "content": "You are Dolphin."},
                 {"role": "user", "content": "How can I sleep better tonight?"},
-                {"role": "assistant", "content": "Try dimming screens an hour before bed and keeping the room cool."},
             ],
             "reasoning": "Give two simple, practical sleep hygiene tips in a warm tone.",
+            "answer": "Try dimming screens an hour before bed and keeping the room cool.",
+            "model": "gemini-2.0-flash-thinking",
         },
         "tasksource/ecqa": {
             "q_text": "What keeps rain off your head?", "q_op1": "umbrella", "q_op2": "shoe",

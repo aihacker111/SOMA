@@ -142,6 +142,37 @@ def test_evolve_rl_dpo_micro_batch_exact_and_daughters_differentiate(cpu, tokeni
     assert accs[-1] >= 0.75, f"Expected DPO acc >= 75%, got {accs}"
 
 
+def test_expression_fitness_prefers_clear_natural_replies(tokenizer):
+    """Keyword-free GRPO clarity bonus must favor concise non-repetitive explanations within [0, 0.08]."""
+    clear = evolve_rl._expression_fitness(
+        "<THINK>Plan: compute 9 + 1. 9 + 1 = 10.</THINK>Working through it step by step, we get 10!",
+        True,
+        tokenizer,
+    )
+    bare = evolve_rl._expression_fitness("<THINK>9 + 1 = 10.</THINK>10", True, tokenizer)
+    looped = evolve_rl._expression_fitness(
+        "<THINK>The answer is 10. The answer is 10. The answer is 10.</THINK>The answer is 10. The answer is 10.",
+        False,
+        tokenizer,
+    )
+    unclosed = evolve_rl._expression_fitness(
+        "<THINK>Plan: compute 9 + 1 = 10. So working through it gives 10.",
+        False,
+        tokenizer,
+    )
+    rambling = evolve_rl._expression_fitness(
+        "<THINK>9 + 1 = 10.</THINK>" + " ".join(f"token{i}" for i in range(90)),
+        False,
+        tokenizer,
+    )
+    for val in (clear, bare, looped, unclosed, rambling):
+        assert 0.0 <= val <= 0.08 + 1e-9
+    assert clear > bare + 0.03
+    assert clear > looped + 0.03
+    assert clear > unclosed + 0.015
+    assert clear > rambling + 0.02
+
+
 def test_replay_resumes_from_a_stored_state(rng):
     model = awake_organism(init_cells=3).train()
     x = random_ids(4, 20)

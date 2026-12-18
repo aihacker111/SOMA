@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+import zlib
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -26,6 +27,138 @@ _PLACES = [
 ]
 
 
+_ELEMENTARY_REPLY_TEMPLATES: Tuple[str, ...] = (
+    "That comes out to {answer}!",
+    "Easy enough — it works out to {answer}.",
+    "Quick math: that gives {answer}!",
+    "Working that out, you get {answer}.",
+    "Nice and simple, that lands on {answer}!",
+    "Putting those numbers together gives {answer}.",
+    "Running through that, we get {answer}!",
+    "So that equals {answer}.",
+)
+_MATH_REPLY_TEMPLATES: Tuple[str, ...] = (
+    "Working through it step by step, that comes out to {answer}.",
+    "Putting all the steps together, we get {answer}!",
+    "That works out cleanly to {answer}.",
+    "Following the math through, the result is {answer}.",
+    "Pretty neat — once you work it out, you get {answer}!",
+    "So after running the numbers, it lands on {answer}.",
+    "Nice and clean: that gives {answer}!",
+    "In the end, that brings us to {answer}.",
+    "Walking through each part, you end up with {answer}.",
+    "All worked out, the value is {answer}!",
+    "Taking it one step at a time, we arrive at {answer}.",
+    "Looks like it comes out to {answer}!",
+)
+# Logic / Yes-No templates MUST keep strictly one polarity word (`yes` xor `no`) for exact verification.
+_YES_REPLY_TEMPLATES: Tuple[str, ...] = (
+    "Yes, that follows directly from the facts!",
+    "Yes — everything lines up to support it.",
+    "Yes, based on what we have here, that holds true.",
+    "Yes! Tracing the clues leads right there.",
+    "Yes, it checks out step by step.",
+    "Yes, putting the pieces together confirms it.",
+)
+_NO_REPLY_TEMPLATES: Tuple[str, ...] = (
+    "No, the facts point the other way.",
+    "No — that doesn't follow from what we're given.",
+    "No, tracing it through shows it doesn't hold.",
+    "No, looking closely at the clues rules that out.",
+    "No, it doesn't line up with the facts here.",
+    "No — the evidence just isn't there to support it.",
+)
+_CODE_REPLY_TEMPLATES: Tuple[str, ...] = (
+    "Tracing the links through, the project code is {answer}.",
+    "Following the chain all the way, it points to {answer}!",
+    "That trail leads straight to project code {answer}.",
+    "Checking each connection in order, we land on {answer}.",
+    "Walking down the links, the matching code is {answer}!",
+    "Everything in the chain connects up to {answer}.",
+)
+_QA_REPLY_TEMPLATES: Tuple[str, ...] = (
+    "Looking at the options, it comes down to {answer}.",
+    "That points right to {answer}!",
+    "Based on the reasoning, the best fit is {answer}.",
+    "Putting the clues together, we get {answer}.",
+    "Out of the choices here, {answer} makes the most sense!",
+    "So the right pick here is {answer}.",
+    "Following that logic, it has to be {answer}.",
+    "Clearly, {answer} is the one that fits best!",
+)
+_BOILERPLATE_ANSWER_RE = re.compile(
+    r"^(?:(?:so|therefore|thus|hence|finally)[,:\s]+)?(?:the\s+)?(?:final\s+)?answer\s*(?:is|:)",
+    flags=re.IGNORECASE,
+)
+
+
+def _pick_variant(seed_key: str, templates: Sequence[str]) -> str:
+    return templates[zlib.crc32(seed_key.encode("utf-8")) % len(templates)]
+
+
+def _extract_math_conclusion(thought: str, answer: str) -> Optional[str]:
+    """Reuse an authentic contextual closing sentence from a worked solution when it ends cleanly with `answer`."""
+    ans_nums = _NUMBER_RE.findall(re.sub(r"(?<=\d),(?=\d{3})", "", answer))
+    if len(ans_nums) != 1:
+        return None
+    target = _normalize_number(ans_nums[0])
+    stripped = thought.strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", stripped) if s.strip()]
+    if len(sentences) < 2:
+        return None
+    last = sentences[-1]
+    if not (15 <= len(last) <= 220) or len(last) >= 0.70 * len(stripped):
+        return None
+    if any(bad in last for bad in ("####", "<<", ">>", "\\", "=", "->")):
+        return None
+    low = last.lower()
+    if low.startswith(("plan:", "step ", "check:", "start")) or _BOILERPLATE_ANSWER_RE.match(last):
+        return None
+    if re.search(r"\banswer\s*:", low):
+        return None
+    nums = [_normalize_number(n) for n in _NUMBER_RE.findall(re.sub(r"(?<=\d),(?=\d{3})", "", last))]
+    if not nums or nums[-1] != target:
+        return None
+    return last if last[-1] in ".!?" else f"{last}."
+
+
+def format_natural_math_reply(question: str, thought: str, answer: str, category: str = "gsm8k") -> str:
+    """Build a varied, human-sounding numeric reply whose final number always matches `answer`."""
+    ans_clean = answer.strip().rstrip(".") or answer.strip()
+    extracted = _extract_math_conclusion(thought, ans_clean)
+    if extracted is not None:
+        return extracted
+    templates = _ELEMENTARY_REPLY_TEMPLATES if category == "elementary" else _MATH_REPLY_TEMPLATES
+    return _pick_variant(f"{category}|{question}|{ans_clean}", templates).format(answer=ans_clean)
+
+
+def format_natural_yesno_reply(question: str, is_yes: bool) -> str:
+    """Build a varied natural Yes/No conclusion while keeping strictly one polarity word for exact verification."""
+    templates = _YES_REPLY_TEMPLATES if is_yes else _NO_REPLY_TEMPLATES
+    return _pick_variant(f"logic|{question}|{int(is_yes)}", templates)
+
+
+def format_natural_code_reply(question: str, code: str) -> str:
+    """Build a varied natural reply naming a single project code."""
+    clean_code = code.strip().rstrip(".") or code.strip()
+    return _pick_variant(f"code|{question}|{clean_code}", _CODE_REPLY_TEMPLATES).format(answer=clean_code)
+
+
+def format_natural_qa_reply(question: str, answer: str) -> str:
+    """Build a varied, conversational QA reply clearly naming the chosen answer."""
+    ans_clean = answer.strip().rstrip(".") or answer.strip()
+    return _pick_variant(f"qa|{question}|{ans_clean}", _QA_REPLY_TEMPLATES).format(answer=ans_clean)
+
+
+def format_task_reply(category: str, question: str, trace: str, answer: str) -> str:
+    """Category-aware natural reply guaranteed to pass `verify_reasoning_answer`."""
+    if category in _NUMERIC:
+        return format_natural_math_reply(question, trace, answer, category=category)
+    if category == "logic":
+        return format_natural_yesno_reply(question, answer.strip().lower() == "yes")
+    return format_natural_code_reply(question, answer)
+
+
 @dataclass
 class VerifiableTask:
     category: str
@@ -41,7 +174,8 @@ class VerifiableTask:
 
     @property
     def reference_reply(self) -> str:
-        return f"<THINK>{self.reference_trace}</THINK>The answer is {self.answer}."
+        reply = format_task_reply(self.category, self.question, self.reference_trace, self.answer)
+        return f"<THINK>{self.reference_trace}</THINK>{reply}"
 
 
 def _elementary(rng: random.Random, depth: int) -> VerifiableTask:
@@ -210,36 +344,36 @@ def generate_verifiable_task(
 
 # ---------------------------------------------------------------------- memory recall
 
-_FACTS: Dict[str, Tuple[List[str], List[str], str, List[str]]] = {
-    # fact -> (how the user states it, how they ask later, reply, possible values)
+_FACTS: Dict[str, Tuple[List[str], List[str], List[str], List[str]]] = {
+    # fact -> (how the user states it, how they ask later, varied natural replies, possible values)
     "name": (
         ["My name is {}.", "I'm {}.", "You can call me {}."],
         ["What's my name?", "Do you remember my name?", "What is my name?"],
-        "Your name is {}.",
+        ["Your name is {}!", "Of course — you're {}.", "You told me your name is {}."],
         ["Minh", "Lan", "Anna", "Ben", "Tikael", "Sara", "David", "Linh", "Omar", "Yuki", "Elena", "Tom"],
     ),
     "pet": (
         ["I have a {}.", "I live with my {}."],
         ["What pet do I have?", "Do you remember my pet?"],
-        "You have a {}.",
+        ["You have a {}!", "I remember — you live with a {}.", "You mentioned having a {}."],
         ["cat", "dog", "rabbit", "parrot", "turtle", "hamster", "goldfish", "pony"],
     ),
     "color": (
         ["My favorite color is {}.", "I really love the color {}."],
         ["What's my favorite color?", "Which color do I like most?"],
-        "Your favorite color is {}.",
+        ["Your favorite color is {}!", "You told me you really like {}.", "I remember it's {}."],
         ["red", "blue", "green", "yellow", "purple", "orange", "pink", "black"],
     ),
     "city": (
         ["I live in {}.", "I just moved to {}."],
         ["Where do I live?", "Which city do I live in?"],
-        "You live in {}.",
+        ["You live in {}!", "I remember — you're in {}.", "You told me you live in {}."],
         ["Hanoi", "Paris", "Tokyo", "Lima", "Cairo", "Oslo", "Rome", "Delhi"],
     ),
     "number": (
         ["My lucky number is {}.", "Please remember the number {}."],
         ["What's my lucky number?", "Which number did I tell you?"],
-        "It is {}.",
+        ["It's {}!", "I've got it remembered — your number is {}.", "You asked me to remember {}."],
         [str(n) for n in range(10, 100)],
     ),
 }
@@ -282,7 +416,7 @@ def generate_recall_dialogue(rng: random.Random, n_facts: int = 3, n_filler: int
         past=past,
         question={"role": "user", "content": rng.choice(_FACTS[kind][1])},
         answer=values[kind],
-        reply=_FACTS[kind][2].format(values[kind]),
+        reply=rng.choice(_FACTS[kind][2]).format(values[kind]),
     )
 
 

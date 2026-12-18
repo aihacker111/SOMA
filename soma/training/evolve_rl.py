@@ -47,6 +47,55 @@ from .optim import build_optimizer, forget_cell, rebuild_after_mitosis
 
 _MAX_KL = 1.5
 _SELECTION_BATCH = 10
+_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?")
+_CONTROL_TAG_RE = re.compile(r"<[A-Z_/]+>")
+
+
+def _expression_fitness(raw_text: str, ended_naturally: bool, tokenizer: SingleDigitBPETokenizer) -> float:
+    """Keyword-free evolutionary clarity bonus in [0.0, 0.08], applied ONLY to verified-correct rollouts.
+
+    Selects for clear, concise, non-repetitive natural replies without checking any specific words or punctuation:
+      - Anti-repetition / bigram diversity across full rollout & visible reply (up to +0.035)
+      - Concise explanatory reply length: 5..45 words after `</THINK>` (up to +0.025)
+      - Clean structural closure: natural `<END>` stop (+0.010) + balanced `<THINK>...</THINK>` (+0.010; direct +0.005)
+    """
+    reply = tokenizer.strip_think_tags(raw_text)
+    reply_words = _WORD_RE.findall(reply.lower())
+    all_words = _WORD_RE.findall(_CONTROL_TAG_RE.sub(" ", raw_text).lower())
+
+    if len(all_words) >= 4:
+        bigrams = list(zip(all_words, all_words[1:]))
+        uniq_ratio = len(set(bigrams)) / float(len(bigrams))
+        if len(reply_words) >= 4:
+            r_bigrams = list(zip(reply_words, reply_words[1:]))
+            uniq_ratio = min(uniq_ratio, len(set(r_bigrams)) / float(len(r_bigrams)))
+        diversity = max(0.0, min(1.0, (uniq_ratio - 0.45) / 0.45))
+        if len(reply_words) < 4:
+            diversity = min(diversity, len(reply_words) / 4.0)
+    elif len(reply_words) >= 2:
+        diversity = 0.5
+    else:
+        diversity = 0.0
+
+    n_words = len(reply_words)
+    if 5 <= n_words <= 45:
+        conciseness = 1.0
+    elif 2 <= n_words < 5:
+        conciseness = (n_words - 1) / 4.0
+    elif 45 < n_words <= 80:
+        conciseness = max(0.0, 1.0 - (n_words - 45) / 35.0)
+    else:
+        conciseness = 0.0
+
+    open_n, close_n = raw_text.count("<THINK>"), raw_text.count("</THINK>")
+    if open_n == 1 and close_n == 1 and raw_text.find("<THINK>") < raw_text.find("</THINK>") and n_words > 0:
+        tag_bonus = 0.010
+    elif open_n == 0 and close_n == 0 and n_words > 0:
+        tag_bonus = 0.005
+    else:
+        tag_bonus = 0.0
+    closure = (0.010 if ended_naturally else 0.0) + tag_bonus
+    return 0.035 * diversity + 0.025 * conciseness + closure
 
 
 def _rl_mitosis_steps(births: int, total_steps: int) -> List[int]:
@@ -153,9 +202,16 @@ def _rollout_reasoning(
         )
     sequences, rewards, passed = [], [], 0
     for gen in gens:
-        correct, score = verify_reasoning_answer(tokenizer.decode(gen.gen_ids, skip_special=False), task)
+        raw_text = tokenizer.decode(gen.gen_ids, skip_special=False)
+        correct, score = verify_reasoning_answer(raw_text, task)
         passed += int(correct)
-        rewards.append(score + (0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10) if correct else 0.0))
+        bonus = (
+            0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10)
+            + _expression_fitness(raw_text, gen.ended_naturally, tokenizer)
+            if correct
+            else 0.0
+        )
+        rewards.append(score + bonus)
         sequences.append([*prompt, *gen.gen_ids, *([tokenizer.END_ID] if gen.ended_naturally else [])])
     return prompt, sequences, rewards, passed, None
 
@@ -196,10 +252,17 @@ def _rollout_recall(
     pattern = re.compile(rf"\b{re.escape(dlg.answer.lower())}\b")
     sequences, rewards, passed = [], [], 0
     for gen in gens:
-        reply = tokenizer.strip_think_tags(tokenizer.decode(gen.gen_ids, skip_special=False)).lower()
+        raw_text = tokenizer.decode(gen.gen_ids, skip_special=False)
+        reply = tokenizer.strip_think_tags(raw_text).lower()
         correct = pattern.search(reply) is not None
         passed += int(correct)
-        rewards.append(float(correct) + (0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10) if correct else 0.0))
+        bonus = (
+            0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10)
+            + _expression_fitness(raw_text, gen.ended_naturally, tokenizer)
+            if correct
+            else 0.0
+        )
+        rewards.append(float(correct) + bonus)
         sequences.append([*prompt, *gen.gen_ids, *([tokenizer.END_ID] if gen.ended_naturally else [])])
     return prompt, sequences, rewards, passed, past_ids
 
@@ -725,7 +788,8 @@ def run_evolve_rl(
                         reward_t = torch.tensor(rewards, device=runtime.device, dtype=torch.float32)
                         reward_std = float(reward_t.std(unbiased=False).item())
                         if reward_std > 1e-4:
-                            advantage = ((reward_t - reward_t.mean()) / (reward_std + 1e-4)).clamp(-2.5, 2.5)
+                            # Floor std at 0.15 so all-correct groups gently refine clarity without amplifying noise
+                            advantage = ((reward_t - reward_t.mean()) / max(reward_std, 0.15)).clamp(-2.5, 2.5)
                             ids = pad_rows(sequences, pad_id, runtime.device)
                             prompt_lens = torch.full((group,), len(prompt), device=runtime.device, dtype=torch.long)
                             kl_val = _grpo_step(
