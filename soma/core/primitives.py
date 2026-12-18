@@ -244,24 +244,9 @@ def causal_attention(
     return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=causal)
 
 
-_CAUSAL_MASK_CACHE: dict[Tuple[torch.device, int], torch.Tensor] = {}
 _FLEX_PROBED: dict[Tuple[torch.device, torch.dtype], bool] = {}
 _FLEX_CAUSAL_CACHE: dict[Tuple[torch.device, int], Any] = {}
 _COMPILED_FLEX_FOX: Any = None
-
-
-def _causal_mask(device: torch.device, size: int) -> torch.Tensor:
-    """Cached lower-triangular causal bool mask `(size, size)` to avoid repeated allocations per layer/loop."""
-    for (dev, cap), mask in _CAUSAL_MASK_CACHE.items():
-        if dev == device and cap >= size:
-            return mask[:size, :size]
-    cap = max(size, 256)
-    mask = torch.ones((cap, cap), device=device, dtype=torch.bool).tril()
-    # Replace smaller cached masks for the same device so memory stays bounded
-    for key in [k for k in _CAUSAL_MASK_CACHE if k[0] == device]:
-        del _CAUSAL_MASK_CACHE[key]
-    _CAUSAL_MASK_CACHE[(device, cap)] = mask
-    return mask[:size, :size]
 
 
 def _flex_fox_eager(
@@ -299,9 +284,12 @@ def _sdpa_fox(
             attn_mask = attn_mask.repeat_interleave(n_batch // attn_mask.shape[0], dim=0)
         bias = bias.masked_fill(~attn_mask, float("-inf"))
     elif t_q > 1:
+        # Pure functional causal mask (no mutable global cache -> 100% safe under torch.compile + checkpoint recompute,
+        # and TorchInductor fuses `k_pos > q_pos` directly into the pointwise bias kernel with zero bool HBM tensor).
         offset = t_k - t_q
-        causal = _causal_mask(q.device, t_k)[offset:]
-        bias = bias.masked_fill(~causal[None, None], float("-inf"))
+        q_pos = torch.arange(offset, t_k, device=q.device).unsqueeze(1)
+        k_pos = torch.arange(t_k, device=q.device).unsqueeze(0)
+        bias = bias.masked_fill((k_pos > q_pos)[None, None], float("-inf"))
     k_rep, v_rep = _repeat_kv(k, v, n_heads)
     return F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=bias, is_causal=False)
 
@@ -322,6 +310,7 @@ def fox_flex_available(device: torch.device, dtype: torch.dtype) -> bool:
     if cached is not None:
         return cached
     ok = False
+    reason = ""
     try:
         from torch.nn.attention.flex_attention import create_block_mask
         from torch.utils.checkpoint import checkpoint as _ckpt
@@ -356,11 +345,15 @@ def fox_flex_available(device: torch.device, dtype: torch.dtype) -> bool:
                 and torch.allclose(out_flex.float(), out_ref.float(), atol=3e-2, rtol=3e-2)
                 and torch.allclose(g_grad_flex, g_grad_ref, atol=5e-2, rtol=5e-2)
             )
-    except Exception:
+    except Exception as exc:
         ok = False
+        reason = f"{type(exc).__name__}: {exc}"
     _FLEX_PROBED[key] = ok
     if ok:
         print(f"  [SOMA] FoX FlexAttention (fused Triton FlashAttention) active on {device} ({dtype})", flush=True)
+    else:
+        detail = f" ({reason})" if reason else " (parity check failed)"
+        print(f"  [SOMA] FoX FlexAttention unavailable on {device} ({dtype}){detail}; using SDPA", flush=True)
     return ok
 
 

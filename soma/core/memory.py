@@ -27,15 +27,16 @@ from .primitives import CorticalColumnLinear, RMSNorm, causal_conv3, unit_rms
 _RESET_LOG_DECAY = -40.0
 _COMPILED_DELTA_REC: Any = None
 _COMPILED_LSR2_KERNEL: Any = None
+_COMPILED_MEM_DYNAMIC: Optional[bool] = None
 
 
 def enable_compiled_memory_kernels(dynamic: bool = True) -> None:
     """Compile pure-tensor DeltaNet recurrence & Episodic LSR2 kernels (avoids `state is None` recompile churn)."""
-    global _COMPILED_DELTA_REC, _COMPILED_LSR2_KERNEL
-    if _COMPILED_DELTA_REC is None:
+    global _COMPILED_DELTA_REC, _COMPILED_LSR2_KERNEL, _COMPILED_MEM_DYNAMIC
+    if _COMPILED_DELTA_REC is None or _COMPILED_MEM_DYNAMIC != dynamic:
         _COMPILED_DELTA_REC = torch.compile(_delta_chunk_recurrence, dynamic=dynamic)
-    if _COMPILED_LSR2_KERNEL is None:
         _COMPILED_LSR2_KERNEL = torch.compile(_lsr2_retrieve_kernel, dynamic=dynamic)
+        _COMPILED_MEM_DYNAMIC = dynamic
 
 
 def _delta_chunk_recurrence(
