@@ -587,10 +587,10 @@ class SOMAOrganism(nn.Module):
 
         truncate = training and torch.is_grad_enabled() and 0 < c.bptt_loops < total_loops
         grad_start = total_loops - c.bptt_loops if truncate else 0
-        # Single-stream SOMA v7 runs exact 1x activations for all K=1..4: on CUDA, only checkpoint genuinely large
-        # batches (Stage 1A 32x1024); Stage 1B (<=12x1024) and Stage 2 (mb<=4) stay <=~10 GB without checkpointing.
+        # Single-stream SOMA v7 runs exact 1x activations for all K=1..4: on CUDA, only checkpoint batches over
+        # 8,192 tokens (FlexAttention) / 4,096 (SDPA) so Stage 1B (<=8x1024) & Stage 2 (mb<=4) stay <=~9 GiB fast.
         if stream.is_cuda:
-            needs_ckpt = (bsz * seq_len > 16384) if (percept.block_mask is not None) else (bsz * seq_len > 4096)
+            needs_ckpt = (bsz * seq_len > 8192) if (percept.block_mask is not None) else (bsz * seq_len > 4096)
         else:
             needs_ckpt = k_cells > 1 or stream.shape[1] >= 512
         use_ckpt = (not caching) and torch.is_grad_enabled() and c.grad_checkpoint and needs_ckpt

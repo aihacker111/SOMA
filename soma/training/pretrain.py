@@ -165,7 +165,7 @@ def run_pretrain(
         unwrap_compiled_blocks(model)
         chat = ChatLoader(read_jsonl(Path(data_dir) / SFT_TRAIN), tokenizer, model.cfg.max_seq_len, task_mix=0.15, recall_mix=0.30)
         imp_opt = build_optimizer(model, lr=imprint_lr, weight_decay=0.02, muon_scale=0.5)
-        imp_bs = min(batch_size, 12)
+        imp_bs = min(batch_size, 8)
         imp_bar = LiveProgressBar("IMPRINT", total=imprint_steps)
         print(f"\n[SOMA v7 | Stage 1B Cold-Start Imprinting] {imprint_steps:,} steps | K={model.num_cells} | bs={imp_bs}", flush=True)
         model.train()
