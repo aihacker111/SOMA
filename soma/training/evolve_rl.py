@@ -772,7 +772,7 @@ def run_evolve_rl(
     loops: Optional[int] = None,
     rollout_tokens: int = 192,
     eval_every: int = 200,
-    save_every: int = 400,
+    save_every: int = 200,
     use_compile: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:

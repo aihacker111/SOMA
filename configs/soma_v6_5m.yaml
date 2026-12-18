@@ -110,7 +110,7 @@ evolve_rl:
   loops: 4
   rollout_tokens: 192
   eval_every: 200
-  save_every: 400
+  save_every: 200
 
 # Optional classic Stage 2 (SFT + Evolution) — kept for ablations or SFT-heavy experiments
 evolve:

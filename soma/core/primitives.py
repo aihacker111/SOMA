@@ -246,7 +246,8 @@ def causal_attention(
 
 _FLEX_PROBED: dict[Tuple[torch.device, torch.dtype], bool] = {}
 _FLEX_CAUSAL_CACHE: dict[Tuple[torch.device, int], Any] = {}
-_COMPILED_FLEX_FOX: Any = None
+_COMPILED_FLEX_FOX_GRAD: Any = None
+_COMPILED_FLEX_FOX_NOGRAD: Any = None
 
 
 def _flex_fox_eager(
@@ -294,11 +295,37 @@ def _sdpa_fox(
     return F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=bias, is_causal=False)
 
 
-def _get_compiled_flex_fox() -> Any:
-    global _COMPILED_FLEX_FOX
-    if _COMPILED_FLEX_FOX is None:
-        _COMPILED_FLEX_FOX = torch.compile(_flex_fox_eager, dynamic=False)
-    return _COMPILED_FLEX_FOX
+def _flex_fox_grad_fn(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g_q: torch.Tensor, g_k: torch.Tensor, block_mask: Any
+) -> torch.Tensor:
+    return _flex_fox_eager(q, k, v, g_q, g_k, block_mask)
+
+
+def _flex_fox_nograd_fn(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g_q: torch.Tensor, g_k: torch.Tensor, block_mask: Any
+) -> torch.Tensor:
+    return _flex_fox_eager(q, k, v, g_q, g_k, block_mask)
+
+
+def _get_compiled_flex_fox(grad_enabled: Optional[bool] = None) -> Any:
+    global _COMPILED_FLEX_FOX_GRAD, _COMPILED_FLEX_FOX_NOGRAD
+    want_grad = torch.is_grad_enabled() if grad_enabled is None else bool(grad_enabled)
+    if _COMPILED_FLEX_FOX_GRAD is None and _COMPILED_FLEX_FOX_NOGRAD is None:
+        try:
+            import torch._dynamo as dynamo
+
+            dynamo.config.cache_size_limit = max(int(dynamo.config.cache_size_limit), 128)
+            if hasattr(dynamo.config, "accumulated_cache_size_limit"):
+                dynamo.config.accumulated_cache_size_limit = max(int(dynamo.config.accumulated_cache_size_limit), 256)
+        except Exception:
+            pass
+    if want_grad:
+        if _COMPILED_FLEX_FOX_GRAD is None:
+            _COMPILED_FLEX_FOX_GRAD = torch.compile(_flex_fox_grad_fn, dynamic=False)
+        return _COMPILED_FLEX_FOX_GRAD
+    if _COMPILED_FLEX_FOX_NOGRAD is None:
+        _COMPILED_FLEX_FOX_NOGRAD = torch.compile(_flex_fox_nograd_fn, dynamic=False)
+    return _COMPILED_FLEX_FOX_NOGRAD
 
 
 def fox_flex_available(device: torch.device, dtype: torch.dtype) -> bool:
