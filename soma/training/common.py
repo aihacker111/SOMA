@@ -107,10 +107,18 @@ class RunRecorder:
         save_checkpoint(self.model, path, self.tokenizer, meta={"stage": self.stage, "step": step, **meta})
 
 
+def unwrap_compiled_blocks(model: SOMAOrganism) -> None:
+    """Restore eager modules from torch.compile wrappers (e.g. before switching static -> dynamic compilation)."""
+    model.motor = getattr(model.motor, "_orig_mod", model.motor)
+    for i, layer in enumerate(model.core_layers):
+        model.core_layers[i] = getattr(layer, "_orig_mod", layer)
+
+
 def compile_cortex_blocks(model: SOMAOrganism, dynamic: bool = True) -> None:
     """Compile fixed-module cortical blocks and pure-tensor memory kernels with headroom for K=1..max_cells."""
     from ..core.memory import enable_compiled_memory_kernels
 
+    unwrap_compiled_blocks(model)
     try:
         import torch._dynamo as dynamo
 

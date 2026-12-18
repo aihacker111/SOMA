@@ -97,11 +97,16 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     runtime = resolve_device(args.device, use_amp=args.amp)
     set_seed(args.seed)
-    tokenizer = load_tokenizer(Path(args.data_dir))
-    model = SOMAOrganism(model_config(config, tokenizer.vocab_size))
+    if args.init_from:
+        model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+        tokenizer = load_tokenizer(Path(args.init_from))
+    else:
+        tokenizer = load_tokenizer(Path(args.data_dir))
+        model = SOMAOrganism(model_config(config, tokenizer.vocab_size))
     result = run_pretrain(
         model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
-        preload_gpu=args.preload_gpu, use_compile=args.compile, **stage_settings(config, "pretrain", args),
+        preload_gpu=args.preload_gpu, use_compile=args.compile, imprint_only=args.imprint_only,
+        **stage_settings(config, "pretrain", args),
     )
     print(f"\nStage 1 done: {result}\nBest checkpoint: {args.run_dir}")
 
@@ -228,7 +233,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--smoke", action="store_true", help="tiny offline dataset for testing")
 
     p = command("pretrain", cmd_pretrain, "stage 1: language, memory and optional cold-start imprinting (K=1)", config=True, data=True)
-    p.add_argument("--run-dir", default="runs/v6_stage1_embryo")
+    p.add_argument("--init-from", default=None, help="optional saved Stage 1 checkpoint to resume / imprint from")
+    p.add_argument("--imprint-only", action="store_true", help="skip Stage 1A pretraining and run Stage 1B imprinting only")
+    p.add_argument("--run-dir", default="runs/v7_stage1")
     p.add_argument("--compile", action="store_true", help="torch.compile the fixed-shape blocks (CUDA)")
     p.add_argument("--preload-gpu", action="store_true", help="keep the token file in GPU memory")
     _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, seq_len=int, lr=float,

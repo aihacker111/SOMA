@@ -554,6 +554,8 @@ class SOMAOrganism(nn.Module):
             z_next = self.loop_norm(h)
             return z_next, alive_s, z_cells_s, aff_s, next_ce, next_caches
 
+        is_compiled = any(hasattr(layer, "_orig_mod") for layer in self.core_layers)
+
         def ckpt_step(
             z: torch.Tensor,
             step_cue: Optional[torch.Tensor],
@@ -562,7 +564,7 @@ class SOMAOrganism(nn.Module):
             diff_flag: bool,
             ko_flag: bool,
         ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
-            if torch.is_autocast_enabled(z.device.type):
+            if torch.is_autocast_enabled(z.device.type) and not (is_compiled and z.is_cuda):
                 with torch.amp.autocast(
                     device_type=z.device.type, dtype=torch.get_autocast_dtype(z.device.type), cache_enabled=False
                 ):
@@ -573,12 +575,13 @@ class SOMAOrganism(nn.Module):
 
         truncate = training and torch.is_grad_enabled() and 0 < c.bptt_loops < total_loops
         grad_start = total_loops - c.bptt_loops if truncate else 0
-        use_ckpt = (
-            (not caching)
-            and torch.is_grad_enabled()
-            and c.grad_checkpoint
-            and (k_cells > 1 or stream.shape[1] >= 512)
-        )
+        # Single-stream SOMA v7 + compiled CUDA blocks: only checkpoint genuinely large batches so
+        # variable-length Stage 1B/Stage 2 compiled batches avoid use_reentrant=False Inductor conflicts & run ~30% faster.
+        if is_compiled and stream.is_cuda:
+            needs_ckpt = (bsz * seq_len > 16384) if (percept.block_mask is not None) else (bsz * seq_len > 4096)
+        else:
+            needs_ckpt = k_cells > 1 or stream.shape[1] >= 512
+        use_ckpt = (not caching) and torch.is_grad_enabled() and c.grad_checkpoint and needs_ckpt
         # Single-stream v7 + FlexAttention eliminates O(T^2) bias & 4x cell blowup: skip checkpointing on last 2 loops
         ckpt_until = (
             max(0, total_loops - 2)
