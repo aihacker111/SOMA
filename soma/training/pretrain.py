@@ -25,8 +25,8 @@ _EVAL_BATCHES = 4
 
 
 def _compile_blocks(model: SOMAOrganism) -> None:
-    """Compile cortical blocks with dynamic shapes (skips sensory memory to avoid state=None/SOMAState recompile churn)."""
-    compile_cortex_blocks(model, dynamic=True)
+    """Compile cortical blocks + memory kernels with static-shape specialization (Stage 1 fixed seq + 8 imprint buckets)."""
+    compile_cortex_blocks(model, dynamic=False)
 
 
 @torch.no_grad()
@@ -87,7 +87,7 @@ def run_pretrain(
     optimizer = build_optimizer(model, lr=lr, weight_decay=0.04)
     scaler = make_scaler(runtime)
     print(
-        f"\n[SOMA v6 | Stage 1 Embryo] {runtime.description} | K={model.num_cells} | "
+        f"\n[SOMA v7 | Stage 1 Embryo] {runtime.description} | K={model.num_cells} | "
         f"{model.count_parameters():,} params\n"
         f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {train.num_tokens:,} tokens | "
         f"seq={train.seq_len} bs={batch_size}x{grad_accum} carry={carry_prob:.0%}"
@@ -156,7 +156,7 @@ def run_pretrain(
         imp_opt = build_optimizer(model, lr=imprint_lr, weight_decay=0.02, muon_scale=0.5)
         imp_bs = min(batch_size, 16)
         imp_bar = LiveProgressBar("IMPRINT", total=imprint_steps)
-        print(f"\n[SOMA v6 | Stage 1B Cold-Start Imprinting] {imprint_steps:,} steps | K={model.num_cells}", flush=True)
+        print(f"\n[SOMA v7 | Stage 1B Cold-Start Imprinting] {imprint_steps:,} steps | K={model.num_cells}", flush=True)
         model.train()
         for istep in range(1, imprint_steps + 1):
             imp_opt.set_lr(imprint_lr * wsd_multiplier(istep, imprint_steps, warmup=min(50, max(1, imprint_steps // 10))))

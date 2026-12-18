@@ -96,7 +96,7 @@ def _run_grpo(
     model, device = aligner.model, aligner.runtime.device
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     bar = LiveProgressBar("GRPO", total=steps)
-    print(f"\n[SOMA v6 | Stage 3A GRPO] {steps} steps | group={group} | gsm8k={len(tasks):,}", flush=True)
+    print(f"\n[SOMA v7 | Stage 3A GRPO] {steps} steps | group={group} | gsm8k={len(tasks):,}", flush=True)
     passed = rolled = 0
     kls: List[float] = []
     for step in range(1, steps + 1):
@@ -136,7 +136,7 @@ def _run_dpo(
     model = aligner.model
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     bar = LiveProgressBar("DPO", total=steps)
-    print(f"\n[SOMA v6 | Stage 3B DPO] {steps} steps | {len(pairs):,} pairs | beta={beta}", flush=True)
+    print(f"\n[SOMA v7 | Stage 3B DPO] {steps} steps | {len(pairs):,} pairs | beta={beta}", flush=True)
     losses, accuracies = [], []
     for step in range(1, steps + 1):
         batch = pairs.next_batch(batch_size, aligner.runtime.device, rng)

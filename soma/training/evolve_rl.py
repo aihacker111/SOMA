@@ -1,4 +1,4 @@
-"""SOMA v6 Unified Stage 2: RL + Natural Selection Evolution (K=1 -> K=4).
+"""SOMA v7 Unified Stage 2: RL + Natural Selection Evolution (K=1 -> K=4).
 
 Replaces separate SFT-evolve + RL-align with a single living evolutionary RL stage:
   - Starts from the Stage 1 K=1 stem cell (pretrained + optional cold-start imprinting).
@@ -406,7 +406,7 @@ def _grpo_step(
     group = ids.shape[0]
     seq_len = ids.shape[1]
     mb = max(1, min(group, grpo_micro_batch))
-    if model.num_cells > 1 and seq_len > 512:
+    if seq_len > 768:
         mb = min(mb, 2)
 
     targets_all = ids[:, 1:]
@@ -454,7 +454,9 @@ def _grpo_step(
             if cur.diff_loss is not None and eff_diff_w > 0.0:
                 mb_loss = mb_loss + eff_diff_w * (mb_n / float(group)) * cur.diff_loss
             if niche_active and cur.niche_loss is not None:
-                mb_loss = mb_loss + niche_weight * (mb_n / float(group)) * cur.niche_loss
+                mb_loss = mb_loss + niche_weight * (mb_n / float(group)) * (
+                    cur.niche_loss + 0.50 * model.column_partition_loss()
+                )
 
         mb_loss_val = float(mb_loss.detach().item())
         mb_kl_sum = float(kl_tok_sum.detach().item())
@@ -537,7 +539,7 @@ def _guided_fail_step(
         if cur.diff_loss is not None and eff_diff_w > 0.0:
             loss = loss + eff_diff_w * cur.diff_loss
         if niche_active and cur.niche_loss is not None:
-            loss = loss + niche_weight * cur.niche_loss
+            loss = loss + niche_weight * (cur.niche_loss + 0.50 * model.column_partition_loss())
 
     kl_val = float(kl.detach().item())
     loss_val = float(loss.detach().item())
@@ -582,10 +584,8 @@ def _dpo_step(
     n_total = batch.chosen.shape[0]
     mb = max(1, min(n_total, dpo_micro_batch))
     max_seq = max(batch.chosen.shape[1], batch.rejected.shape[1])
-    if model.num_cells == 1 and max_seq <= 384:
+    if max_seq <= 384:
         mb = min(n_total, max(mb, 4))
-    elif model.num_cells >= 3 and max_seq > 640:
-        mb = 1
     niche_active = niche_weight > 0.0 and model.num_cells >= 2
     eff_diff_w = (0.25 * diff_weight) if niche_active else diff_weight
 
@@ -618,7 +618,7 @@ def _dpo_step(
             if chosen.diff_loss is not None and eff_diff_w > 0.0:
                 mb_loss = mb_loss + eff_diff_w * chosen.diff_loss
             if niche_active and chosen.niche_loss is not None:
-                mb_loss = mb_loss + niche_weight * chosen.niche_loss
+                mb_loss = mb_loss + niche_weight * (chosen.niche_loss + 0.50 * model.column_partition_loss())
             scaled_loss = mb_loss * (mb_n / float(n_total))
 
         require_finite(float(mb_loss.detach().item()), step)
@@ -666,10 +666,8 @@ def _sft_step(
     n_total = batch.inputs.shape[0]
     mb = max(1, min(n_total, sft_micro_batch))
     max_seq = batch.inputs.shape[1]
-    if model.num_cells == 1 and max_seq <= 384:
+    if max_seq <= 384:
         mb = min(n_total, max(mb, 4))
-    elif model.num_cells >= 3 and max_seq > 640:
-        mb = 1
 
     batch_niches: Optional[List[int]] = None
     if niche_weight > 0.0 and model.num_cells >= 2:
@@ -711,7 +709,8 @@ def _sft_step(
             if out.diff_loss is not None and eff_diff_w > 0.0:
                 mb_loss = mb_loss + eff_diff_w * out.diff_loss
             if niche_weight > 0.0 and out.niche_loss is not None:
-                mb_loss = mb_loss + niche_weight * out.niche_loss
+                col_part = model.column_partition_loss() if model.num_cells >= 2 else 0.0
+                mb_loss = mb_loss + niche_weight * (out.niche_loss + 0.50 * col_part)
             scaled_loss = mb_loss * w
 
         require_finite(float(mb_loss.detach().item()), step)
@@ -864,7 +863,7 @@ def run_evolve_rl(
 
     compiled = False
     print(
-        f"\n[SOMA v6 | Unified Stage 2 RL+Evolution] {runtime.description} | "
+        f"\n[SOMA v7 | Unified Stage 2 RL+Evolution] {runtime.description} | "
         f"cells {model.num_cells} -> {goal} (births@{births}) | "
         f"params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
         f"  {steps:,} steps | mix: SFT={eff_sft_prob:.0%} ({len(train_chat) if train_chat else 0:,} chats, "
@@ -897,7 +896,7 @@ def run_evolve_rl(
         if use_compile and runtime.device.type == "cuda":
             compile_cortex_blocks(model, dynamic=True)
             compiled = True
-            recorder.say("[compile] compiled core_layers + motor (dynamic=True, cache_size_limit=32)")
+            recorder.say("[compile] compiled core_layers + motor + memory kernels (dynamic=True, cache_size_limit=64)")
 
         for step in range(1, steps + 1):
             step_lr = lr * wsd_multiplier(step, steps, warmup=min(100, max(2, steps // 15)))

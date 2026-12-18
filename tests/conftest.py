@@ -52,7 +52,7 @@ def tiny_config(**overrides) -> SOMAConfig:
         core_layers=3, core_arch="all_fox", core_mlp=128, core_memories=192,
         ffn_type="parallel_mh", dam_mode="hybrid",
         niche_memories=64, lens_rank=8, morph_dim=16,
-        max_cells=4, branch_loops=2, max_seq_len=160,
+        max_cells=4, branch_loops=0, max_seq_len=160,
         default_loops=4, min_train_loops=2, max_train_loops=4, bptt_loops=4, param_cap=0,
     )
     return SOMAConfig(**{**values, **overrides})
@@ -62,7 +62,7 @@ def awake_organism(**overrides) -> SOMAOrganism:
     """An organism whose zero-initialized paths are switched on, so tests exercise every connection."""
     model = SOMAOrganism(tiny_config(**overrides)).eval()
     with torch.no_grad():
-        for name in ("d_q_up", "d_v_up", "d_niche_gate", "d_persona"):
+        for name in ("cell_col_delta", "cell_persona"):
             getattr(model, name).normal_(0.0, 0.05)
         model.epigenetic_genes.normal_(0.0, 0.15)
         model.engine.perc_up.weight.normal_(0.0, 0.05)

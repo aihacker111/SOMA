@@ -137,7 +137,7 @@ def test_evolve_rl_dpo_micro_batch_exact_and_daughters_differentiate(cpu, tokeni
     # Verify RL-ATP actually separates when advantage contrasts winning vs losing rollouts
     eng.metabolize_rl(m, out.alive_weights, torch.tensor([1.5, 1.5, -1.5, -1.5]), (chosen[:, 1:] != tokenizer.PAD_ID).float())
     assert out.mi_xc > 0.01, f"Expected I(X;C) > 0.01 after differentiation, got {out.mi_xc}"
-    assert float(m.d_q_up.norm()) > 0.05
+    assert float(m.cell_col_delta.norm() + m.cell_persona.norm()) > 0.02
     assert float(m.cell_atp.max() - m.cell_atp.min()) > 1e-3, f"Expected ATP separation, got {m.cell_atp.tolist()}"
     assert accs[-1] >= 0.75, f"Expected DPO acc >= 75%, got {accs}"
 

@@ -190,8 +190,7 @@ class _CortexStaticStepRunner:
         self.has_ep = model.memory.episodic is not None and model.ep_loop_gate is not None
 
         c = model.cfg
-        k_cells = model.num_cells
-        self.branch_start = max(0, total_loops - c.branch_loops) if (k_cells > 1 and c.branch_loops > 0) else 0
+        self.branch_start = max(0, total_loops - c.branch_loops) if c.branch_loops > 0 else 0
 
         # Static input buffers
         self.in_stream = torch.zeros((n_branches, 1, model.d_model), device=device, dtype=act_dtype)
@@ -211,18 +210,16 @@ class _CortexStaticStepRunner:
         else:
             self.in_ep_keys = self.in_ep_vals = self.in_ep_mask = None
 
-        # Pre-allocated zero-initialized KV + FoX forget buffers per (loop, layer)
+        # Pre-allocated single-stream KV + FoX forget buffers per (loop, layer) — exact 1x size for ALL K=1..4!
         self.k_bufs: List[List[torch.Tensor]] = []
         self.v_bufs: List[List[torch.Tensor]] = []
         self.g_bufs: List[List[torch.Tensor]] = []
-        for loop_idx in range(total_loops):
-            k_step = k_cells if (k_cells > 1 and loop_idx >= self.branch_start) else 1
-            n_row = n_branches * k_step
+        for _ in range(total_loops):
             ks, vs, gs = [], [], []
             for _ in self.raw_layers:
-                ks.append(torch.zeros((n_row, c.n_kv_heads, max_buf, model.head_dim), device=device, dtype=act_dtype))
-                vs.append(torch.zeros((n_row, c.n_kv_heads, max_buf, model.head_dim), device=device, dtype=act_dtype))
-                gs.append(torch.zeros((n_row, c.n_heads, max_buf), device=device, dtype=torch.float32))
+                ks.append(torch.zeros((n_branches, c.n_kv_heads, max_buf, model.head_dim), device=device, dtype=act_dtype))
+                vs.append(torch.zeros((n_branches, c.n_kv_heads, max_buf, model.head_dim), device=device, dtype=act_dtype))
+                gs.append(torch.zeros((n_branches, c.n_heads, max_buf), device=device, dtype=torch.float32))
             self.k_bufs.append(ks)
             self.v_bufs.append(vs)
             self.g_bufs.append(gs)
@@ -242,58 +239,46 @@ class _CortexStaticStepRunner:
         stream = self.in_stream
         dtype = stream.dtype
 
-        x_stem = model._stem_input(stream)
-        x_cells = model._cell_inputs(stream)
+        x_stem = stream.unsqueeze(1)
         anc_gain = torch.sigmoid(model.anchor_gate).to(dtype)
         anchors_stem = anc_gain * model.inject_norm(x_stem)
-        anchors_cells = anc_gain * model.inject_norm(x_cells)
-
         gains = F.softplus(model.epigenetic_genes + _SOFTPLUS_ONE).to(dtype)
-        diff_gain = gains[None, :, 2, None, None]
-        temp_scale_all = gains[None, :, 3, None, None]
-        temp_scale_stem = temp_scale_all[:, :1]
-        ep_gain_all = gains[None, :, 4, None, None]
-        ep_gain_stem = ep_gain_all[:, :1]
-        daughters_all = model._daughter_weights(gains)
-        no_daughters = [None] * len(self.raw_layers)
 
         step_cap = 0 if model.step_emb is None else max(0, min(model.step_emb.shape[0], c.max_train_loops) - 1)
         need_cell_energy = k_cells > 1 and model._has_shared_dam
-        z = model.loop_norm(x_stem if self.branch_start > 0 else x_cells)
+        z = model.loop_norm(x_stem)
         kv_valid = (self.arange_buf <= self.in_pos).view(1, 1, 1, self.max_buf)
 
         cell_energy: Optional[torch.Tensor] = None
+        alive = z.new_ones((self.n_branches, 1, 1))
         residual = z.new_zeros((self.n_branches, 1, 1), dtype=torch.float32)
 
         for step in range(self.total_loops):
-            multi = k_cells > 1 and step >= self.branch_start
-            if multi and z.shape[1] == 1:
-                z_d = z + model.d_persona.to(dtype)[None, :, None, :]
-                z = torch.cat([z, z_d], dim=1)
-
+            differentiated = step >= self.branch_start
             step_cue = None if model.step_emb is None else model.step_emb[min(step, step_cap)].to(dtype)
-            anc = anchors_cells if multi else anchors_stem
-            h = model.loop_norm(z + anc if step_cue is None else z + anc + step_cue)
-            if multi and k_cells > 1:
-                h, _ = model.engine.diffuse(
-                    h, model.morphogen_dna, diff_gain, model.neighbor_idx, model.neighbor_mask, None
-                )
+            h_base = model.loop_norm(z + anchors_stem if step_cue is None else z + anchors_stem + step_cue)
+            h, alive_s, _, _, attn_gates, ffn_gates, t_scale, e_gain = model._epigenetic_step(
+                h_base, gains, cell_energy, None, None, differentiated, do_knockout=False,
+            )
 
-            cell_energy = None
-            d_list = daughters_all if multi else no_daughters
-            t_scale = temp_scale_all if multi else temp_scale_stem
-            e_gain = ep_gain_all if multi else ep_gain_stem
-
-            for idx, (layer, private) in enumerate(zip(self.raw_layers, d_list)):
-                want_e = multi and need_cell_energy and layer.is_dam
+            next_ce: Optional[torch.Tensor] = None
+            for idx, layer in enumerate(self.raw_layers):
+                want_e = need_cell_energy and layer.is_dam
+                ag_l = None if attn_gates is None else attn_gates[:, idx : idx + 1]
+                fg_l = None if ffn_gates is None else ffn_gates[:, idx : idx + 1]
                 h, e_layer = layer.forward_static_step(
                     h, self.in_cos, self.in_sin,
                     self.k_bufs[step][idx], self.v_bufs[step][idx], self.g_bufs[step][idx],
                     self.in_pos, self.in_prev_pos, kv_valid,
-                    private, self.in_tok_valid, want_e, t_scale if layer.is_dam else None,
+                    ag_l, fg_l, self.in_tok_valid, want_e, want_e, t_scale if layer.is_dam else None,
                 )
                 if e_layer is not None:
-                    cell_energy = e_layer if cell_energy is None else (cell_energy + e_layer)
+                    ce_part = model._project_cell_energy(e_layer, self.n_branches, 1)
+                    if ce_part is not None:
+                        next_ce = ce_part if next_ce is None else (next_ce + ce_part)
+            cell_energy = next_ce
+            if differentiated:
+                alive = alive_s
 
             if self.has_ep and self.in_ep_keys is not None and self.in_ep_vals is not None and self.in_ep_mask is not None:
                 ep_delta, _ = model.memory.episodic.read_lsr2(
@@ -305,17 +290,12 @@ class _CortexStaticStepRunner:
             residual = (z_new - z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
             z = z_new
 
-        if z.shape[1] == 1:
-            y_out = z[:, 0]
-            alive = z.new_ones((self.n_branches, 1, 1))
-        else:
-            y_out, alive = model.engine.consensus(z, model.morphogen_dna, model.alive_bias, None, None, cell_energy)
-
+        y_out = z[:, 0]
         gate = model.out_gate.to(y_out.dtype)
         h_dec = stream + gate * (y_out - stream)
         logits = model.adapter.decode(self.raw_motor(h_dec))
         n_tok = self.in_tok_valid.sum(dim=-1).clamp(min=1.0)
-        fp_per_sample = (((alive.float() * residual).sum(dim=1)) * self.in_tok_valid).sum(dim=-1) / n_tok
+        fp_per_sample = (residual[:, 0] * self.in_tok_valid).sum(dim=-1) / n_tok
 
         self.out_logits.copy_(logits)
         self.out_fp_res.copy_(fp_per_sample)
@@ -403,8 +383,8 @@ def _get_static_runner(
     ptr_sig = (
         model.adapter.tok_emb.weight.data_ptr(),
         model.morphogen_dna.data_ptr(),
-        model.d_q_up.data_ptr(),
-        model.d_niche_gate.data_ptr(),
+        model.cell_col_delta.data_ptr(),
+        model.cell_persona.data_ptr(),
     )
     key = (model.num_cells, n_branches, total_loops, max_buf, act_dtype, out_dtype, use_amp, amp_dtype, ptr_sig)
     cache = _STATIC_RUNNERS.get(model)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -115,8 +115,10 @@ class CorticalColumnLinear(nn.Module):
         if self.linear is not None:
             return self.linear(x)
         x_local = column_shuffle(x, self.n_columns) if self.mix_input else x
-        xc = x_local.unflatten(-1, (self.n_columns, self.col_in))
-        out = torch.einsum("...gi,goi->...go", xc, self.col_w.to(x.dtype)).flatten(-2)
+        lead = x_local.shape[:-1]
+        xc = x_local.reshape(-1, self.n_columns, self.col_in).transpose(0, 1)  # (G, N, col_in)
+        w = self.col_w.to(x.dtype).transpose(1, 2)                            # (G, col_in, col_out)
+        out = torch.bmm(xc, w).transpose(0, 1).reshape(*lead, self.out_features)
         if self.tract_down is not None and self.tract_up is not None:
             out = out + F.linear(F.linear(x, self.tract_down.to(x.dtype)), self.tract_up.to(x.dtype))
         return out
@@ -243,6 +245,9 @@ def causal_attention(
 
 
 _CAUSAL_MASK_CACHE: dict[Tuple[torch.device, int], torch.Tensor] = {}
+_FLEX_PROBED: dict[Tuple[torch.device, torch.dtype], bool] = {}
+_FLEX_CAUSAL_CACHE: dict[Tuple[torch.device, int], Any] = {}
+_COMPILED_FLEX_FOX: Any = None
 
 
 def _causal_mask(device: torch.device, size: int) -> torch.Tensor:
@@ -259,6 +264,137 @@ def _causal_mask(device: torch.device, size: int) -> torch.Tensor:
     return mask[:size, :size]
 
 
+def _flex_fox_eager(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g_q: torch.Tensor,
+    g_k: torch.Tensor,
+    block_mask: Any,
+) -> torch.Tensor:
+    from torch.nn.attention.flex_attention import flex_attention
+
+    def fox_score_mod(score: torch.Tensor, b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor):
+        return score + (g_q[b, h, q_idx] - g_k[b, h, kv_idx]).clamp(min=-60.0, max=0.0)
+
+    return flex_attention(
+        q.contiguous(), k.contiguous(), v.contiguous(),
+        score_mod=fox_score_mod, block_mask=block_mask, enable_gqa=(q.shape[1] != k.shape[1]),
+    )
+
+
+def _sdpa_fox(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g_q: torch.Tensor,
+    g_key: torch.Tensor,
+    attn_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    n_batch, n_heads, t_q, _ = q.shape
+    t_k = k.shape[2]
+    bias = (g_q.float().unsqueeze(-1) - g_key.float().unsqueeze(-2)).clamp(min=-60.0, max=0.0).to(q.dtype)
+    if attn_mask is not None:
+        if attn_mask.shape[0] != n_batch:
+            attn_mask = attn_mask.repeat_interleave(n_batch // attn_mask.shape[0], dim=0)
+        bias = bias.masked_fill(~attn_mask, float("-inf"))
+    elif t_q > 1:
+        offset = t_k - t_q
+        causal = _causal_mask(q.device, t_k)[offset:]
+        bias = bias.masked_fill(~causal[None, None], float("-inf"))
+    k_rep, v_rep = _repeat_kv(k, v, n_heads)
+    return F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=bias, is_causal=False)
+
+
+def _get_compiled_flex_fox() -> Any:
+    global _COMPILED_FLEX_FOX
+    if _COMPILED_FLEX_FOX is None:
+        _COMPILED_FLEX_FOX = torch.compile(_flex_fox_eager, dynamic=False)
+    return _COMPILED_FLEX_FOX
+
+
+def fox_flex_available(device: torch.device, dtype: torch.dtype) -> bool:
+    """One-shot runtime verification of fused Triton FlexAttention for FoX (forward + backward + checkpoint + doc mask)."""
+    if device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
+        return False
+    key = (device, dtype)
+    cached = _FLEX_PROBED.get(key)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        from torch.nn.attention.flex_attention import create_block_mask
+        from torch.utils.checkpoint import checkpoint as _ckpt
+
+        with torch.enable_grad():
+            q = torch.randn(2, 8, 128, 64, device=device, dtype=dtype, requires_grad=True)
+            k = torch.randn(2, 2, 128, 64, device=device, dtype=dtype, requires_grad=True)
+            v = torch.randn(2, 2, 128, 64, device=device, dtype=dtype, requires_grad=True)
+            g = (-torch.rand(2, 8, 128, device=device, dtype=torch.float32) * 0.2).cumsum(dim=-1).detach().requires_grad_(True)
+            ds = torch.zeros(2, 128, device=device, dtype=torch.bool)
+            ds[:, 64] = True
+            doc_ids = ds.to(torch.int32).cumsum(dim=1)
+
+            def doc_causal(b, h, q_idx, kv_idx):
+                return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+
+            bm = create_block_mask(doc_causal, B=2, H=None, Q_LEN=128, KV_LEN=128, device=device)
+            fn = _get_compiled_flex_fox()
+            out_flex = _ckpt(lambda q_, k_, v_, g_: fn(q_, k_, v_, g_, g_, bm), q, k, v, g, use_reentrant=False)
+            out_flex.float().pow(2).mean().backward()
+            g_grad_flex = g.grad.detach().clone()
+
+            q2, k2, v2, g2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v, g))
+            am = document_causal_mask(ds)
+            out_ref = _sdpa_fox(q2, k2, v2, g2, g2, am)
+            out_ref.float().pow(2).mean().backward()
+            g_grad_ref = g2.grad.detach().clone()
+
+            ok = bool(
+                torch.isfinite(out_flex).all()
+                and torch.isfinite(g_grad_flex).all()
+                and torch.allclose(out_flex.float(), out_ref.float(), atol=3e-2, rtol=3e-2)
+                and torch.allclose(g_grad_flex, g_grad_ref, atol=5e-2, rtol=5e-2)
+            )
+    except Exception:
+        ok = False
+    _FLEX_PROBED[key] = ok
+    if ok:
+        print(f"  [SOMA] FoX FlexAttention (fused Triton FlashAttention) active on {device} ({dtype})", flush=True)
+    return ok
+
+
+def build_fox_block_mask(
+    doc_starts: Optional[torch.Tensor],
+    seq_len: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Any:
+    """Build (or fetch cached) FlexAttention BlockMask once per forward pass; returns None when SDPA fallback is used."""
+    if seq_len < 128 or (seq_len % 128) != 0 or not fox_flex_available(device, dtype):
+        return None
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    if doc_starts is None:
+        key = (device, seq_len)
+        bm = _FLEX_CAUSAL_CACHE.get(key)
+        if bm is None:
+            def causal_mod(b, h, q_idx, kv_idx):
+                return q_idx >= kv_idx
+
+            bm = create_block_mask(causal_mod, B=None, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=device)
+            _FLEX_CAUSAL_CACHE[key] = bm
+        return bm
+
+    doc_ids = doc_starts.to(torch.int32).cumsum(dim=1).contiguous()
+    bsz = doc_ids.shape[0]
+
+    def doc_causal_mod(b, h, q_idx, kv_idx):
+        return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+
+    return create_block_mask(doc_causal_mod, B=bsz, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=device)
+
+
 def forgetting_causal_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -266,35 +402,35 @@ def forgetting_causal_attention(
     g_q: torch.Tensor,
     g_k: Optional[torch.Tensor] = None,
     attn_mask: Optional[torch.Tensor] = None,
+    block_mask: Any = None,
 ) -> torch.Tensor:
     """Forgetting Attention (FoX, Lin et al., ICLR 2025, arXiv:2503.02130).
 
     Non-parametric O(e^d) LSE Associative Memory with data-dependent per-head forget gates:
         logit_{h,i,j} = <q_{h,i}, k_{h,j}> / sqrt(d_h) + (g_{h,i} - g_{h,j})    for j <= i
-    where `g_{h,t} = sum_{s <= t} log(sigmoid(f_{h,s})) <= 0`. Because the forget bias is strictly
-    separable (`g_i - g_j`), it is automatically document-isolated within each packed document and supports
-    exact O(t) single-token incremental KV-caching (`g_q: (N, H, T_q)`, `g_k: (N, H, T_k)`).
+    where `g_{h,t} = sum_{s <= t} log(sigmoid(f_{h,s})) <= 0`. Uses fused Triton FlexAttention on CUDA when
+    available (zero O(T^2) bias allocation in HBM) and falls back transparently to exact SDPA otherwise.
     """
-    n_batch, n_heads, t_q, _ = q.shape
+    n_batch, _, t_q, _ = q.shape
     t_k = k.shape[2]
     g_key = g_q if g_k is None else g_k
 
-    # Subtract in FP32 to avoid cumulative cancellation, then immediately cast to q.dtype before masking
-    # so BF16 training avoids allocating a second giant FP32 (N, H, T, T) buffer.
-    bias = (g_q.float().unsqueeze(-1) - g_key.float().unsqueeze(-2)).clamp(min=-60.0, max=0.0).to(q.dtype)
+    if (
+        block_mask is not None
+        and t_q == t_k
+        and t_q >= 128
+        and (t_q % 128) == 0
+        and q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and block_mask.shape[0] in (1, n_batch)
+    ):
+        g_q_f = g_q.float().contiguous()
+        g_k_f = g_q_f if g_k is None else g_key.float().contiguous()
+        if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+            return _flex_fox_eager(q, k, v, g_q_f, g_k_f, block_mask)
+        return _get_compiled_flex_fox()(q, k, v, g_q_f, g_k_f, block_mask)
 
-    if attn_mask is not None:
-        if attn_mask.shape[0] != n_batch:
-            attn_mask = attn_mask.repeat_interleave(n_batch // attn_mask.shape[0], dim=0)
-        bias = bias.masked_fill(~attn_mask, float("-inf"))
-    elif t_q > 1:
-        # Causal mask aligned to the right edge when t_k >= t_q (prefill or chunked decode)
-        offset = t_k - t_q
-        causal = _causal_mask(q.device, t_k)[offset:]
-        bias = bias.masked_fill(~causal[None, None], float("-inf"))
-
-    k_rep, v_rep = _repeat_kv(k, v, n_heads)
-    return F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=bias, is_causal=False)
+    return _sdpa_fox(q, k, v, g_q, g_key, attn_mask)
 
 
 def selective_causal_attention(

@@ -108,13 +108,16 @@ class RunRecorder:
 
 
 def compile_cortex_blocks(model: SOMAOrganism, dynamic: bool = True) -> None:
-    """Compile fixed-module cortical blocks with symbolic shapes and headroom for K=1..max_cells."""
+    """Compile fixed-module cortical blocks and pure-tensor memory kernels with headroom for K=1..max_cells."""
+    from ..core.memory import enable_compiled_memory_kernels
+
     try:
         import torch._dynamo as dynamo
 
-        dynamo.config.cache_size_limit = max(int(dynamo.config.cache_size_limit), 32)
+        dynamo.config.cache_size_limit = max(int(dynamo.config.cache_size_limit), 64)
     except Exception:
         pass
+    enable_compiled_memory_kernels(dynamic=dynamic)
     model.motor = torch.compile(model.motor, dynamic=dynamic)
     for i, layer in enumerate(model.core_layers):
         model.core_layers[i] = torch.compile(layer, dynamic=dynamic)

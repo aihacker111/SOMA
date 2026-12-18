@@ -85,19 +85,19 @@ class CorticalEvolutionEngine:
             model.train(was_training)
 
     def _score_mother_newborn(self, model: SOMAOrganism, cell: int, batch: Batch) -> Tuple[float, float]:
-        """Compute `(rank_score, fitness)` in chunked low-VRAM passes for a zero-initialized newborn from Mother.
+        """Compute `(rank_score, fitness)` in chunked low-VRAM passes for a newborn budding from Mother.
 
-        Because `d_q_up`, `d_v_up`, and `d_niche_gate` start at 0.0 for exact newborn invariance, forward logits
-        are identical across candidates. Adding the GradMax RMS w.r.t. those zero output projections measures
-        how strongly the mutated `d_q_down`, `d_v_down`, and `d_niche_xi` align with the loss residual on `batch`.
+        Because `cell_col_delta[cell]` and `cell_persona[cell]` start cloned from Mother for exact newborn
+        invariance, forward logits are identical across candidates. Adding the GradMax RMS w.r.t. those
+        newborn epigenetic parameters measures how strongly each candidate's orthogonal `morphogen_dna`
+        routes high-signal niche tokens onto the 8 cortical columns on `batch`.
         """
         was_training = model.training
         model.eval()
-        idx = cell - 1
         bsz = batch.inputs.shape[0]
         mb = self._chunk_size(model, batch)
         lm_acc = fp_acc = mi_acc = diff_acc = 0.0
-        targets = (model.d_q_up, model.d_v_up, model.d_niche_gate)
+        targets = (model.cell_col_delta, model.cell_persona)
         grad_acc: List[Optional[torch.Tensor]] = [None] * len(targets)
         try:
             for s in range(0, bsz, mb):
@@ -114,7 +114,7 @@ class CorticalEvolutionEngine:
                 diff_acc += w * float(out.diff_loss.detach())
                 for i, g in enumerate(grads):
                     if g is not None:
-                        piece = g[idx].detach().float() * w
+                        piece = g[cell].detach().float() * w
                         grad_acc[i] = piece if grad_acc[i] is None else (grad_acc[i] + piece)
             fit = self._fitness_from_metrics(lm_acc, fp_acc, mi_acc, diff_acc)
             gradmax = sum(float(g.pow(2).mean().sqrt()) for g in grad_acc if g is not None)

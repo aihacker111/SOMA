@@ -46,13 +46,13 @@ class SOMAConfig:
     dam_mode: str = "hybrid"          # "hybrid" (LSE + Epanechnikov LSR2) | "lse" | "lsr"
     fox_min_halflife: float = 16.0
     fox_max_halflife: float = 2048.0
-    niche_memories: int = 768         # per-daughter private columnar DenseAM prototypes (8 cols x 96)
-    lens_rank: int = 10               # per-daughter low-rank Q/V lenses across all 4 FoX layers
+    niche_memories: int = 0           # legacy v6 field (unused in v7 self-partitioning cortical columns)
+    lens_rank: int = 0                # legacy v6 field (unused in v7 self-partitioning cortical columns)
     morph_dim: int = 32
     max_cells: int = 4
     init_cells: int = 1
     max_degree: int = 3
-    branch_loops: int = 2             # late-loop morphogenetic branching (0 = all loops multicellular)
+    branch_loops: int = 0  # SOMA v7: 0 = all loops run 1x single-stream epigenetic column routing             # late-loop morphogenetic branching (0 = all loops multicellular)
 
     # Recurrence & Metabolic ATP
     max_seq_len: int = 1024

@@ -110,7 +110,7 @@ def run_evolution(
     engine = CorticalEvolutionEngine(runtime, seed)
     replay = CorticalReplayPool()
     print(
-        f"\n[SOMA v6 | Stage 2 Evolve] {runtime.description} | cells {model.num_cells} -> {goal} | "
+        f"\n[SOMA v7 | Stage 2 Evolve] {runtime.description} | cells {model.num_cells} -> {goal} | "
         f"params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
         f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} chats "
         f"({len(train.multi):,} multi-turn) | bs={batch_size}x{grad_accum} carry={carry_prob:.0%}",

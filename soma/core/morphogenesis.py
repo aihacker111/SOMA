@@ -16,11 +16,7 @@ from .organism import SOMAOrganism
 ParamRemap = List[Tuple[nn.Parameter, nn.Parameter]]
 
 GENOME_TENSORS = ("morphogen_dna", "epigenetic_genes", "alive_bias")
-DAUGHTER_TENSORS = (
-    "d_q_down", "d_q_up", "d_v_down", "d_v_up",
-    "d_niche_xi", "d_niche_gate", "d_niche_beta", "d_persona",
-)
-_INPUT_SIDE = ("d_q_down", "d_v_down")
+DAUGHTER_TENSORS = ("cell_col_delta", "cell_persona")
 
 
 @dataclass
@@ -28,18 +24,12 @@ class CellGenes:
     morphogen_dna: torch.Tensor
     epigenetic_genes: torch.Tensor
     alive_bias: torch.Tensor
-    d_q_down: torch.Tensor
-    d_q_up: torch.Tensor
-    d_v_down: torch.Tensor
-    d_v_up: torch.Tensor
-    d_niche_xi: torch.Tensor
-    d_niche_gate: torch.Tensor
-    d_niche_beta: torch.Tensor
-    d_persona: torch.Tensor
+    cell_col_delta: torch.Tensor
+    cell_persona: torch.Tensor
 
 
 def _slice_index(name: str, cell: int) -> int:
-    return cell if name in GENOME_TENSORS else cell - 1
+    return cell
 
 
 @torch.no_grad()
@@ -80,48 +70,23 @@ def make_child(
     output_scale: float = 1.0,
     existing_dna: Optional[torch.Tensor] = None,
 ) -> CellGenes:
-    """Genes of a child of `parent` preserving exact newborn invariance when budding from Mother."""
+    """Genes of a child of `parent` preserving exact newborn invariance via cloned column profile & persona."""
     gen = torch.Generator().manual_seed(seed)
     dna = model.morphogen_dna[parent].detach().clone()
     genes = model.epigenetic_genes[parent].detach().clone()
     bias = model.alive_bias[parent].detach().clone()
-    d = model.d_model
-    d_niche_dim = model.d_niche_xi.shape[-1]
+    col_delta = model.cell_col_delta[parent].detach().clone()
+    persona = model.cell_persona[parent].detach().clone()
 
     if parent > 0:
-        private = {name: getattr(model, name)[parent - 1].detach().clone() for name in DAUGHTER_TENSORS}
         if mutation_std > 0.0:
             dna = F.normalize(dna + _noise(gen, dna, 4.0 * mutation_std), dim=-1) * 0.5
-            for name in _INPUT_SIDE:
-                private[name] += _noise(gen, private[name], mutation_std)
-            # Mutate prototypes at standard 1/sqrt(col_dim) scale (unit_rms is applied in forward)
-            xi_mut = private["d_niche_xi"] + _noise(gen, private["d_niche_xi"], 2.0 * mutation_std / math.sqrt(d_niche_dim))
-            private["d_niche_xi"] = F.normalize(xi_mut, dim=-1)
-            private["d_niche_beta"] = private["d_niche_beta"] + _noise(gen, private["d_niche_beta"], mutation_std)
-        for name in ("d_q_up", "d_v_up", "d_niche_gate"):
-            private[name] *= output_scale
+            col_delta = col_delta + _noise(gen, col_delta, mutation_std)
+        col_delta = col_delta * output_scale
+        persona = persona * output_scale
     else:
-        # Standard 1/sqrt(d) fan-in scale while output projections (d_q_up, d_v_up, d_niche_gate, d_persona)
-        # start at exact 0.0: preserves exact newborn invariance while giving 25x stronger initial gradients.
-        init_std = 1.0 / math.sqrt(d)
-        inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
-        if model.cfg.dam_mode == "hybrid":
-            b0 = [inv_sp(4.0), inv_sp(1.15)]
-        elif model.cfg.dam_mode == "lse":
-            b0 = [inv_sp(4.0)]
-        else:
-            b0 = [inv_sp(1.15)]
-        private = {}
-        for name in DAUGHTER_TENSORS:
-            blank = getattr(model, name).new_zeros(getattr(model, name).shape[1:])
-            if name in _INPUT_SIDE:
-                private[name] = _noise(gen, blank, init_std)
-            elif name == "d_niche_xi":
-                private[name] = _noise(gen, blank, 1.0 / math.sqrt(d_niche_dim))
-            elif name == "d_niche_beta":
-                private[name] = torch.tensor(b0, dtype=torch.float32).to(blank)
-            else:
-                private[name] = blank  # d_q_up, d_v_up, d_niche_gate, d_persona == 0 -> exact mother clone!
+        # Budding from Mother: keep `col_delta` & `persona` identical to Mother (`0.0` at birth -> exact invariance!)
+        # while giving the newborn an orthogonal `morphogen_dna` vector so tokens immediately route distinctly.
         if mutation_std > 0.0:
             dna = _orthogonal_candidate_dna(
                 model.morphogen_dna if existing_dna is None else existing_dna, gen
@@ -129,13 +94,19 @@ def make_child(
     if mutation_std > 0.0:
         if parent == 0:
             # Preserve exact newborn invariance on shared DAM temp & episodic genes (indices 3, 4);
-            # mutate only daughter-gated genes (lens, niche, diffusion) at birth.
+            # mutate only column/diffusion genes (indices 0, 1, 2) at birth.
             delta = _noise(gen, genes, mutation_std)
             delta[3:] = 0.0
             genes = genes + delta
         else:
             genes = genes + _noise(gen, genes, mutation_std)
-    return CellGenes(morphogen_dna=dna, epigenetic_genes=genes, alive_bias=bias, **private)
+    return CellGenes(
+        morphogen_dna=dna,
+        epigenetic_genes=genes,
+        alive_bias=bias,
+        cell_col_delta=col_delta,
+        cell_persona=persona,
+    )
 
 
 @torch.no_grad()
@@ -190,7 +161,8 @@ def rebirth_cell(
         model, donor, mutation_std, seed=7919 + victim * 53 if seed is None else seed,
         output_scale=0.5, existing_dna=existing,
     )
-    child.d_persona = torch.zeros_like(child.d_persona)
+    child.cell_col_delta = torch.zeros_like(child.cell_col_delta)
+    child.cell_persona = torch.zeros_like(child.cell_persona)
     write_cell(model, victim, child)
     model.cell_atp[victim] = 1.0
     model.cell_alive_ema[victim] = 1.0 / model.num_cells

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,123 @@ import torch.nn.functional as F
 from .primitives import CorticalColumnLinear, RMSNorm, causal_conv3, unit_rms
 
 _RESET_LOG_DECAY = -40.0
+_COMPILED_DELTA_REC: Any = None
+_COMPILED_LSR2_KERNEL: Any = None
+
+
+def enable_compiled_memory_kernels(dynamic: bool = True) -> None:
+    """Compile pure-tensor DeltaNet recurrence & Episodic LSR2 kernels (avoids `state is None` recompile churn)."""
+    global _COMPILED_DELTA_REC, _COMPILED_LSR2_KERNEL
+    if _COMPILED_DELTA_REC is None:
+        _COMPILED_DELTA_REC = torch.compile(_delta_chunk_recurrence, dynamic=dynamic)
+    if _COMPILED_LSR2_KERNEL is None:
+        _COMPILED_LSR2_KERNEL = torch.compile(_lsr2_retrieve_kernel, dynamic=dynamic)
+
+
+def _delta_chunk_recurrence(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_alpha: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    chunk_size: int,
+    tril_mask: torch.Tensor,
+    strict_tril_mask: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    seq_len = q.shape[2]
+    c = chunk_size
+    pad = (-seq_len) % c
+    if pad:
+        q = F.pad(q, (0, 0, 0, pad))
+        k = F.pad(k, (0, 0, 0, pad))
+        v = F.pad(v, (0, 0, 0, pad))
+        log_alpha = F.pad(log_alpha, (0, pad))
+        beta = F.pad(beta, (0, pad))
+
+    n_chunks = (seq_len + pad) // c
+    q_c = q.unflatten(2, (n_chunks, c))
+    k_c = k.unflatten(2, (n_chunks, c))
+    v_c = v.unflatten(2, (n_chunks, c))
+    la_c = log_alpha.unflatten(2, (n_chunks, c))
+    b_c = beta.unflatten(2, (n_chunks, c))
+
+    g = la_c.cumsum(dim=-1)
+    diff = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
+    decay = torch.exp(diff) * tril_mask
+
+    b = b_c.unsqueeze(-1)
+    exp_g = torch.exp(g).unsqueeze(-1)
+
+    a = (b * (decay * strict_tril_mask)) * (k_c @ k_c.transpose(-1, -2))
+    inv_l = _invert_unit_lower_triangular(a)
+    u0 = inv_l @ (b * v_c)
+    w0 = inv_l @ (b * exp_g * k_c)
+
+    g_end = g[..., -1:]
+    decay_end = torch.exp(g_end).unsqueeze(-1)
+    k_end = torch.exp((g_end - g).clamp(max=0.0)).unsqueeze(-1) * k_c
+
+    u_chunks: List[torch.Tensor] = []
+    s_chunks: List[torch.Tensor] = []
+    for idx in range(n_chunks):
+        s_chunks.append(state)
+        u_i = u0[:, :, idx] - w0[:, :, idx] @ state.transpose(-1, -2)
+        u_chunks.append(u_i)
+        state = decay_end[:, :, idx] * state + u_i.transpose(-1, -2) @ k_end[:, :, idx]
+
+    u_all = torch.stack(u_chunks, dim=2)
+    s_all = torch.stack(s_chunks, dim=2)
+
+    carried = exp_g * (q_c @ s_all.transpose(-1, -2))
+    intra = (decay * (q_c @ k_c.transpose(-1, -2))) @ u_all
+    out = (carried + intra).flatten(2, 3)[:, :, :seq_len, :]
+    return out, state
+
+
+def _lsr2_retrieve_kernel(
+    u: torch.Tensor,
+    key_bank: torch.Tensor,
+    val_bank: torch.Tensor,
+    read_mask: torch.Tensor,
+    raw_beta_ep: torch.Tensor,
+    d_model: int,
+    ep_gain: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    dtype = u.dtype
+    is_4d = u.ndim == 4
+    k_d = key_bank.to(dtype)
+    v_d = val_bank.to(dtype)
+
+    if is_4d:
+        bsz, k_c, seq_l, dim = u.shape
+        u_flat = u.reshape(bsz, k_c * seq_l, dim)
+        dot = torch.bmm(u_flat, k_d.transpose(1, 2)).view(bsz, k_c, seq_l, -1).float()
+        u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)
+        k_sq = key_bank.float().pow(2).sum(dim=-1)[:, None, None, :]
+        mask = read_mask[:, None, :, :]
+    else:
+        dot = torch.bmm(u, k_d.transpose(1, 2)).float()
+        u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)
+        k_sq = key_bank.float().pow(2).sum(dim=-1).unsqueeze(1)
+        mask = read_mask
+
+    beta = F.softplus(raw_beta_ep).float().clamp(min=0.25, max=16.0)
+    d_bar = ((u_sq + k_sq) * 0.5 - dot).clamp(min=0.0) / float(d_model)
+    r = F.relu(1.0 - beta * d_bar).masked_fill(~mask, 0.0)
+    denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
+    w = (r / denom).to(dtype)
+
+    if is_4d:
+        delta = torch.bmm(w.reshape(bsz, k_c * seq_l, -1), v_d).view(bsz, k_c, seq_l, dim)
+        if ep_gain is not None:
+            delta = delta * ep_gain.to(dtype)
+    else:
+        delta = torch.bmm(w, v_d)
+
+    valid_slots = mask.float().sum().clamp(min=1.0)
+    activity = (r.detach() > 0).float().sum() / valid_slots
+    return delta, activity
 
 
 @dataclass
@@ -292,54 +409,8 @@ class GatedDeltaFastWeights(nn.Module):
         beta: torch.Tensor,
         state: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        seq_len = q.shape[2]
-        c = self.chunk_size
-        pad = (-seq_len) % c
-        if pad:
-            q = F.pad(q, (0, 0, 0, pad))
-            k = F.pad(k, (0, 0, 0, pad))
-            v = F.pad(v, (0, 0, 0, pad))
-            log_alpha = F.pad(log_alpha, (0, pad))
-            beta = F.pad(beta, (0, pad))
-
-        n_chunks = (seq_len + pad) // c
-        q_c = q.unflatten(2, (n_chunks, c))
-        k_c = k.unflatten(2, (n_chunks, c))
-        v_c = v.unflatten(2, (n_chunks, c))
-        la_c = log_alpha.unflatten(2, (n_chunks, c))
-        b_c = beta.unflatten(2, (n_chunks, c))
-
-        g = la_c.cumsum(dim=-1)
-        diff = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
-        decay = torch.exp(diff) * self._tril_mask
-
-        b = b_c.unsqueeze(-1)
-        exp_g = torch.exp(g).unsqueeze(-1)
-
-        a = (b * (decay * self._strict_tril_mask)) * (k_c @ k_c.transpose(-1, -2))
-        inv_l = _invert_unit_lower_triangular(a)
-        u0 = inv_l @ (b * v_c)
-        w0 = inv_l @ (b * exp_g * k_c)
-
-        g_end = g[..., -1:]
-        decay_end = torch.exp(g_end).unsqueeze(-1)
-        k_end = torch.exp((g_end - g).clamp(max=0.0)).unsqueeze(-1) * k_c
-
-        u_chunks: List[torch.Tensor] = []
-        s_chunks: List[torch.Tensor] = []
-        for idx in range(n_chunks):
-            s_chunks.append(state)
-            u_i = u0[:, :, idx] - w0[:, :, idx] @ state.transpose(-1, -2)
-            u_chunks.append(u_i)
-            state = decay_end[:, :, idx] * state + u_i.transpose(-1, -2) @ k_end[:, :, idx]
-
-        u_all = torch.stack(u_chunks, dim=2)
-        s_all = torch.stack(s_chunks, dim=2)
-
-        carried = exp_g * (q_c @ s_all.transpose(-1, -2))
-        intra = (decay * (q_c @ k_c.transpose(-1, -2))) @ u_all
-        out = (carried + intra).flatten(2, 3)[:, :, :seq_len, :]
-        return out, state
+        fn = _COMPILED_DELTA_REC if (_COMPILED_DELTA_REC is not None and q.is_cuda) else _delta_chunk_recurrence
+        return fn(q, k, v, log_alpha, beta, state, self.chunk_size, self._tril_mask, self._strict_tril_mask)
 
 
 class EpisodicLSRMemory(nn.Module):
@@ -417,41 +488,14 @@ class EpisodicLSRMemory(nn.Module):
         Supports `h` of shape `(B, T, D)` or `(B, K, T, D)`, `key_bank`/`val_bank`: `(B, M, D)`,
         `read_mask`: `(B, T, M)`. Optional `ep_gain: (1, K, 1, 1)` scales per-cell episodic sensitivity.
         """
-        dtype = h.dtype
-        is_4d = h.ndim == 4
         q = self.ep_q_proj(h)
-        u = unit_rms(q.float()).to(dtype)
-        k_d = key_bank.to(dtype)
-        v_d = val_bank.to(dtype)
-
-        if is_4d:
-            dot = torch.einsum("bktd,bmd->bktm", u, k_d).float()
-            u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)
-            k_sq = key_bank.float().pow(2).sum(dim=-1)[:, None, None, :]
-            mask = read_mask[:, None, :, :]
-        else:
-            dot = (u @ k_d.transpose(-1, -2)).float()
-            u_sq = u.float().pow(2).sum(dim=-1, keepdim=True)
-            k_sq = key_bank.float().pow(2).sum(dim=-1).unsqueeze(1)
-            mask = read_mask
-
-        beta = F.softplus(self.raw_beta_ep).float().clamp(min=0.25, max=16.0)
-        d_bar = ((u_sq + k_sq) * 0.5 - dot).clamp(min=0.0) / self.d_model
-        r = F.relu(1.0 - beta * d_bar).masked_fill(~mask, 0.0)               # EXACT 0.0 outside ball or masked!
-        denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
-        w = (r / denom).to(dtype)
-
-        if is_4d:
-            delta = torch.einsum("bktm,bmd->bktd", w, v_d)
-            if ep_gain is not None:
-                delta = delta * ep_gain.to(dtype)
-        else:
-            delta = w @ v_d
-
-        # Activity averaged over slots that were actually visible/valid (avoids diluting by empty FIFO slots)
-        valid_slots = mask.float().sum().clamp(min=1.0)
-        activity = (r.detach() > 0).float().sum() / valid_slots
-        return delta, activity
+        u = unit_rms(q.float()).to(h.dtype)
+        fn = (
+            _COMPILED_LSR2_KERNEL
+            if (_COMPILED_LSR2_KERNEL is not None and u.is_cuda and not (hasattr(torch, "compiler") and torch.compiler.is_compiling()))
+            else _lsr2_retrieve_kernel
+        )
+        return fn(u, key_bank, val_bank, read_mask, self.raw_beta_ep, self.d_model, ep_gain)
 
     def forward(
         self,

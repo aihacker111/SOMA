@@ -14,7 +14,7 @@ from .core.generation import THINK_MODES
 from .corpus.prepare import load_tokenizer, prepare_all_datasets, prepare_smoke_dataset, refresh_chat_dataset
 from .utils import resolve_device, set_seed
 
-DEFAULT_CONFIG = "configs/soma_v6_5m.yaml"
+DEFAULT_CONFIG = "configs/soma_v7_5m.yaml"
 DEFAULT_DATA = "data/soma_v6_3k"
 
 
@@ -54,7 +54,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     with torch.no_grad():
         out = model(ids)
 
-    print(f"\nSOMA v6 | {args.config} | {runtime.description}")
+    print(f"\nSOMA v7 | {args.config} | {runtime.description}")
     cols = f"{cfg.n_columns}x{cfg.d_model // max(1, cfg.n_columns)}" if cfg.n_columns > 1 else "dense"
     thal = f" thalamus={cfg.thalamus_dim}" if 0 < cfg.thalamus_dim < cfg.d_model else ""
     print(
@@ -201,7 +201,7 @@ def _add_overrides(parser: argparse.ArgumentParser, **types: type) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="main.py", description="SOMA v6: train, evolve, evaluate and chat.")
+    parser = argparse.ArgumentParser(prog="main.py", description="SOMA v7: train, evolve, evaluate and chat.")
     commands = parser.add_subparsers(dest="command", required=True)
 
     def command(name: str, func, help_text: str, config: bool = False, data: bool = False, amp: bool = True):

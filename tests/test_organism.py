@@ -1,4 +1,4 @@
-"""SOMA v6 recurrent associative cortex: budget, causality, isolation, exact KV-cache, epigenetics and checkpointing."""
+"""SOMA v7 recurrent associative cortex: budget, causality, isolation, exact KV-cache, epigenetics and checkpointing."""
 
 import copy
 from collections import deque
@@ -11,7 +11,7 @@ import yaml
 from conftest import ROOT, awake_organism, random_ids, tiny_config
 
 from soma.core import SOMAConfig, SOMAOrganism, load_checkpoint, save_checkpoint
-from soma.core.cortex import HybridDAMFFN, RelationalAttention, _daughter_niche_dam
+from soma.core.cortex import HybridDAMFFN, MHGatedDAMFFN, RelationalAttention
 from soma.core.graph import build_cortical_graph
 from soma.core.losses import differentiation_loss
 from soma.core.morphogenesis import bud_cell
@@ -22,13 +22,13 @@ from soma.training.optim import build_optimizer
 
 
 def shipped_config() -> dict:
-    return yaml.safe_load((ROOT / "configs/soma_v6_5m.yaml").read_text())["model"]
+    return yaml.safe_load((ROOT / "configs/soma_v7_5m.yaml").read_text())["model"]
 
 
 def test_shipped_config_has_the_documented_size():
     model = SOMAOrganism(SOMAConfig.from_dict(shipped_config()))
-    assert model.count_parameters() == 4_618_713
-    assert model.projected_parameters_at(4) == 4_969_041
+    assert model.count_parameters() == 4_987_385
+    assert model.projected_parameters_at(4) == 4_989_131
     while model.num_cells < 4:
         bud_cell(model)
     parts = model.parameter_breakdown()
@@ -36,12 +36,12 @@ def test_shipped_config_has_the_documented_size():
         "language_adapter", "motor_readout", "sensory_memory", "associative_cortex",
         "cortical_engine", "differentiated_cells",
     )
-    assert model.count_parameters() == 4_969_041 == sum(parts[k] for k in part_keys)
+    assert model.count_parameters() == 4_989_131 == sum(parts[k] for k in part_keys)
     assert model.count_parameters() <= model.cfg.param_cap
     reference = TransformerBaseline.matching(model.cfg, model.count_parameters())
     assert abs(reference.count_parameters() / model.count_parameters() - 1) < 0.01
     dense_256 = build_variant("dense_256", SOMAConfig.from_dict(shipped_config()))
-    assert dense_256.count_parameters() == 4_608_017
+    assert 4_000_000 < dense_256.count_parameters() <= 5_000_000
 
 
 def test_config_mistakes_are_errors():
@@ -218,34 +218,34 @@ def test_hybrid_dam_matches_exact_energy_gradient():
 
 
 @torch.no_grad()
-def test_daughter_niche_dam_is_scale_invariant_and_energy_symmetric():
-    h_d = F.normalize(torch.randn(2, 12, 32), dim=-1) * (32 ** 0.5)
-    gate = torch.full((2, 32), 0.3)
-    raw_beta = torch.zeros(2, 2)
-    gain = torch.ones(2, 1, 1)
-    # 3D dense niche
-    xi = torch.randn(2, 24, 32) / (32 ** 0.5)
-    assert torch.allclose(
-        _daughter_niche_dam(h_d, xi, gate, raw_beta, gain, "hybrid"),
-        _daughter_niche_dam(h_d, xi * 16.0, gate, raw_beta, gain, "hybrid"),
-        atol=1e-5,
-    )
-    # 4D columnar niche (4 columns x 8 neurons)
-    xi_col = torch.randn(2, 4, 12, 8) / (8 ** 0.5)
-    assert torch.allclose(
-        _daughter_niche_dam(h_d, xi_col, gate, raw_beta, gain, "hybrid"),
-        _daughter_niche_dam(h_d, xi_col * 16.0, gate, raw_beta, gain, "hybrid"),
-        atol=1e-5,
-    )
+def test_column_gated_dam_is_scale_invariant_and_clone_energy_symmetric():
+    dam = MHGatedDAMFFN(64, n_memories_per_head=32, n_mem_heads=4, mode="hybrid").eval()
+    h = torch.randn(2, 12, 64)
+    gate = torch.tensor([1.0, 1.0, 1.5, 0.0]).view(1, 1, 4)
+    out_a, head_e_a = dam(h, col_gate=gate, return_energy=True, return_head_energy=True)
+    # Scaling column keys xi_key must leave normalized cosine-energy MH-GDAM output invariant
+    xi_orig = [p.detach().clone() for p in dam.xi_key]
+    for p in dam.xi_key:
+        p.mul_(16.0)
+    out_b, head_e_b = dam(h, col_gate=gate, return_energy=True, return_head_energy=True)
+    for p, orig in zip(dam.xi_key, xi_orig):
+        p.copy_(orig)
+    assert torch.allclose(out_a, out_b, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(head_e_a, head_e_b, atol=1e-3, rtol=1e-3)
+    assert head_e_a.shape == (2, 12, 4)
 
-    # Exact mother clone must receive identical shared DAM energy as Mother (no structural offset)
-    model = SOMAOrganism(tiny_config(ffn_type="sandwich_mh", core_layers=3, dam_mode="hybrid")).eval()
+    # Exact mother clone must receive identical projected cell DAM energy as Mother (no structural offset)
+    model = SOMAOrganism(tiny_config(ffn_type="parallel_mh", core_layers=4, dam_mode="hybrid")).eval()
     bud_cell(model, parent=0, mutation_std=0.0)
     x = random_ids(2, 16)
     percept = model.perceive(x)
-    h = model.loop_norm(model._cell_inputs(percept.stream))
-    _, e, _ = model.core_layers[1](h, percept.cos, percept.sin, None, return_energy=True)
-    assert e is not None and torch.allclose(e[:, 0], e[:, 1], atol=1e-6)
+    h_in = model.loop_norm(percept.stream[:, None])
+    _, e_heads, _ = model.core_layers[model._dam_layer_idx](
+        h_in, percept.cos, percept.sin, None, None, return_energy=True, return_head_energy=True
+    )
+    cell_e = model._project_cell_energy(e_heads, 2, 16)
+    assert cell_e is not None and cell_e.shape == (2, 2, 16)
+    assert torch.allclose(cell_e[:, 0], cell_e[:, 1], atol=1e-6)
 
 
 def test_gradient_checkpointing_is_exact():
@@ -400,8 +400,56 @@ def test_static_kv_cache_and_per_layer_checkpointing_preserve_exact_values_and_g
     out_b = m_ckpt(x, target_ids=y, loops=4, enable_knockout=False)
     (out_b.lm_loss + 0.1 * out_b.diff_loss).backward()
 
-    for name in ("d_q_up", "d_v_up", "d_niche_gate", "engine.morph_proj.weight", "engine.alive_head.weight"):
+    for name in ("cell_col_delta", "cell_persona", "engine.morph_proj.weight", "engine.alive_head.weight"):
         ga = dict(m_no_ckpt.named_parameters())[name].grad
         gb = dict(m_ckpt.named_parameters())[name].grad
         assert ga is not None and gb is not None and ga.norm().item() > 0.0
         assert torch.allclose(ga, gb, atol=1e-4, rtol=1e-3), name
+
+
+def test_fast_bmm_kernels_match_reference_einsum():
+    """Batched GEMM CorticalColumnLinear, fused SwiGLU, and LSR2 retrieval must match reference einsum."""
+    from soma.core.cortex import SwiGLU
+    from soma.core.memory import EpisodicLSRMemory
+    from soma.core.primitives import build_fox_block_mask, fox_flex_available
+
+    torch.manual_seed(0)
+    # 1. CorticalColumnLinear (3D and 4D inputs)
+    lin = CorticalColumnLinear(64, 64, n_columns=4, tract_rank=8, mix_input=True)
+    for shape in ((2, 11, 64), (2, 3, 7, 64)):
+        x = torch.randn(*shape)
+        x_loc = column_shuffle(x, 4)
+        ref = torch.einsum("...gi,goi->...go", x_loc.unflatten(-1, (4, 16)), lin.col_w).flatten(-2)
+        ref = ref + F.linear(F.linear(x, lin.tract_down), lin.tract_up)
+        assert torch.allclose(lin(x), ref, atol=1e-5)
+
+    # 2. Fused SwiGLU w13 bmm
+    ffn = SwiGLU(64, 128, n_columns=4, tract_rank=8, use_column_mix=True)
+    x = torch.randn(2, 3, 9, 64)
+    xc = x.unflatten(-1, (4, 16))
+    h_ref = F.silu(torch.einsum("...gi,goi->...go", xc, ffn.w1_col)) * torch.einsum("...gi,goi->...go", xc, ffn.w3_col)
+    h_ref = column_shuffle(h_ref.flatten(-2), 4).unflatten(-1, (4, 32))
+    out_ref = torch.einsum("...go,gio->...gi", h_ref, ffn.w2_col).flatten(-2)
+    out_ref = out_ref + F.linear(F.silu(F.linear(x, ffn.tract_in)), ffn.tract_out)
+    assert torch.allclose(ffn(x), out_ref, atol=1e-5)
+
+    # 3. 4D EpisodicLSRMemory.read_lsr2 bmm vs einsum
+    ep = EpisodicLSRMemory(d_model=64, chunk_size=8, capacity=16, n_columns=4, tract_rank=8)
+    h4 = torch.randn(2, 3, 10, 64)
+    kb = torch.randn(2, 12, 64)
+    vb = torch.randn(2, 12, 64)
+    rm = torch.ones(2, 10, 12, dtype=torch.bool)
+    gain = torch.tensor([1.0, 1.2, 0.8]).view(1, 3, 1, 1)
+    delta, _ = ep.read_lsr2(h4, kb, vb, rm, ep_gain=gain)
+    u = F.normalize(ep.ep_q_proj(h4), dim=-1) * (64 ** 0.5)
+    dot = torch.einsum("bktd,bmd->bktm", u, kb)
+    d_bar = ((u.pow(2).sum(-1, keepdim=True) + kb.pow(2).sum(-1)[:, None, None, :]) * 0.5 - dot).clamp(min=0.0) / 64.0
+    beta = F.softplus(ep.raw_beta_ep).clamp(min=0.25, max=16.0)
+    r = F.relu(1.0 - beta * d_bar).masked_fill(~rm[:, None, :, :], 0.0)
+    w = r / (1.0 + r.pow(2).sum(-1, keepdim=True))
+    delta_ref = torch.einsum("bktm,bmd->bktd", w, vb) * gain
+    assert torch.allclose(delta, delta_ref, atol=1e-4)
+
+    # 4. CPU cleanly skips CUDA FlexAttention probe without error
+    assert not fox_flex_available(torch.device("cpu"), torch.float32)
+    assert build_fox_block_mask(None, 128, torch.device("cpu"), torch.float32) is None

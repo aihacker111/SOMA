@@ -1,18 +1,19 @@
-"""SOMA v6 organism: Unified Multi-Tier Associative Cortex + Functional Artificial Life (<= 5M params).
+"""SOMA v7 organism: Epigenetic Column Self-Partitioning Multi-Tier Associative Cortex + Alife (<= 5M params).
 
-Three associative tiers unified in one recurrent organism:
-  1. Tier-1 O(d) Linear Working Memory:  Sensory Conv-DeltaNet + Cortical DeltaNet layers (O(T) training, O(1) decode).
-  2. Tier-2 O(e^d) Non-Parametric Memory: Middle-layer Forgetting Attention (FoX, ICLR 2025) + Fine-grained Key-Value
-                                          Epanechnikov LSR2 Episodic Bank (256..1024+ slots outside the 5M cap).
-  3. Tier-3 Compositional Generalization: Multi-Head Gated Hybrid DenseAM (4 heads, 4,608 prototypes) + Epigenetically
-                                          Differentiated Daughter Cells (late-loop branching + Reaction-Diffusion).
+Three associative tiers unified in one single-stream recurrent organism:
+  1. Tier-1 O(d) Linear Working Memory:  Sensory Conv-DeltaNet (O(T) training, O(1) decode).
+  2. Tier-2 O(e^d) Non-Parametric Memory: 4-Layer Forgetting Attention (FoX, FlexAttention Triton fused) +
+                                          Key-Value Epanechnikov LSR2 Episodic Bank (256+ slots outside cap).
+  3. Tier-3 Self-Partitioning Cortex:    8 Cortical Columns (4 Shared Trunk + 4 Epigenetically Differentiated
+                                          Specialist Columns across FoX, Monarch SwiGLU & 8-Col MH-GDAM),
+                                          running at exact 1x single-stream compute for all K=1..4 cells.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -21,9 +22,10 @@ from torch.utils.checkpoint import checkpoint
 
 from .adapters import BaseModalityAdapter, LanguageAdapter
 from .config import LoopTraceStep, SOMACache, SOMAConfig, SOMAOutput
-from .cortex import DaughterWeights, LayerCache, MotorBlock, UnifiedAssociativeLayer
+from .cortex import LayerCache, MotorBlock, UnifiedAssociativeLayer
 from .graph import CorticalEngine, build_cortical_graph, make_orthogonal_dna
 from .losses import (
+    column_partition_loss,
     contraction_loss,
     differentiation_loss,
     exit_entropy_loss,
@@ -31,9 +33,9 @@ from .losses import (
     token_cross_entropy,
 )
 from .memory import DeltaCache, EpisodicCache, MemoryResult, PlasticWorkingMemory, SOMAState
-from .primitives import RMSNorm, build_rope_cache, document_causal_mask, document_starts
+from .primitives import RMSNorm, build_fox_block_mask, build_rope_cache, document_causal_mask, document_starts
 
-# Epigenetic genes per cell: [lens_gain, niche_gain, diff_gain, dam_temp_shift, ep_gain]
+# Epigenetic genes per cell: [attn_col_gain, ffn_col_gain, diff_gain, dam_temp_shift, ep_gain]
 NUM_GENES = 5
 _SOFTPLUS_ONE = 0.5413  # softplus(0.5413) == 1.0, so a zero gene means "unit gain"
 
@@ -51,6 +53,7 @@ class Percept(NamedTuple):
     ep_key_bank: Optional[torch.Tensor] = None
     ep_val_bank: Optional[torch.Tensor] = None
     ep_read_mask: Optional[torch.Tensor] = None
+    block_mask: Any = None
 
 
 @dataclass
@@ -126,8 +129,11 @@ class SOMAOrganism(nn.Module):
             for i in range(c.core_layers)
         )
         self._attn_layer_indices: List[int] = [i for i, layer in enumerate(self.core_layers) if layer.is_attention]
-        self._attn_slot: Dict[int, int] = {layer_idx: slot for slot, layer_idx in enumerate(self._attn_layer_indices)}
         self._has_shared_dam = any(layer.is_dam for layer in self.core_layers)
+        self._dam_layer_idx: int = next(
+            (i for i, layer in enumerate(self.core_layers) if layer.is_dam), len(self.core_layers) - 1
+        )
+        self.n_columns = max(1, c.n_columns)
 
         self.step_emb = (
             nn.Parameter(torch.randn(max(1, c.max_step_emb), d) * 0.01) if c.use_step_emb else None
@@ -146,7 +152,6 @@ class SOMAOrganism(nn.Module):
             self.exit_head = None
 
         self.engine = CorticalEngine(d, c.morph_dim, use_energy_vote=self._has_shared_dam)
-        self.mother_persona = nn.Parameter(torch.zeros(d))
         self._rope_cache: Optional[Tuple[int, torch.device, torch.dtype, torch.Tensor, torch.Tensor]] = None
 
         self._init_population(max(1, min(c.init_cells, c.max_cells)))
@@ -167,34 +172,10 @@ class SOMAOrganism(nn.Module):
         self.morphogen_dna = nn.Parameter(make_orthogonal_dna(k, c.morph_dim))
         self.alive_bias = nn.Parameter(torch.zeros(k))
         self.epigenetic_genes = nn.Parameter(torch.zeros(k, NUM_GENES))
-
-        # Private daughter weights: low-rank Q/V lenses on attention layers + specialized DenseAM prototype bank
-        n, n_attn, r, m_niche = k - 1, len(self._attn_layer_indices), c.lens_rank, c.niche_memories
-        std = 1.0 / math.sqrt(d)
-        self.d_q_down = nn.Parameter(torch.randn(n, n_attn, d, r) * std)
-        self.d_q_up = nn.Parameter(torch.zeros(n, n_attn, r, d))
-        self.d_v_down = nn.Parameter(torch.randn(n, n_attn, d, r) * std)
-        self.d_v_up = nn.Parameter(torch.zeros(n, n_attn, r, self.kv_dim))
-
-        # Standard 1/sqrt(col_dim) scale (projected onto unit-RMS sphere in forward) + zero gate -> newborn invariance
-        n_cols = max(1, c.n_columns)
-        if n_cols > 1:
-            col_dim = d // n_cols
-            m_col = max(1, m_niche // n_cols)
-            xi = torch.randn(n, n_cols, m_col, col_dim) / math.sqrt(col_dim) if n > 0 else torch.empty(0, n_cols, m_col, col_dim)
-        else:
-            xi = torch.randn(n, m_niche, d) / math.sqrt(d) if n > 0 else torch.empty(0, m_niche, d)
-        self.d_niche_xi = nn.Parameter(xi)
-        self.d_niche_gate = nn.Parameter(torch.zeros(n, d))
-        inv_sp = lambda v: math.log(math.expm1(max(v, 1e-4)))
-        if c.dam_mode == "hybrid":
-            b0 = [inv_sp(4.0), inv_sp(1.15)]
-        elif c.dam_mode == "lse":
-            b0 = [inv_sp(4.0)]
-        else:
-            b0 = [inv_sp(1.15)]
-        self.d_niche_beta = nn.Parameter(torch.tensor(b0, dtype=torch.float32).expand(n, len(b0)).clone())
-        self.d_persona = nn.Parameter(torch.zeros(n, d))
+        # SOMA v7: Epigenetic column self-partitioning profiles `(K, L, G)` + cell personas `(K, D)`.
+        # Starting at 0.0 uses 100% of all G columns at K=1 and guarantees exact newborn invariance on mitosis.
+        self.cell_col_delta = nn.Parameter(torch.zeros(k, len(self.core_layers), self.n_columns))
+        self.cell_persona = nn.Parameter(torch.zeros(k, d))
 
         neighbor_idx, neighbor_mask = build_cortical_graph(k, c.max_degree)
         self.register_buffer("neighbor_idx", neighbor_idx)
@@ -202,23 +183,105 @@ class SOMAOrganism(nn.Module):
         self.register_buffer("cell_alive_ema", torch.full((k,), 1.0 / k))
         self.register_buffer("cell_atp", torch.ones(k))
 
-    def _daughter_weights(self, gains: torch.Tensor) -> List[Optional[DaughterWeights]]:
-        n_layers = len(self.core_layers)
-        if self.num_cells == 1:
-            return [None] * n_layers
-        lens_gain, niche_gain = gains[1:, 0, None, None], gains[1:, 1, None, None]
-        niche_dam = (self.d_niche_xi, self.d_niche_gate, self.d_niche_beta)
-        out: List[Optional[DaughterWeights]] = []
-        for i in range(n_layers):
-            slot = self._attn_slot.get(i)
-            q_lens = None if slot is None else (self.d_q_down[:, slot], self.d_q_up[:, slot])
-            v_lens = None if slot is None else (self.d_v_down[:, slot], self.d_v_up[:, slot])
-            niche = niche_dam if i == n_layers - 1 else None
-            if q_lens is None and niche is None:
-                out.append(None)
-            else:
-                out.append(DaughterWeights(q_lens, v_lens, lens_gain, niche, niche_gain))
-        return out
+    def _epigenetic_step(
+        self,
+        h_base: torch.Tensor,
+        gains: torch.Tensor,
+        prev_cell_energy: Optional[torch.Tensor],
+        forced_cell: Optional[int],
+        live: Optional[torch.Tensor],
+        differentiated: bool,
+        do_knockout: bool = False,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Single-stream epigenetic routing + per-layer column gates (shared by `forward()` and CUDA Graph decode)."""
+        bsz, _, seq_len, _ = h_base.shape
+        dtype = h_base.dtype
+        k_cells = self.num_cells
+
+        if not differentiated:
+            t_scale = gains[0, 3].view(1, 1, 1, 1)
+            e_gain = gains[0, 4].view(1, 1, 1, 1)
+            alive = h_base.new_ones((bsz, 1, seq_len))
+            return h_base, alive, None, None, None, None, t_scale, e_gain
+
+        if k_cells == 1:
+            h = h_base + self.cell_persona[0].to(dtype)
+            alive = h_base.new_ones((bsz, 1, seq_len))
+            col_prof0 = torch.tanh(self.cell_col_delta[0].float())  # (L, G)
+            attn_gates = (1.0 + 0.95 * gains[0, 0].float() * col_prof0).clamp(0.10, 2.0).to(dtype)[None, :, None, :]
+            ffn_gates = (1.0 + 0.95 * gains[0, 1].float() * col_prof0).clamp(0.10, 2.0).to(dtype)[None, :, None, :]
+            t_scale = gains[0, 3].view(1, 1, 1, 1)
+            e_gain = gains[0, 4].view(1, 1, 1, 1)
+            return h, alive, None, None, attn_gates, ffn_gates, t_scale, e_gain
+
+        # Multi-cell differentiated phase: O(B*K*T*64) synaptic diffusion + consensus on lightweight cell views,
+        # collapsing cleanly onto ONE modulated `(B, 1, T, D)` cortical stream (1x Attention/SwiGLU/DAM compute!).
+        z_cells = h_base + self.cell_persona.to(dtype)[None, :, None, :]
+        if do_knockout:
+            hit = torch.rand(bsz, device=z_cells.device) < self.cfg.knockout_prob
+            victim = torch.randint(1, k_cells, (bsz,), device=z_cells.device)
+            keep = ~(F.one_hot(victim, k_cells).bool() & hit[:, None])
+            z_cells = z_cells * keep[:, :, None, None].to(dtype)
+        if live is not None:
+            z_cells = z_cells * live[None, :, None, None].to(dtype)
+
+        diff_gain = gains[None, :, 2, None, None]
+        z_cells, affinity = self.engine.diffuse(
+            z_cells, self.morphogen_dna, diff_gain, self.neighbor_idx, self.neighbor_mask, live
+        )
+        y_cue, alive = self.engine.consensus(
+            z_cells, self.morphogen_dna, self.alive_bias, forced_cell, live, prev_cell_energy
+        )
+        h = y_cue.unsqueeze(1)  # (B, 1, T, D)
+
+        w_f = alive.float()                                                     # (B, K, T)
+        g_f = gains.float()                                                     # (K, 5)
+        attn_col_gain = torch.einsum("bkt,k->bt", w_f, g_f[:, 0])               # (B, T)
+        ffn_col_gain = torch.einsum("bkt,k->bt", w_f, g_f[:, 1])                # (B, T)
+        t_scale = torch.einsum("bkt,k->bt", w_f, g_f[:, 3])[:, None, :, None]   # (B, 1, T, 1)
+        e_gain = torch.einsum("bkt,k->bt", w_f, g_f[:, 4])[:, None, :, None]    # (B, 1, T, 1)
+
+        col_prof = torch.tanh(self.cell_col_delta.float())                      # (K, L, G)
+        delta_g = torch.einsum("bkt,klg->bltg", w_f, col_prof)                  # (B, L, T, G)
+        attn_gates = (1.0 + 0.95 * attn_col_gain[:, None, :, None] * delta_g).clamp(0.10, 2.0).to(dtype)
+        ffn_gates = (1.0 + 0.95 * ffn_col_gain[:, None, :, None] * delta_g).clamp(0.10, 2.0).to(dtype)
+
+        # Causal lesion: physically silence ablated cells' dedicated specialist columns (`n_shared + c`)
+        if live is not None and self.n_columns > 1:
+            n_shared = max(0, self.n_columns - self.cfg.max_cells)
+            col_live = torch.ones(self.n_columns, device=h.device, dtype=dtype)
+            for c_idx in range(k_cells):
+                if not bool(live[c_idx]) and (n_shared + c_idx) < self.n_columns:
+                    col_live[n_shared + c_idx] = 0.0
+            attn_gates = attn_gates * col_live
+            ffn_gates = ffn_gates * col_live
+
+        return h, alive, z_cells, affinity, attn_gates, ffn_gates, t_scale, e_gain
+
+    def _project_cell_energy(self, layer_energy: Optional[torch.Tensor], bsz: int, seq_len: int) -> Optional[torch.Tensor]:
+        """Map per-column MH-GDAM energy `(B, 1, T, G)` onto per-cell attractor energy `(B, K, T)`."""
+        if layer_energy is None or self.num_cells < 2:
+            return None
+        if layer_energy.ndim == 4:
+            he = layer_energy[:, 0].float()  # (B, T, Hm)
+            if he.shape[-1] == self.n_columns:
+                col_w = F.softmax(self.cell_col_delta[:, self._dam_layer_idx, :].float(), dim=-1)  # (K, G)
+                return torch.einsum("kg,btg->bkt", col_w, he)
+            return he.sum(dim=-1).unsqueeze(1).expand(bsz, self.num_cells, seq_len)
+        return layer_energy.float().expand(bsz, self.num_cells, seq_len)
+
+    def column_partition_loss(self) -> torch.Tensor:
+        """Soft epigenetic column ownership loss over the organism's `cell_col_delta`."""
+        return column_partition_loss(self.cell_col_delta, self.cfg.max_cells)
 
     @torch.no_grad()
     def update_alive_bias_balance(
@@ -258,24 +321,16 @@ class SOMAOrganism(nn.Module):
 
     def projected_parameters_at(self, target_cells: int) -> int:
         c, d = self.cfg, self.d_model
-        n_attn = len(self._attn_layer_indices)
-        n_betas = 2 if c.dam_mode == "hybrid" else 1
-        n_cols = max(1, c.n_columns)
-        niche_elems = n_cols * max(1, c.niche_memories // n_cols) * (d // n_cols) if n_cols > 1 else c.niche_memories * d
-        per_daughter = (
-            c.morph_dim + 1 + NUM_GENES + d
-            + n_attn * c.lens_rank * (3 * d + self.kv_dim)
-            + niche_elems + d + n_betas
-        )
-        return self.count_parameters() + max(0, target_cells - self.num_cells) * per_daughter
+        per_cell = c.morph_dim + 1 + NUM_GENES + len(self.core_layers) * self.n_columns + d
+        return self.count_parameters() + max(0, target_cells - self.num_cells) * per_cell
 
     def parameter_breakdown(self) -> Dict[str, int]:
         parts = {
             "language_adapter": ("adapter.",),
             "motor_readout": ("motor.",),
             "sensory_memory": ("memory.",),
-            "cortical_engine": ("engine.", "mother_persona"),
-            "differentiated_cells": ("morphogen_dna", "alive_bias", "epigenetic_genes", "d_"),
+            "cortical_engine": ("engine.",),
+            "differentiated_cells": ("morphogen_dna", "alive_bias", "epigenetic_genes", "cell_col_delta", "cell_persona"),
         }
         counts = {
             name: sum(p.numel() for n, p in self.named_parameters() if n.startswith(prefixes))
@@ -318,15 +373,21 @@ class SOMAOrganism(nn.Module):
         use_cache: bool = False,
     ) -> Percept:
         doc_starts = document_starts(input_ids, bos_id) if use_doc_mask else None
-        attn_mask = document_causal_mask(doc_starts)
         tok_valid = (input_ids != pad_id).float()
 
         x = self.adapter.encode(input_ids)
         cos, sin = self._get_rope(x.shape[1], x.device, x.dtype, offset=pos_offset)
         memory = self.memory(x, mem_state, tok_valid, doc_starts, delta_cache, ep_cache, use_cache=use_cache)
+
+        all_fox = all(getattr(layer, "_orig_mod", layer).mixer_type == "fox" for layer in self.core_layers)
+        block_mask = None
+        if not use_cache and any(getattr(layer, "_orig_mod", layer).mixer_type == "fox" for layer in self.core_layers):
+            block_mask = build_fox_block_mask(doc_starts, x.shape[1], x.device, x.dtype)
+        # Skip O(T^2) bool doc-mask allocation when FlexAttention handles every layer (single-stream for all K!)
+        attn_mask = None if (block_mask is not None and all_fox) else document_causal_mask(doc_starts)
         return Percept(
             memory.hidden, memory, cos, sin, attn_mask, doc_starts, tok_valid,
-            memory.ep_key_bank, memory.ep_val_bank, memory.ep_read_mask,
+            memory.ep_key_bank, memory.ep_val_bank, memory.ep_read_mask, block_mask,
         )
 
     def encode_memory(
@@ -342,16 +403,6 @@ class SOMAOrganism(nn.Module):
 
     # ------------------------------------------------------------------ recurrent cortex
 
-    def _stem_input(self, stream: torch.Tensor) -> torch.Tensor:
-        return (stream + self.mother_persona.to(stream.dtype)).unsqueeze(1)
-
-    def _cell_inputs(self, stream: torch.Tensor) -> torch.Tensor:
-        mother = stream + self.mother_persona.to(stream.dtype)
-        if self.num_cells == 1:
-            return mother.unsqueeze(1)
-        daughters = mother.unsqueeze(1) + self.d_persona.to(stream.dtype)[None, :, None, :]
-        return torch.cat([mother.unsqueeze(1), daughters], dim=1)
-
     def _init_streams(
         self,
         x_in: torch.Tensor,
@@ -364,9 +415,15 @@ class SOMAOrganism(nn.Module):
             noise_mask: Union[float, torch.Tensor] = 1.0
         else:
             z_in = init_streams[0] if isinstance(init_streams, tuple) else init_streams
-            z = z_in.to(base)
-            if z.shape != base.shape:
-                raise ValueError(f"init_streams shape {tuple(z.shape)} does not match {tuple(base.shape)}.")
+            z_t = z_in.to(base)
+            if z_t.ndim == 4 and z_t.shape[1] == self.num_cells and base.shape[1] == 1 and z_t.shape[0] == base.shape[0] and z_t.shape[2:] == base.shape[2:]:
+                # Replay pool stores `(B, K, T, D)` cell states (possibly with a damaged cell); average surviving cells
+                cell_alive = (z_t.abs().sum(dim=-1, keepdim=True) > 1e-6).to(z_t.dtype)
+                z = (z_t * cell_alive).sum(dim=1, keepdim=True) / cell_alive.sum(dim=1, keepdim=True).clamp(min=1.0)
+            elif z_t.shape == base.shape:
+                z = z_t
+            else:
+                raise ValueError(f"init_streams shape {tuple(z_t.shape)} does not match {tuple(base.shape)}.")
             noise_mask = (z.abs().sum(dim=-1, keepdim=True) > 1e-6).to(z.dtype)
 
         if isinstance(noise_std, torch.Tensor):
@@ -374,13 +431,6 @@ class SOMAOrganism(nn.Module):
         elif noise_std > 0.0:
             z = self.loop_norm(z + torch.randn_like(z) * noise_std * noise_mask) * noise_mask
         return CellStreams(z)
-
-    def _knock_out_daughters(self, s: CellStreams) -> CellStreams:
-        bsz, k_cells = s.z.shape[:2]
-        hit = torch.rand(bsz, device=s.z.device) < self.cfg.knockout_prob
-        victim = torch.randint(1, k_cells, (bsz,), device=s.z.device)
-        keep = ~(F.one_hot(victim, k_cells).bool() & hit[:, None])
-        return CellStreams(s.z * keep[:, :, None, None].to(s.z.dtype))
 
     def forward(
         self,
@@ -426,38 +476,21 @@ class SOMAOrganism(nn.Module):
         stream, tok_valid = percept.stream, percept.tok_valid
         dtype = stream.dtype
 
-        # Late-loop morphogenetic branching: stem runs early loops (1x compute), daughters branch for refinement
-        if k_cells > 1 and init_streams is None and c.branch_loops > 0:
-            branch_start = max(0, total_loops - c.branch_loops)
-        else:
-            branch_start = 0
+        # Late-loop epigenetic differentiation: early loops run shared trunk (1x), late loops activate column gating (1x!)
+        branch_start = max(0, total_loops - c.branch_loops) if c.branch_loops > 0 else 0
 
-        x_stem = self._stem_input(stream)
-        x_cells = self._cell_inputs(stream)
+        bsz, seq_len, _ = stream.shape
+        x_stem = stream.unsqueeze(1)  # (B, 1, T, D)
         anc_gain = torch.sigmoid(self.anchor_gate).to(dtype)
         anchors_stem = anc_gain * self.inject_norm(x_stem)
-        anchors_cells = anc_gain * self.inject_norm(x_cells)
 
         gains = F.softplus(self.epigenetic_genes + _SOFTPLUS_ONE).to(dtype)  # (K, 5)
-        diff_gain = gains[None, :, 2, None, None]
-        temp_scale_all = gains[None, :, 3, None, None]
-        temp_scale_stem = temp_scale_all[:, :1]
-        ep_gain_all = gains[None, :, 4, None, None]
-        ep_gain_stem = ep_gain_all[:, :1]
-        daughters_all = self._daughter_weights(gains)
-        no_daughters: List[Optional[DaughterWeights]] = [None] * len(self.core_layers)
-
-        attn_mask_k = (
-            percept.attn_mask.repeat_interleave(k_cells, dim=0)
-            if percept.attn_mask is not None and k_cells > 1
-            else percept.attn_mask
-        )
         step_cap = 0 if self.step_emb is None else max(0, min(self.step_emb.shape[0], c.max_train_loops) - 1)
         need_cell_energy = k_cells > 1 and self._has_shared_dam
 
         if init_noise_std is None:
             init_noise_std = c.eq_noise_std if training else 0.0
-        s = self._init_streams(x_stem if branch_start > 0 else x_cells, init_streams, init_noise_std)
+        s = self._init_streams(x_stem, init_streams, init_noise_std)
 
         live_after_lesion: Optional[torch.Tensor] = None
         if ablate_cells:
@@ -470,65 +503,48 @@ class SOMAOrganism(nn.Module):
             z: torch.Tensor,
             step_cue: Optional[torch.Tensor],
             live: Optional[torch.Tensor],
-            multi_cell: bool,
+            prev_ce: Optional[torch.Tensor],
+            differentiated: bool,
+            do_knockout: bool,
             prev_layer_caches: Optional[List[Optional[LayerCache]]] = None,
-            ckpt_per_layer: bool = False,
-        ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[List[Optional[LayerCache]]]]:
-            anc = anchors_cells if multi_cell else anchors_stem
-            h = self.loop_norm(z + anc if step_cue is None else z + anc + step_cue)
-            affinity = None
-            if multi_cell and k_cells > 1:
-                h, affinity = self.engine.diffuse(
-                    h, self.morphogen_dna, diff_gain, self.neighbor_idx, self.neighbor_mask, live
-                )
+        ) -> Tuple[
+            torch.Tensor,
+            torch.Tensor,
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            Optional[List[Optional[LayerCache]]],
+        ]:
+            h_base = self.loop_norm(z + anchors_stem if step_cue is None else z + anchors_stem + step_cue)
+            h, alive_s, z_cells_s, aff_s, attn_gates, ffn_gates, t_scale, e_gain = self._epigenetic_step(
+                h_base, gains, prev_ce, forced_cell, live, differentiated, do_knockout=do_knockout,
+            )
 
-            cell_energy: Optional[torch.Tensor] = None
+            next_ce: Optional[torch.Tensor] = None
             next_caches: Optional[List[Optional[LayerCache]]] = [] if caching else None
-            d_list = daughters_all if multi_cell else no_daughters
-            t_scale = temp_scale_all if multi_cell else temp_scale_stem
-            e_gain = ep_gain_all if multi_cell else ep_gain_stem
-            a_mask = attn_mask_k if multi_cell else percept.attn_mask
+            a_mask = percept.attn_mask
+            b_mask = percept.block_mask
 
-            for idx, (layer, private) in enumerate(zip(self.core_layers, d_list)):
-                want_e = multi_cell and need_cell_energy and layer.is_dam
+            for idx, layer in enumerate(self.core_layers):
+                want_e = need_cell_energy and layer.is_dam
                 l_cache = None if prev_layer_caches is None else prev_layer_caches[idx]
-                if ckpt_per_layer:
-                    ts_arg = t_scale if layer.is_dam else None
-
-                    def _run_layer(h_in: torch.Tensor, _layer=layer, _priv=private, _we=want_e, _ts=ts_arg):
-                        if torch.is_autocast_enabled(h_in.device.type):
-                            with torch.amp.autocast(
-                                device_type=h_in.device.type,
-                                dtype=torch.get_autocast_dtype(h_in.device.type),
-                                cache_enabled=False,
-                            ):
-                                h_out, e_out, _ = _layer(
-                                    h_in, percept.cos, percept.sin, _priv, a_mask, percept.doc_starts, tok_valid,
-                                    return_energy=_we, temp_scale=_ts,
-                                )
-                                return (h_out, e_out) if e_out is not None else (h_out,)
-                        h_out, e_out, _ = _layer(
-                            h_in, percept.cos, percept.sin, _priv, a_mask, percept.doc_starts, tok_valid,
-                            return_energy=_we, temp_scale=_ts,
-                        )
-                        return (h_out, e_out) if e_out is not None else (h_out,)
-
-                    res = checkpoint(_run_layer, h, use_reentrant=False)
-                    h = res[0]
-                    e_layer = res[1] if len(res) > 1 else None
-                    next_l_cache = None
-                else:
-                    h, e_layer, next_l_cache = layer(
-                        h, percept.cos, percept.sin, private, a_mask, percept.doc_starts, tok_valid,
-                        return_energy=want_e, temp_scale=t_scale if layer.is_dam else None,
-                        layer_cache=l_cache, use_cache=caching, max_cache_len=max_cache_len,
-                    )
+                ag_l = None if attn_gates is None else attn_gates[:, idx : idx + 1]
+                fg_l = None if ffn_gates is None else ffn_gates[:, idx : idx + 1]
+                h, e_layer, next_l_cache = layer(
+                    h, percept.cos, percept.sin, ag_l, fg_l, a_mask, percept.doc_starts, tok_valid,
+                    return_energy=want_e, return_head_energy=want_e,
+                    temp_scale=t_scale if layer.is_dam else None,
+                    layer_cache=l_cache, use_cache=caching, max_cache_len=max_cache_len,
+                    block_mask=b_mask,
+                )
                 if next_caches is not None:
                     next_caches.append(next_l_cache)
                 if e_layer is not None:
-                    cell_energy = e_layer if cell_energy is None else (cell_energy + e_layer)
+                    ce_part = self._project_cell_energy(e_layer, bsz, seq_len)
+                    if ce_part is not None:
+                        next_ce = ce_part if next_ce is None else (next_ce + ce_part)
 
-            # Iterative Key-Value Episodic Epanechnikov LSR2 readout inside every loop
+            # Iterative Key-Value Episodic Epanechnikov LSR2 readout inside every loop (1x single stream!)
             if self.memory.episodic is not None and self.ep_loop_gate is not None and percept.ep_key_bank is not None:
                 ep_delta, _ = self.memory.episodic.read_lsr2(
                     h, percept.ep_key_bank, percept.ep_val_bank, percept.ep_read_mask, ep_gain=e_gain
@@ -536,29 +552,24 @@ class SOMAOrganism(nn.Module):
                 h = h + torch.tanh(self.ep_loop_gate).to(dtype) * ep_delta
 
             z_next = self.loop_norm(h)
-            if multi_cell and live is not None:
-                z_next = z_next * live[None, :, None, None].to(dtype)
-            return z_next, affinity, cell_energy, next_caches
+            return z_next, alive_s, z_cells_s, aff_s, next_ce, next_caches
 
         def ckpt_step(
-            z: torch.Tensor, step_cue: Optional[torch.Tensor], live: Optional[torch.Tensor], multi_flag: bool
-        ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+            z: torch.Tensor,
+            step_cue: Optional[torch.Tensor],
+            live: Optional[torch.Tensor],
+            prev_ce: Optional[torch.Tensor],
+            diff_flag: bool,
+            ko_flag: bool,
+        ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
             if torch.is_autocast_enabled(z.device.type):
                 with torch.amp.autocast(
                     device_type=z.device.type, dtype=torch.get_autocast_dtype(z.device.type), cache_enabled=False
                 ):
-                    zn, aff, ce, _ = cortical_step(z, step_cue, live, multi_flag, None)
-                    return zn, aff, ce
-            zn, aff, ce, _ = cortical_step(z, step_cue, live, multi_flag, None)
-            return zn, aff, ce
-
-        def read_out(
-            s_cur: CellStreams, live: Optional[torch.Tensor], cell_energy: Optional[torch.Tensor]
-        ) -> Tuple[torch.Tensor, torch.Tensor]:
-            if s_cur.z.shape[1] == 1:
-                bsz, _, seq_len, _ = s_cur.z.shape
-                return s_cur.z[:, 0], s_cur.z.new_ones((bsz, 1, seq_len))
-            return self.engine.consensus(s_cur.z, self.morphogen_dna, self.alive_bias, forced_cell, live, cell_energy)
+                    zn, al, zc, aff, nce, _ = cortical_step(z, step_cue, live, prev_ce, diff_flag, ko_flag, None)
+                    return zn, al, zc, aff, nce
+            zn, al, zc, aff, nce, _ = cortical_step(z, step_cue, live, prev_ce, diff_flag, ko_flag, None)
+            return zn, al, zc, aff, nce
 
         truncate = training and torch.is_grad_enabled() and 0 < c.bptt_loops < total_loops
         grad_start = total_loops - c.bptt_loops if truncate else 0
@@ -567,6 +578,12 @@ class SOMAOrganism(nn.Module):
             and torch.is_grad_enabled()
             and c.grad_checkpoint
             and (k_cells > 1 or stream.shape[1] >= 512)
+        )
+        # Single-stream v7 + FlexAttention eliminates O(T^2) bias & 4x cell blowup: skip checkpointing on last 2 loops
+        ckpt_until = (
+            max(0, total_loops - 2)
+            if (use_ckpt and percept.block_mask is not None and bsz * seq_len <= 32768)
+            else total_loops
         )
         knockout = (training if enable_knockout is None else enable_knockout) and (
             k_cells >= 3 and c.knockout_prob > 0.0 and (total_loops - branch_start) >= 2
@@ -586,7 +603,7 @@ class SOMAOrganism(nn.Module):
         exp_depth = torch.zeros_like(tok_valid)
         active_tokens = torch.ones(tok_valid.shape, dtype=torch.bool, device=stream.device)
         token_depth = torch.zeros_like(tok_valid)
-        atp_accum = stream.new_zeros((stream.shape[0],), dtype=torch.float32)
+        atp_accum = stream.new_zeros((bsz,), dtype=torch.float32)
         valid_bool = tok_valid > 0.5
         n_tok = tok_valid.sum(dim=-1).clamp(min=1.0)
 
@@ -599,39 +616,40 @@ class SOMAOrganism(nn.Module):
         mid_residual: Optional[torch.Tensor] = None
         mid_readout: Optional[torch.Tensor] = None
         cached_logits: Optional[torch.Tensor] = None
-        alive: Optional[torch.Tensor] = None
+        alive: torch.Tensor = stream.new_ones((bsz, 1, seq_len))
+        last_z_cells: Optional[torch.Tensor] = None
 
         for step in range(total_loops):
             if step == grad_start and truncate:
                 s = s.detach()
+                if cell_energy is not None:
+                    cell_energy = cell_energy.detach()
 
-            multi = k_cells > 1 and step >= branch_start
-            if multi and s.z.shape[1] == 1:
-                # Morphogenetic branching: stem broadcasts into K cells with zero-init newborn persona
-                z_d = s.z + self.d_persona.to(dtype)[None, :, None, :]
-                s = CellStreams(torch.cat([s.z, z_d], dim=1))
-
-            live = live_after_lesion if (multi and step >= lesion_step) else None
+            differentiated = step >= branch_start
+            live = live_after_lesion if (differentiated and k_cells > 1 and step >= lesion_step) else None
+            do_ko = knockout and differentiated and k_cells > 1 and step == knockout_step
             last = step == total_loops - 1
             step_cue = None if self.step_emb is None else self.step_emb[min(step, step_cap)].to(dtype)
             prev_lc = None if cache is None else cache.loop_caches[step]
 
             with torch.set_grad_enabled(torch.is_grad_enabled() and step >= grad_start):
-                if use_ckpt and step >= grad_start:
-                    if multi and k_cells > 1:
-                        # Per-layer checkpointing on multi-cell loops keeps peak FoX O(T^2) VRAM 4x lower
-                        z_new, affinity, cell_energy, step_caches = cortical_step(
-                            s.z, step_cue, live, multi, None, ckpt_per_layer=True
-                        )
-                    else:
-                        z_new, affinity, cell_energy = checkpoint(
-                            ckpt_step, s.z, step_cue, live, multi, use_reentrant=False
-                        )
-                        step_caches = None
+                if use_ckpt and step >= grad_start and step < ckpt_until:
+                    z_new, alive_s, z_cells_s, aff_s, cell_energy = checkpoint(
+                        ckpt_step, s.z, step_cue, live, cell_energy, differentiated, do_ko, use_reentrant=False
+                    )
+                    step_caches = None
                 else:
-                    z_new, affinity, cell_energy, step_caches = cortical_step(s.z, step_cue, live, multi, prev_lc)
+                    z_new, alive_s, z_cells_s, aff_s, cell_energy, step_caches = cortical_step(
+                        s.z, step_cue, live, cell_energy, differentiated, do_ko, prev_lc
+                    )
                 if caching and step_caches is not None:
                     next_loop_caches.append(step_caches)
+                if aff_s is not None:
+                    affinity = aff_s
+                if differentiated:
+                    alive = alive_s
+                    if z_cells_s is not None:
+                        last_z_cells = z_cells_s
 
                 residual = (z_new - s.z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
                 atp_accum = atp_accum + (residual.detach().mean(dim=1) * tok_valid).sum(dim=-1) / n_tok
@@ -646,22 +664,18 @@ class SOMAOrganism(nn.Module):
                     move = None
                 z = z_new if move is None else torch.where(move, z_new, s.z)
                 s = CellStreams(z)
-                if knockout and multi and step == knockout_step:
-                    s = self._knock_out_daughters(s)
 
             ent_converged = False
             if ent_tol > 0.0:
                 token_depth = token_depth + active_tokens.float()
                 if step >= min_ent_step and not last:
-                    y_step, alive_step = read_out(s, live, cell_energy)
-                    step_logits = self._decode(y_step, percept)
+                    step_logits = self._decode(s.z[:, 0], percept)
                     log_p = F.log_softmax(step_logits.float(), dim=-1)
                     ent = -(log_p.exp() * log_p).sum(dim=-1)
                     active_tokens = active_tokens & (ent >= ent_tol)
                     ent_converged = not bool((active_tokens & valid_bool).any())
                     if ent_converged:
                         cached_logits = step_logits
-                        alive = alive_step
 
             converged = ent_converged or (
                 tol > 0.0 and step >= max(3, branch_start) and bool((residual < tol).all())
@@ -669,7 +683,7 @@ class SOMAOrganism(nn.Module):
             last = last or converged
 
             if step >= grad_start and (last or read_every_loop or (need_mid and step == mid_step)):
-                y_out, alive = read_out(s, live, cell_energy)
+                y_out = s.z[:, 0]
                 if use_ouro:
                     exit_p = torch.sigmoid(self.exit_head(y_out).float()).squeeze(-1).clamp(1e-4, 1.0 - 1e-4)
                     p = survival if last else survival * exit_p
@@ -691,12 +705,13 @@ class SOMAOrganism(nn.Module):
                 break
 
         logits = cached_logits if cached_logits is not None else self._decode(readouts[-1], percept)
-        fp_per_sample = (((alive.detach().float() * residual.detach()).sum(dim=1)) * tok_valid).sum(dim=-1) / n_tok
+        fp_per_sample = (residual.detach()[:, 0] * tok_valid).sum(dim=-1) / n_tok
+        cells_for_diff = last_z_cells if (last_z_cells is not None and last_z_cells.shape[1] == alive.shape[1]) else s.z
         if caching:
             zero_t = tok_valid.new_zeros(())
             diff_loss, mutual_info, niche_loss = zero_t, zero_t, zero_t
         else:
-            diff_loss, mutual_info = differentiation_loss(alive, s.z, tok_valid)
+            diff_loss, mutual_info = differentiation_loss(alive, cells_for_diff, tok_valid)
             niche_loss = (
                 morphogen_niche_loss(alive, target_niche, tok_valid, niche_strength, niche_token_mask)
                 if target_niche is not None
@@ -731,6 +746,14 @@ class SOMAOrganism(nn.Module):
             else None
         )
 
+        streams_snap = None
+        if return_streams:
+            streams_snap = (
+                last_z_cells.detach()
+                if (last_z_cells is not None and last_z_cells.shape[1] == k_cells)
+                else s.z.detach().expand(-1, k_cells, -1, -1).contiguous()
+            )
+
         out = SOMAOutput(
             logits=logits,
             mem_state=percept.memory.state,
@@ -742,7 +765,7 @@ class SOMAOrganism(nn.Module):
             atp_cost_per_sample=atp_accum / float(step + 1),
             alive_weights=alive.detach(),
             synaptic_affinity=affinity,
-            streams_out=s.z.detach() if return_streams else None,
+            streams_out=streams_snap,
             cache=next_cache,
             _metric_tensors=(
                 fp_per_sample.mean(),

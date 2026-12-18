@@ -46,12 +46,12 @@ def test_optimizer_state_survives_mitosis():
     x = random_ids(2, 20)
     model(x, target_ids=x).lm_loss.backward()
     optimizer.step()
-    old = model.d_niche_gate
+    old = model.cell_col_delta
     moment = optimizer.state[old]["exp_avg"].clone()
     _, remap = bud_cell(model, parent=1)
     rebuild_after_mitosis(optimizer, model, remap, lr=1e-3, weight_decay=0.04)
-    grown = optimizer.state[model.d_niche_gate]["exp_avg"]
-    assert torch.equal(grown[:1], moment) and not grown[1:].any() and old not in optimizer.state
+    grown = optimizer.state[model.cell_col_delta]["exp_avg"]
+    assert torch.equal(grown[:2], moment) and not grown[2:].any() and old not in optimizer.state
     tracked = {id(p) for g in optimizer.param_groups for p in g["params"]}
     assert tracked == {id(p) for p in model.parameters()}
     optimizer.zero_grad()
@@ -69,9 +69,9 @@ def test_rebirth_clears_only_the_dead_cell():
     rebirth_cell(model, victim=2, donor=0)
     forget_cell(optimizer, model, 2)
     for kept, cell in zip(others, (1, 3)):
-        assert torch.equal(kept.d_niche_xi, read_cell(model, cell).d_niche_xi)
-    moment = optimizer.state[model.d_niche_gate]["exp_avg"]
-    assert not moment[1].any() and moment[0].any() and moment[2].any()
+        assert torch.equal(kept.cell_col_delta, read_cell(model, cell).cell_col_delta)
+    moment = optimizer.state[model.cell_col_delta]["exp_avg"]
+    assert not moment[2].any() and moment[0].any() and moment[1].any() and moment[3].any()
     with pytest.raises(ValueError):
         rebirth_cell(model, victim=0)
 
@@ -85,17 +85,16 @@ def test_every_parameter_has_a_learning_rate_family():
     assert families["shell"] == {"adapter", "motor"}
     assert families["memory"] == {"memory"}
     assert families["growth"] == {
-        "engine", "mother_persona", "morphogen_dna", "alive_bias", "epigenetic_genes", "d_q_down",
-        "d_q_up", "d_v_down", "d_v_up", "d_niche_xi", "d_niche_gate", "d_niche_beta", "d_persona",
+        "engine", "morphogen_dna", "alive_bias", "epigenetic_genes", "cell_col_delta", "cell_persona",
     }
     optimizer = build_optimizer(model, lr=1.0, family_scales={"shell": 0.75, "memory": 0.85})
     rate = {id(p): g["lr"] for g in optimizer.param_groups for p in g["params"]}
     muon_ids = {id(p) for g in optimizer.param_groups if g["is_muon"] for p in g["params"]}
     q_param = next(model.memory.fast.q_proj.parameters())
     assert rate[id(model.adapter.tok_emb.weight)] == 0.75 and rate[id(q_param)] == 0.85
-    # 3D cortical column matrices (4, 16, 16) receive independent Muon orthogonalization; daughter banks use AdamW
+    # 3D cortical column matrices (4, 16, 16) receive independent Muon orthogonalization; epigenetic tensors use AdamW
     assert id(model.memory.fast.q_proj.col_w) in muon_ids
-    assert id(model.d_niche_xi) not in muon_ids
+    assert id(model.cell_col_delta) not in muon_ids
 
 
 def _usage(engine, model, shares, steps=1000):
@@ -224,3 +223,62 @@ def test_morphogen_niche_loss_phase_mask_and_context_mitosis(cpu):
     assert model.num_cells == 4 and model.cell_labels[3] == "memory_c3"
     assert engine.fitness(model, batch) == pytest.approx(report.fitness_after, abs=1e-5)
     assert all(p.grad is None for p in model.parameters())
+
+
+def test_v7_column_self_partitioning_gradient_isolation_and_causal_lesion():
+    """SOMA v7 core proofs: exact newborn invariance across K=1..4, gradient concentration in owned column, and causal lesion."""
+    torch.manual_seed(0)
+    # 8 cortical columns -> 4 shared trunk (0..3) + 4 specialist columns (4..7: C0..C3)
+    cfg = tiny_config(d_model=64, n_columns=8, n_heads=8, n_kv_heads=2, core_mlp=128, core_memories=192, init_cells=1)
+    model = SOMAOrganism(cfg).eval()
+    x = random_ids(2, 16)
+    base_logits = model(x).logits
+
+    # 1. Sequential K=1 -> K=4 mitosis from Mother preserves exact newborn invariance (<1e-5) with minimal growth params
+    for expected in (2, 3, 4):
+        bud_cell(model, parent=0, mutation_std=0.02, seed=100 + expected)
+        assert model.num_cells == expected
+        assert torch.allclose(model(x).logits, base_logits, atol=1e-5), f"Newborn invariance broken at K={expected}"
+
+    # 2. Apply column_partition_loss to separate the 4 specialist columns (C0->col4, C1->col5, C2->col6, C3->col7)
+    model.train()
+    opt = torch.optim.AdamW([model.cell_col_delta], lr=0.2)
+    for _ in range(40):
+        opt.zero_grad()
+        model.column_partition_loss().backward()
+        opt.step()
+    prof = torch.tanh(model.cell_col_delta.detach())  # (4, L, 8)
+    assert prof[:, :, :4].abs().max() < 0.05, "Shared trunk columns 0..3 must remain neutral"
+    for c_idx in range(4):
+        assert prof[c_idx, :, 4 + c_idx].min() > 0.70, f"Cell C{c_idx} failed to claim specialist column {4 + c_idx}"
+
+    # 3. Gradient isolation via chain rule: when C1 (Math, col 5) leads, SwiGLU col 5 receives >2.5x stronger grad than C0's col 4
+    model.zero_grad()
+    out = model(x, target_ids=x, forced_cell=1, enable_knockout=False)
+    out.lm_loss.backward()
+    sw_grad = model.core_layers[0].ffn.w1_col.grad  # (8, col_h, col_d)
+    g_col5 = float(sw_grad[5].norm())
+    g_col4 = float(sw_grad[4].norm())
+    assert g_col5 > 2.5 * g_col4, f"Expected Math col 5 grad ({g_col5:.4f}) > 2.5x Dialogue col 4 grad ({g_col4:.4f})"
+
+    # 4. True causal lesion: ablating C1 physically silences specialist column 5 across all late loops
+    model.eval()
+    with torch.no_grad():
+        lesioned_a = model(x, ablate_cells=[1], ablate_at_step=0, loops=2).logits
+        # Perturb column 5 of SwiGLU at every layer: if column 5 is truly silenced on late loops, output matches
+        saved_w1 = [layer.ffn.swiglu.w1_col[5].clone() if hasattr(layer.ffn, "swiglu") else layer.ffn.w1_col[5].clone() for layer in model.core_layers]
+        for layer in model.core_layers:
+            target_w = layer.ffn.swiglu.w1_col if hasattr(layer.ffn, "swiglu") else layer.ffn.w1_col
+            target_w[5].add_(5.0)
+        lesioned_b = model(x, ablate_cells=[1], ablate_at_step=0, loops=2).logits
+        intact_diff = (model(x, loops=2).logits - base_logits).abs().max().item()
+        for layer, orig in zip(model.core_layers, saved_w1):
+            target_w = layer.ffn.swiglu.w1_col if hasattr(layer.ffn, "swiglu") else layer.ffn.w1_col
+            target_w[5].copy_(orig)
+    assert torch.allclose(lesioned_a, lesioned_b, atol=1e-5), "Ablating C1 must physically silence specialist column 5"
+    assert intact_diff > 1e-2
+
+    # 5. Rebirth from a specialized donor (C1) must reset victim's (C2) column profile to neutral (not hijack donor's col 5)
+    rebirth_cell(model, victim=2, donor=1)
+    assert model.cell_col_delta[2].abs().max().item() == 0.0
+    assert model.cell_persona[2].abs().max().item() == 0.0

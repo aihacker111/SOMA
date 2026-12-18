@@ -24,10 +24,10 @@ _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 )
 # Token/step embeddings, personas, daughter banks, and regulatory genome use AdamW;
 # 2D core/tract matrices and 3D cortical column tensors (G, out, in) use Muon
-_NEVER_MUON = ("tok_emb", "step_emb", "d_persona", "d_q_", "d_v_", "d_niche_", *GENOME_TENSORS)
+_NEVER_MUON = ("tok_emb", "step_emb", "cell_persona", "cell_col_delta", *GENOME_TENSORS)
 _NO_DECAY = (
-    "init_slots", "step_emb", "d_persona", "q_conv", "k_conv", "ep_pool_q",
-    ".ffn.xi", ".xi_key", "d_niche_xi", "raw_beta", "raw_alpha", "raw_eta", "d_niche_beta",
+    "init_slots", "step_emb", "cell_persona", "cell_col_delta", "q_conv", "k_conv", "ep_pool_q",
+    ".ffn.xi", ".xi_key", "raw_beta", "raw_alpha", "raw_eta",
     *GENOME_TENSORS,
 )
 
@@ -209,7 +209,6 @@ def rebuild_after_mitosis(
 def forget_cell(optimizer: HybridMuonAdamW, model: SOMAOrganism, cell: int) -> None:
     """Clear the moments of a reborn daughter, so it does not inherit the momentum of the dead one."""
     for name in (*GENOME_TENSORS, *DAUGHTER_TENSORS):
-        index = cell if name in GENOME_TENSORS else cell - 1
         for value in optimizer.state.get(getattr(model, name), {}).values():
             if isinstance(value, torch.Tensor):
-                value[index] = 0.0
+                value[cell] = 0.0

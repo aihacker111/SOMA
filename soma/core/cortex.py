@@ -1,10 +1,10 @@
-"""Unified Associative Cortex blocks (SOMA v6): DeltaNet, Forgetting Attention (FoX), and Compositional DenseAM."""
+"""Unified Associative Cortex blocks (SOMA v7): DeltaNet, Forgetting Attention (FoX), and Epigenetic Column DenseAM."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import NamedTuple, Optional, Tuple
+from typing import Any, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -38,16 +38,6 @@ class LayerCache:
     v: Optional[torch.Tensor] = None  # (N, n_kv_heads, T_or_Cap, head_dim)
     g: Optional[torch.Tensor] = None  # (N, n_heads, T_or_Cap) float32 cumulative log-forget gate (FoX)
     length: Optional[int] = None
-
-
-class DaughterWeights(NamedTuple):
-    """Private weights of daughter cells `1..K-1` for one layer. Leading dimension is the daughter."""
-
-    q_lens: Optional[Tuple[torch.Tensor, torch.Tensor]]
-    v_lens: Optional[Tuple[torch.Tensor, torch.Tensor]]
-    lens_gain: torch.Tensor
-    niche_dam: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]  # (xi, gate, raw_beta)
-    niche_gain: torch.Tensor
 
 
 class SwiGLU(nn.Module):
@@ -91,18 +81,29 @@ class SwiGLU(nn.Module):
             else:
                 self.tract_in = self.tract_out = None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, col_gate: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.w1 is not None:
-            return self.w2(F.silu(self.w1(x)) * self.w3(x))
+            h = F.silu(self.w1(x)) * self.w3(x)
+            if col_gate is not None:
+                h = h * col_gate.to(h.dtype).mean(dim=-1, keepdim=True)
+            return self.w2(h)
+        lead = x.shape[:-1]
         dtype = x.dtype
-        xc = x.unflatten(-1, (self.n_columns, self.col_d))
-        gate = F.silu(torch.einsum("...gi,goi->...go", xc, self.w1_col.to(dtype)))
-        val = torch.einsum("...gi,goi->...go", xc, self.w3_col.to(dtype))
-        h = gate * val
+        xc = x.reshape(-1, self.n_columns, self.col_d).transpose(0, 1)  # (G, N, col_d)
+        # Fuse w1_col and w3_col into one batched GEMM (2x fewer launches, higher Tensor Core occupancy)
+        w13 = torch.cat([self.w1_col, self.w3_col], dim=1).to(dtype).transpose(1, 2)  # (G, col_d, 2*col_h)
+        gate, val = torch.bmm(xc, w13).chunk(2, dim=-1)
+        h = (F.silu(gate) * val).transpose(0, 1)  # (N, G, col_h)
+        if col_gate is not None:
+            cg = col_gate.to(dtype).expand(*lead, self.n_columns).reshape(-1, self.n_columns, 1)
+            h = h * cg
         if self.mix_columns:
             # Monarch association-fiber interleave: every output column reads nonlinear features from ALL columns
-            h = column_shuffle(h.flatten(-2), self.n_columns).unflatten(-1, (self.n_columns, self.col_h))
-        out = torch.einsum("...go,gio->...gi", h, self.w2_col.to(dtype)).flatten(-2)
+            h = column_shuffle(h.reshape(-1, self.n_columns * self.col_h), self.n_columns).reshape(
+                -1, self.n_columns, self.col_h
+            )
+        out = torch.bmm(h.transpose(0, 1), self.w2_col.to(dtype).transpose(1, 2)).transpose(0, 1)
+        out = out.reshape(*lead, self.n_columns * self.col_d)
         if self.tract_in is not None and self.tract_out is not None:
             out = out + F.linear(F.silu(F.linear(x, self.tract_in.to(dtype))), self.tract_out.to(dtype))
         return out
@@ -310,7 +311,12 @@ class MHGatedDAMFFN(nn.Module):
         self.raw_eta = nn.Parameter(torch.zeros(d_model))
 
     def forward(
-        self, u: torch.Tensor, return_energy: bool = False, temp_scale: Optional[torch.Tensor] = None
+        self,
+        u: torch.Tensor,
+        return_energy: bool = False,
+        temp_scale: Optional[torch.Tensor] = None,
+        col_gate: Optional[torch.Tensor] = None,
+        return_head_energy: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         lead = u.shape[:-1]
         dtype = u.dtype
@@ -360,9 +366,21 @@ class MHGatedDAMFFN(nn.Module):
                 energy = e_lsr if energy is None else energy + e_lsr
 
         retrieved = self.val_norm(torch.bmm(w_tot.to(dtype), v_mat))              # (Hm, N, Dh) balanced across betas
+        if col_gate is not None:
+            g_in = col_gate.to(dtype)
+            if g_in.shape[-1] == self.n_mem_heads:
+                cg = g_in.expand(*lead, self.n_mem_heads).reshape(-1, self.n_mem_heads).transpose(0, 1).unsqueeze(-1)
+            else:
+                cg = g_in.mean(dim=-1, keepdim=True).expand(*lead, 1).reshape(-1, 1).transpose(0, 1).unsqueeze(-1)
+            retrieved = retrieved * cg
         r_cat = retrieved.transpose(0, 1).reshape(*lead, self.d_model)
         out = F.softplus(self.raw_eta).to(dtype) * (F.silu(self.w_gate(u)) * self.w_out(r_cat))
-        out_e = None if energy is None else energy.sum(dim=0).view(*lead)
+        if energy is None:
+            out_e = None
+        elif return_head_energy:
+            out_e = energy.transpose(0, 1).reshape(*lead, self.n_mem_heads)
+        else:
+            out_e = energy.sum(dim=0).view(*lead)
         return out, out_e
 
 
@@ -403,64 +421,15 @@ class ParallelSwiGLUDAMFFN(nn.Module):
         h_dam: Optional[torch.Tensor] = None,
         return_energy: bool = False,
         temp_scale: Optional[torch.Tensor] = None,
+        col_gate: Optional[torch.Tensor] = None,
+        return_head_energy: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         u = unit_rms(h.float()).to(h.dtype) if h_dam is None else h_dam
-        dam_out, energy = self.dam(u, return_energy=return_energy, temp_scale=temp_scale)
-        return self.swiglu(h) + torch.tanh(self.dam_gate).to(h.dtype) * dam_out, energy
-
-
-def _daughter_niche_dam(
-    h_d: torch.Tensor,
-    xi: torch.Tensor,
-    gate: torch.Tensor,
-    raw_beta: torch.Tensor,
-    gain: torch.Tensor,
-    mode: str,
-) -> torch.Tensor:
-    """Per-daughter specialized DenseAM bank (`(K-1, N_tok, D)` -> `delta`), supporting 3D dense or 4D columnar `xi`."""
-    dtype = h_d.dtype
-    d_cnt, n_tok, full_dim = h_d.shape
-    columnar = xi.ndim == 4
-    if columnar:
-        _, g_cols, m_col, dim = xi.shape
-        h_in = unit_rms(h_d.view(d_cnt, n_tok, g_cols, dim).float()).to(dtype)
-        h_in = h_in.transpose(1, 2).reshape(d_cnt * g_cols, n_tok, dim)
-        xi_in = xi.reshape(d_cnt * g_cols, m_col, dim)
-        rb_in = raw_beta.repeat_interleave(g_cols, dim=0)
-    else:
-        dim = full_dim
-        h_in, xi_in, rb_in = h_d, xi, raw_beta
-
-    xi_u = unit_rms(xi_in.float())
-    xi_d = xi_u.to(dtype)
-    dot = torch.bmm(h_in, xi_d.transpose(1, 2)).float()
-    u_sq = h_in.float().pow(2).sum(dim=-1, keepdim=True)
-    xi_sq = xi_u.pow(2).sum(dim=-1).unsqueeze(1)
-    d_bar = ((u_sq + xi_sq) * 0.5 - dot).clamp(min=0.0) / dim
-
-    w_tot = None
-    s_tot = None
-
-    if mode in ("hybrid", "lse"):
-        beta_e = F.softplus(rb_in[:, 0]).float().clamp(min=0.25, max=32.0)[:, None, None]
-        logits_e = (beta_e / dim) * (dot - 0.5 * xi_sq)
-        w_tot = F.softmax(logits_e, dim=-1)
-        s_tot = torch.ones_like(u_sq)
-
-    if mode in ("hybrid", "lsr"):
-        lsr_idx = 1 if mode == "hybrid" else 0
-        beta_r = F.softplus(rb_in[:, lsr_idx]).float().clamp(min=0.25, max=16.0)[:, None, None]
-        r = F.relu(1.0 - beta_r * d_bar)
-        denom = 1.0 + r.pow(2).sum(dim=-1, keepdim=True)
-        w_lsr = r / denom
-        w_tot = w_lsr if w_tot is None else (0.5 * w_tot + 0.5 * w_lsr)
-        s_lsr = w_lsr.sum(dim=-1, keepdim=True)
-        s_tot = s_lsr if s_tot is None else (0.5 * s_tot + 0.5 * s_lsr)
-
-    delta = torch.bmm(w_tot.to(dtype), xi_d) - s_tot.to(dtype) * h_in
-    if columnar:
-        delta = delta.view(d_cnt, g_cols, n_tok, dim).transpose(1, 2).reshape(d_cnt, n_tok, full_dim)
-    return delta * (torch.tanh(gate).to(dtype).unsqueeze(1) * gain.to(dtype))
+        dam_out, energy = self.dam(
+            u, return_energy=return_energy, temp_scale=temp_scale, col_gate=col_gate,
+            return_head_energy=return_head_energy,
+        )
+        return self.swiglu(h, col_gate=col_gate) + torch.tanh(self.dam_gate).to(h.dtype) * dam_out, energy
 
 
 class ShellBlock(nn.Module):
@@ -651,31 +620,72 @@ class UnifiedAssociativeLayer(nn.Module):
     def is_dam(self) -> bool:
         return self.ffn_type in ("parallel_mh", "mh_gdam", "hetero_dam", "hybrid_dam")
 
-    @staticmethod
-    def _add_to_daughters(x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
-        bsz, k_cells, seq_len, dim = x.shape
-        delta = delta.view(k_cells - 1, bsz, seq_len, dim).transpose(0, 1)
-        return torch.cat([x[:, :1], x[:, 1:] + delta], dim=1)
+    def _gate_attention(self, attn: torch.Tensor, attn_col_gate: Optional[torch.Tensor]) -> torch.Tensor:
+        """Apply per-token epigenetic column modulation `(B, 1, T, G)` directly onto attention heads `(N, H, T, Dh)`."""
+        if attn_col_gate is None:
+            return attn
+        g_cols = attn_col_gate.shape[-1]
+        ag = attn_col_gate.to(attn.dtype).flatten(0, 1).transpose(1, 2).unsqueeze(-1)  # (N_or_1, G, T_or_1, 1)
+        if g_cols == self.n_heads or g_cols == 1:
+            return attn * ag
+        if self.n_heads % g_cols == 0:
+            return attn * ag.repeat_interleave(self.n_heads // g_cols, dim=1)
+        # General fallback when n_heads is not a multiple of n_columns: gate flattened channel groups
+        merged = merge_heads(attn)
+        lead_n, seq_l, dim = merged.shape
+        g_in = attn_col_gate.to(attn.dtype).flatten(0, 1).expand(lead_n, seq_l, g_cols).unsqueeze(-1)
+        return split_heads((merged.view(lead_n, seq_l, g_cols, dim // g_cols) * g_in).flatten(-2), self.n_heads)
+
+    def _run_ffn(
+        self,
+        z: torch.Tensor,
+        return_energy: bool,
+        temp_scale: Optional[torch.Tensor],
+        ffn_col_gate: Optional[torch.Tensor],
+        return_head_energy: bool,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        h = self.ffn_pre_norm(z)
+        h_dam = unit_rms(h.float()).to(z.dtype) if self.is_dam else h
+        energy: Optional[torch.Tensor] = None
+        if self.ffn_type == "parallel_mh":
+            ffn, energy = self.ffn(
+                h, h_dam=h_dam, return_energy=return_energy, temp_scale=temp_scale,
+                col_gate=ffn_col_gate, return_head_energy=return_head_energy,
+            )
+        elif self.ffn_type == "mh_gdam":
+            ffn, energy = self.ffn(
+                h_dam, return_energy=return_energy, temp_scale=temp_scale,
+                col_gate=ffn_col_gate, return_head_energy=return_head_energy,
+            )
+        elif self.is_dam:
+            ffn, energy = self.ffn(h_dam, return_energy=return_energy, temp_scale=temp_scale)
+            if ffn_col_gate is not None:
+                ffn = ffn * ffn_col_gate.to(ffn.dtype).mean(dim=-1, keepdim=True)
+        else:
+            ffn = self.ffn(h, col_gate=ffn_col_gate)
+        return z + self.ffn_post_norm(ffn), energy
 
     def forward(
         self,
         z: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        daughters: Optional[DaughterWeights] = None,
+        attn_col_gate: Optional[torch.Tensor] = None,
+        ffn_col_gate: Optional[torch.Tensor] = None,
         attn_mask: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
         tok_valid: Optional[torch.Tensor] = None,
         return_energy: bool = False,
+        return_head_energy: bool = False,
         temp_scale: Optional[torch.Tensor] = None,
         init_fast_state: Optional[torch.Tensor] = None,
         layer_cache: Optional[LayerCache] = None,
         use_cache: bool = False,
         max_cache_len: Optional[int] = None,
+        block_mask: Any = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[LayerCache]]:
-        """`z`: (B, K, T, D). Returns `(z_out, cell_energy (B, K, T) or None, next_layer_cache)`."""
+        """`z`: (B, 1, T, D). Returns `(z_out, energy or None, next_layer_cache)`."""
         bsz, k_cells, seq_len, dim = z.shape
-        dtype = z.dtype
         next_cache: Optional[LayerCache] = None
 
         tv_k = None if tok_valid is None else (
@@ -696,7 +706,14 @@ class UnifiedAssociativeLayer(nn.Module):
                 next_cache = LayerCache(delta=next_d)
             else:
                 z_out_flat, _, _ = self.delta(z_flat, s_init, tv_k, ds_k)
-            z = z_out_flat.view(bsz, k_cells, seq_len, dim)
+            z_out = z_out_flat.view(bsz, k_cells, seq_len, dim)
+            if attn_col_gate is not None:
+                g_cols = attn_col_gate.shape[-1]
+                ag = attn_col_gate.to(z.dtype).expand(bsz, k_cells, seq_len, g_cols).unsqueeze(-1)
+                delta_upd = z_out - z
+                z = z + (delta_upd.view(bsz, k_cells, seq_len, g_cols, dim // g_cols) * ag).flatten(-2)
+            else:
+                z = z_out
         else:
             if attn_mask is not None and k_cells > 1 and attn_mask.shape[0] == bsz:
                 attn_mask = attn_mask.repeat_interleave(k_cells, dim=0)
@@ -707,15 +724,6 @@ class UnifiedAssociativeLayer(nn.Module):
             else:
                 q = self.q_proj(h)
                 k, v = self.kv_proj(h).split((self.kv_dim, self.kv_dim), dim=-1)
-            if daughters is not None and daughters.q_lens is not None and daughters.v_lens is not None:
-                h_d = h[:, 1:].transpose(0, 1).flatten(1, 2)  # (K-1, B*T, D)
-
-                def lens(weights: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-                    down, up = (w.to(dtype) for w in weights)
-                    return F.gelu(h_d @ down) @ up * daughters.lens_gain.to(dtype)
-
-                q = self._add_to_daughters(q, lens(daughters.q_lens))
-                v = self._add_to_daughters(v, lens(daughters.v_lens))
 
             q_h = apply_rope(self.q_norm(split_heads(q.flatten(0, 1), self.n_heads)), cos, sin)
             k_h = apply_rope(self.k_norm(split_heads(k.flatten(0, 1), self.n_kv_heads)), cos, sin)
@@ -771,7 +779,7 @@ class UnifiedAssociativeLayer(nn.Module):
                     if cache_len is not None and max_cache_len is not None:
                         cache_g_buf = g_new.new_empty(g_new.shape[0], g_new.shape[1], max_cache_len)
                         cache_g_buf[:, :, :seq_len] = g_new
-                attn = forgetting_causal_attention(q_h, k_all, v_all, g_new, g_all, attn_mask)
+                attn = forgetting_causal_attention(q_h, k_all, v_all, g_new, g_all, attn_mask, block_mask=block_mask)
                 if want_cache:
                     if cache_len is not None and cache_g_buf is not None:
                         next_cache = LayerCache(k=cache_k_buf, v=cache_v_buf, g=cache_g_buf, length=cache_len)
@@ -795,28 +803,12 @@ class UnifiedAssociativeLayer(nn.Module):
                         else LayerCache(k=k_all, v=v_all)
                     )
 
+            attn = self._gate_attention(attn, attn_col_gate)
             mixed = self.o_proj(merge_heads(attn))
             z = z + self.attn_post_norm(mixed).view(bsz, k_cells, seq_len, dim)
 
-        h = self.ffn_pre_norm(z)
-        has_niche = daughters is not None and daughters.niche_dam is not None
-        h_dam = unit_rms(h.float()).to(dtype) if (self.is_dam or has_niche) else h
-
-        cell_energy: Optional[torch.Tensor] = None
-        if self.ffn_type == "parallel_mh":
-            ffn, cell_energy = self.ffn(h, h_dam=h_dam, return_energy=return_energy, temp_scale=temp_scale)
-        elif self.is_dam:
-            ffn, cell_energy = self.ffn(h_dam, return_energy=return_energy, temp_scale=temp_scale)
-        else:
-            ffn = self.ffn(h)
-
-        if has_niche:
-            h_d = h_dam[:, 1:].transpose(0, 1).flatten(1, 2)
-            xi_d, gate_d, beta_d = daughters.niche_dam
-            niche = _daughter_niche_dam(h_d, xi_d, gate_d, beta_d, daughters.niche_gain, self.dam_mode)
-            ffn = self._add_to_daughters(ffn, niche)
-
-        return z + self.ffn_post_norm(ffn), cell_energy, next_cache
+        z_out, energy = self._run_ffn(z, return_energy, temp_scale, ffn_col_gate, return_head_energy)
+        return z_out, energy, next_cache
 
     def forward_static_step(
         self,
@@ -829,14 +821,15 @@ class UnifiedAssociativeLayer(nn.Module):
         pos_t: torch.Tensor,
         prev_pos_t: torch.Tensor,
         kv_valid: torch.Tensor,
-        daughters: Optional[DaughterWeights] = None,
+        attn_col_gate: Optional[torch.Tensor] = None,
+        ffn_col_gate: Optional[torch.Tensor] = None,
         tok_valid: Optional[torch.Tensor] = None,
         return_energy: bool = False,
+        return_head_energy: bool = False,
         temp_scale: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Fixed-shape, zero-sync single-token FoX decode step (CUDA Graph capture-safe, bit-for-bit exact)."""
         bsz, k_cells, _, dim = z.shape
-        dtype = z.dtype
 
         h = self.attn_pre_norm(z)
         if self.qkv_proj is not None:
@@ -844,15 +837,6 @@ class UnifiedAssociativeLayer(nn.Module):
         else:
             q = self.q_proj(h)
             k, v = self.kv_proj(h).split((self.kv_dim, self.kv_dim), dim=-1)
-        if daughters is not None and daughters.q_lens is not None and daughters.v_lens is not None:
-            h_d = h[:, 1:].transpose(0, 1).flatten(1, 2)  # (K-1, B, D)
-
-            def lens(weights: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-                down, up = (w.to(dtype) for w in weights)
-                return F.gelu(h_d @ down) @ up * daughters.lens_gain.to(dtype)
-
-            q = self._add_to_daughters(q, lens(daughters.q_lens))
-            v = self._add_to_daughters(v, lens(daughters.v_lens))
 
         q_h = apply_rope(self.q_norm(split_heads(q.flatten(0, 1), self.n_heads)), cos, sin)
         k_h = apply_rope(self.k_norm(split_heads(k.flatten(0, 1), self.n_kv_heads)), cos, sin)
@@ -877,26 +861,9 @@ class UnifiedAssociativeLayer(nn.Module):
         else:
             k_rep, v_rep = k_buf, v_buf
         attn = F.scaled_dot_product_attention(q_h, k_rep, v_rep, attn_mask=bias, is_causal=False)
+        attn = self._gate_attention(attn, attn_col_gate)
 
         mixed = self.o_proj(merge_heads(attn))
         z = z + self.attn_post_norm(mixed).view(bsz, k_cells, 1, dim)
 
-        h = self.ffn_pre_norm(z)
-        has_niche = daughters is not None and daughters.niche_dam is not None
-        h_dam = unit_rms(h.float()).to(dtype) if (self.is_dam or has_niche) else h
-
-        cell_energy: Optional[torch.Tensor] = None
-        if self.ffn_type == "parallel_mh":
-            ffn, cell_energy = self.ffn(h, h_dam=h_dam, return_energy=return_energy, temp_scale=temp_scale)
-        elif self.is_dam:
-            ffn, cell_energy = self.ffn(h_dam, return_energy=return_energy, temp_scale=temp_scale)
-        else:
-            ffn = self.ffn(h)
-
-        if has_niche:
-            h_d = h_dam[:, 1:].transpose(0, 1).flatten(1, 2)
-            xi_d, gate_d, beta_d = daughters.niche_dam
-            niche = _daughter_niche_dam(h_d, xi_d, gate_d, beta_d, daughters.niche_gain, self.dam_mode)
-            ffn = self._add_to_daughters(ffn, niche)
-
-        return z + self.ffn_post_norm(ffn), cell_energy
+        return self._run_ffn(z, return_energy, temp_scale, ffn_col_gate, return_head_energy)

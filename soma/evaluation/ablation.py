@@ -63,10 +63,9 @@ def _compile_model(model: Model) -> None:
         for i, layer in enumerate(model.layers):
             model.layers[i] = torch.compile(layer)
     else:
-        model.memory = torch.compile(model.memory)
-        model.motor = torch.compile(model.motor)
-        for i, layer in enumerate(model.core_layers):
-            model.core_layers[i] = torch.compile(layer)
+        from ..training.common import compile_cortex_blocks
+
+        compile_cortex_blocks(model, dynamic=False)
 
 
 def _loss(model: Model, batch, loops: Optional[int] = None):

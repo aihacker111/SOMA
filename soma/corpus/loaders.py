@@ -288,7 +288,10 @@ class PretrainLoader:
             index = torch.from_numpy(starts).to(self.device).unsqueeze(1) + torch.arange(length, device=self.device)
             return self._gpu[index].long()
         rows = np.stack([self._tokens[s : s + length] for s in starts]).astype(np.int64)
-        return torch.from_numpy(rows).to(self.device)
+        t = torch.from_numpy(rows)
+        if self.device.type == "cuda":
+            return t.pin_memory().to(self.device, non_blocking=True)
+        return t.to(self.device)
 
     def _batch(self, starts: np.ndarray, with_context: bool) -> Batch:
         window = self._slice(starts, self.seq_len + 1)

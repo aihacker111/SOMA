@@ -118,3 +118,30 @@ def morphogen_niche_loss(
 
     kl = (q * (q.clamp(min=1e-6).log() - p.log())).sum(dim=-1)
     return kl.sum() / float(bsz)
+
+
+def column_partition_loss(
+    cell_col_delta: torch.Tensor,
+    max_cells: int,
+    active_boost: float = 0.85,
+    suppress_val: float = -0.88,
+) -> torch.Tensor:
+    """Soft epigenetic column ownership prior on `cell_col_delta: (K, L, G)` for SOMA v7 self-partitioning.
+
+    Splits the `G` cortical columns into:
+      - `n_shared = max(0, G - max_cells)` shared trunk columns (`target = 0.0`, always active at gate 1.0),
+      - `min(max_cells, G)` specialist columns where born cell `c` amplifies its home column `n_shared + c`
+        (`tanh(delta) -> +active_boost`, gate ~1.81) and strongly suppresses other born cells' specialist
+        columns (`tanh(delta) -> suppress_val`, gate ~0.16), while unborn reserve columns remain neutral (`0.0`).
+    """
+    k_cells, _, g_cols = cell_col_delta.shape
+    if k_cells < 2 or g_cols < 2:
+        return cell_col_delta.new_zeros(())
+    n_shared = max(0, g_cols - max_cells)
+    target = torch.zeros((k_cells, g_cols), device=cell_col_delta.device, dtype=torch.float32)
+    n_born_spec = min(k_cells, g_cols - n_shared)
+    for c in range(n_born_spec):
+        for j in range(n_born_spec):
+            target[c, n_shared + j] = active_boost if j == c else suppress_val
+    pred = torch.tanh(cell_col_delta.float())
+    return F.mse_loss(pred, target.unsqueeze(1).expand_as(pred))
