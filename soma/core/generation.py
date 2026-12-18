@@ -1,4 +1,4 @@
-"""Autoregressive decoding, breadth search over latent initializations, and response scoring."""
+"""Autoregressive decoding, H-LPT CUDA Graph stepping, 2-axis breadth search + Niche-Capped Diversity Pruning."""
 
 from __future__ import annotations
 
@@ -30,14 +30,17 @@ _BREADTH_NOISE = 0.12
 
 @dataclass
 class Telemetry:
-    """What the cortex looked like while producing the first token."""
+    """What the SOMA v8 organism looked like while producing the first token."""
 
     eff_loops: float = 0.0
     surprise_lr: float = 0.0
     slot_write: float = 0.0
+    engram_gate: float = 0.0
+    null_weight: float = 0.0
+    langevin_sigma: float = 0.0
     alive_shares: List[float] = field(default_factory=lambda: [1.0])
     loop_trace: List[LoopTraceStep] = field(default_factory=list)
-    synaptic_affinity: Optional[List[List[float]]] = None
+    gng_edges: Optional[List[Tuple[int, int]]] = None
 
 
 @dataclass
@@ -59,6 +62,7 @@ class _Branch:
     def __init__(self) -> None:
         self.ids: List[int] = []
         self.finished = False
+        self.pruned = False
         self.logprob = self.varentropy = self.residual = self.atp_cost = 0.0
         self.steps = 0
 
@@ -70,11 +74,7 @@ class _Branch:
         self.steps += 1
 
     def score(self, typical_length: float) -> float:
-        """Calibrated confidence: likely, with stable uncertainty, converged, finished and not cut short.
-
-        Likelihood or residual alone prefers stock replies such as "Yes, it is.", so a reply much shorter than
-        its siblings pays a BLEU-style brevity penalty.
-        """
+        """Calibrated intrinsic verifier score (EqR + InfiLoop + brevity): likely, low-varentropy, converged, finished."""
         n = max(self.steps, 1)
         brevity = max(0.0, typical_length / max(len(self.ids), 1) - 1.0)
         return (
@@ -84,6 +84,36 @@ class _Branch:
             - _W_BREVITY * brevity
             - (0.0 if self.finished else _W_UNFINISHED)
         )
+
+
+def _niche_capped_prune(branches: List[_Branch], max_per_niche: int = 1, keep_min: int = 2) -> None:
+    """Niche-Capped Diversity Pruning (Reasoning with Neural Cellular Automata, Sep 2026).
+
+    Groups active parallel trajectories by their behavioral niche (leading prefix + recent token signature)
+    and halts redundant lower-scoring clones within over-represented niches so test-time breadth FLOPs focus
+    on genuinely diverse reasoning trajectories.
+    """
+    active = [i for i, b in enumerate(branches) if not b.finished and not b.pruned and len(b.ids) >= 6]
+    if len(active) <= keep_min:
+        return
+    typical = float(torch.tensor([len(branches[i].ids) for i in active], dtype=torch.float32).median())
+    niches: Dict[Tuple[int, ...], List[int]] = {}
+    for idx in active:
+        ids = branches[idx].ids
+        sig = tuple(ids[:4] + ids[-2:])
+        niches.setdefault(sig, []).append(idx)
+
+    survivors = len(active)
+    for group in niches.values():
+        if len(group) <= max_per_niche:
+            continue
+        ranked = sorted(group, key=lambda i: branches[i].score(typical), reverse=True)
+        for drop_idx in ranked[max_per_niche:]:
+            if survivors <= keep_min:
+                break
+            branches[drop_idx].pruned = True
+            branches[drop_idx].finished = True
+            survivors -= 1
 
 
 class _Uncertainty(NamedTuple):
@@ -116,15 +146,26 @@ def _sample(logits: torch.Tensor, temperature: float, top_p: float) -> int:
     return int(order[torch.multinomial(probs, 1)])
 
 
-def _telemetry(out: SOMAOutput) -> Telemetry:
-    affinity = out.synaptic_affinity
+def _telemetry(model: SOMAOrganism, out: SOMAOutput) -> Telemetry:
+    edges: List[Tuple[int, int]] = []
+    if model.num_cells > 1:
+        k = model.num_cells
+        adj = model.gng_edges.detach().cpu().tolist()
+        for i in range(k):
+            for j in range(i + 1, k):
+                if adj[i][j]:
+                    edges.append((i, j))
+    null_w = 0.0 if out.null_weight is None else float(out.null_weight[0].float().mean().item())
     return Telemetry(
         eff_loops=round(out.eff_loops, 2),
         surprise_lr=round(out.surprise_lr, 3),
         slot_write=round(out.slot_write, 3),
+        engram_gate=round(out.engram_gate, 3),
+        null_weight=round(null_w, 3),
+        langevin_sigma=round(out.langevin_sigma, 4),
         alive_shares=[round(v, 3) for v in out.alive_weights[0].float().mean(dim=-1).tolist()],
         loop_trace=out.loop_trace,
-        synaptic_affinity=None if affinity is None else affinity[0].float().tolist(),
+        gng_edges=edges if edges else None,
     )
 
 
@@ -148,20 +189,33 @@ def _bucket_cache_len(needed: int, max_seq_len: int) -> int:
     return min(max(needed, 2), max_seq_len)
 
 
-def _can_use_static_runner(model: SOMAOrganism, noise: Union[float, torch.Tensor], forced_cell: Optional[int]) -> bool:
+def _can_use_static_runner(
+    model: SOMAOrganism,
+    noise: Union[float, torch.Tensor],
+    forced_cell: Optional[int],
+    langevin_temp: Optional[Union[float, torch.Tensor]] = None,
+) -> bool:
     if forced_cell is not None or model.cfg.use_slots or "forward" in model.__dict__:
         return False
     if isinstance(noise, torch.Tensor) or float(noise) != 0.0:
+        return False
+    if langevin_temp is not None:
+        if isinstance(langevin_temp, torch.Tensor):
+            if bool((langevin_temp > 0).any()):
+                return False
+        elif float(langevin_temp) > 0.0:
+            return False
+    elif model.cfg.use_stochastic_loops and model.cfg.langevin_eval_temp > 0.0:
         return False
     return all(getattr(layer, "_orig_mod", layer).mixer_type == "fox" for layer in model.core_layers)
 
 
 class _CortexStaticStepRunner:
-    """Zero-allocation, fixed-shape single-token cortex runner with automatic CUDA Graph replay.
+    """Zero-allocation, fixed-shape single-token SOMA v8 cortex runner with automatic CUDA Graph replay.
 
-    Replays the entire recurrent cortex (`total_loops x core_layers + diffusion + episodic LSR2 + consensus +
-    motor + vocab readout`) in a single GPU graph launch (~12-15x faster rollout decoding on CUDA with zero
-    mathematical approximation). Safe across AdamW in-place weight updates and auto-invalidated on mitosis.
+    Under H-LPT (`use_shared_kv=True`), stores only ONE KV+g buffer set per layer across all loops (75% less
+    decode KV memory!) and replays RIM Workspace + FoX + Distributed DAM + Sparsemax Episodic + InfiLoop + Coda
+    in a single CUDA Graph launch. Safe across in-place weight updates and auto-invalidated on mitosis.
     """
 
     def __init__(
@@ -188,11 +242,10 @@ class _CortexStaticStepRunner:
         self.raw_layers = [getattr(layer, "_orig_mod", layer) for layer in model.core_layers]
         self.raw_motor = getattr(model.motor, "_orig_mod", model.motor)
         self.has_ep = model.memory.episodic is not None and model.ep_loop_gate is not None
+        self.use_shared_kv = bool(model.cfg.use_shared_kv)
+        self.n_kv_sets = 1 if self.use_shared_kv else total_loops
 
         c = model.cfg
-        self.branch_start = max(0, total_loops - c.branch_loops) if c.branch_loops > 0 else 0
-
-        # Static input buffers
         self.in_stream = torch.zeros((n_branches, 1, model.d_model), device=device, dtype=act_dtype)
         self.in_cos = torch.ones((1, 1, 1, model.head_dim // 2), device=device, dtype=act_dtype)
         self.in_sin = torch.zeros((1, 1, 1, model.head_dim // 2), device=device, dtype=act_dtype)
@@ -207,14 +260,18 @@ class _CortexStaticStepRunner:
             self.in_ep_keys: Optional[torch.Tensor] = torch.zeros((n_branches, ep_cap, model.d_model), device=device, dtype=torch.float32)
             self.in_ep_vals: Optional[torch.Tensor] = torch.zeros((n_branches, ep_cap, model.d_model), device=device, dtype=torch.float32)
             self.in_ep_mask: Optional[torch.Tensor] = torch.zeros((n_branches, 1, ep_cap), device=device, dtype=torch.bool)
+            self.in_ep_pos: Optional[torch.Tensor] = torch.zeros((n_branches, ep_cap), device=device, dtype=torch.long)
+            self.in_ep_tok_pos: Optional[torch.Tensor] = torch.ones((n_branches, 1), device=device, dtype=torch.long)
+            self.in_ep_valid: Optional[torch.Tensor] = torch.zeros((n_branches, ep_cap), device=device, dtype=torch.bool)
         else:
             self.in_ep_keys = self.in_ep_vals = self.in_ep_mask = None
+            self.in_ep_pos = self.in_ep_tok_pos = self.in_ep_valid = None
 
-        # Pre-allocated single-stream KV + FoX forget buffers per (loop, layer) — exact 1x size for ALL K=1..4!
+        # Pre-allocated KV + FoX forget buffers: ONLY 1 set under H-LPT shared KV!
         self.k_bufs: List[List[torch.Tensor]] = []
         self.v_bufs: List[List[torch.Tensor]] = []
         self.g_bufs: List[List[torch.Tensor]] = []
-        for _ in range(total_loops):
+        for _ in range(self.n_kv_sets):
             ks, vs, gs = [], [], []
             for _ in self.raw_layers:
                 ks.append(torch.zeros((n_branches, c.n_kv_heads, max_buf, model.head_dim), device=device, dtype=act_dtype))
@@ -224,7 +281,6 @@ class _CortexStaticStepRunner:
             self.v_bufs.append(vs)
             self.g_bufs.append(gs)
 
-        # Static output buffers
         self.out_logits = torch.zeros((n_branches, 1, c.vocab_size), device=device, dtype=out_dtype)
         self.out_fp_res = torch.zeros((n_branches,), device=device, dtype=torch.float32)
         self._graph: Optional[Any] = None
@@ -235,7 +291,6 @@ class _CortexStaticStepRunner:
     def _run_cortex(self) -> None:
         model = self.model
         c = model.cfg
-        k_cells = model.num_cells
         stream = self.in_stream
         dtype = stream.dtype
 
@@ -245,48 +300,53 @@ class _CortexStaticStepRunner:
         gains = F.softplus(model.epigenetic_genes + _SOFTPLUS_ONE).to(dtype)
 
         step_cap = 0 if model.step_emb is None else max(0, min(model.step_emb.shape[0], c.max_train_loops) - 1)
-        need_cell_energy = k_cells > 1 and model._has_shared_dam
         z = model.loop_norm(x_stem)
+        ws_slots = model.workspace.init_state(self.n_branches, 1, dtype) if model.workspace is not None else None
+        infi_state = model._infiloop_init(z[:, 0])
         kv_valid = (self.arange_buf <= self.in_pos).view(1, 1, 1, self.max_buf)
-
-        cell_energy: Optional[torch.Tensor] = None
-        alive = z.new_ones((self.n_branches, 1, 1))
         residual = z.new_zeros((self.n_branches, 1, 1), dtype=torch.float32)
 
         for step in range(self.total_loops):
-            differentiated = step >= self.branch_start
             step_cue = None if model.step_emb is None else model.step_emb[min(step, step_cap)].to(dtype)
             h_base = model.loop_norm(z + anchors_stem if step_cue is None else z + anchors_stem + step_cue)
-            h, alive_s, _, _, attn_gates, ffn_gates, t_scale, e_gain = model._epigenetic_step(
-                h_base, gains, cell_energy, None, None, differentiated, do_knockout=False,
-            )
 
-            next_ce: Optional[torch.Tensor] = None
-            for idx, layer in enumerate(self.raw_layers):
-                want_e = need_cell_energy and layer.is_dam
-                ag_l = None if attn_gates is None else attn_gates[:, idx : idx + 1]
-                fg_l = None if ffn_gates is None else ffn_gates[:, idx : idx + 1]
-                h, e_layer = layer.forward_static_step(
-                    h, self.in_cos, self.in_sin,
-                    self.k_bufs[step][idx], self.v_bufs[step][idx], self.g_bufs[step][idx],
-                    self.in_pos, self.in_prev_pos, kv_valid,
-                    ag_l, fg_l, self.in_tok_valid, want_e, want_e, t_scale if layer.is_dam else None,
+            if model.workspace is not None and ws_slots is not None:
+                h_ws, ws_slots, alive_s, _, _ = model.workspace.step(
+                    h_base[:, 0], ws_slots,
+                    model.cell_key, model.cell_bias, model.cell_down, model.cell_up, model.cell_ws_proj,
+                    gains[:, 2], forced_cell=None, live_mask=None, do_knockout=False,
                 )
-                if e_layer is not None:
-                    ce_part = model._project_cell_energy(e_layer, self.n_branches, 1)
-                    if ce_part is not None:
-                        next_ce = ce_part if next_ce is None else (next_ce + ce_part)
-            cell_energy = next_ce
-            if differentiated:
-                alive = alive_s
+                h = h_ws.unsqueeze(1)
+            else:
+                h = h_base
+                alive_s = h_base.new_ones((self.n_branches, model.num_cells, 1)) / float(model.num_cells)
+
+            t_scale, e_gain = model._route_epigenetic_gains(alive_s, gains)
+            kv_slot = 0 if self.use_shared_kv else step
+            write_kv = (step == 0) or (not self.use_shared_kv)
+
+            for idx, layer in enumerate(self.raw_layers):
+                h, _ = layer.forward_static_step(
+                    h, self.in_cos, self.in_sin,
+                    self.k_bufs[kv_slot][idx], self.v_bufs[kv_slot][idx], self.g_bufs[kv_slot][idx],
+                    self.in_pos, self.in_prev_pos, kv_valid,
+                    self.in_tok_valid, False, t_scale if layer.is_dam else None, write_kv=write_kv,
+                )
 
             if self.has_ep and self.in_ep_keys is not None and self.in_ep_vals is not None and self.in_ep_mask is not None:
                 ep_delta, _ = model.memory.episodic.read_lsr2(
-                    h, self.in_ep_keys, self.in_ep_vals, self.in_ep_mask, ep_gain=e_gain
+                    h, self.in_ep_keys, self.in_ep_vals, self.in_ep_mask, ep_gain=e_gain,
+                    bank_pos=self.in_ep_pos, tok_pos=self.in_ep_tok_pos, bank_valid=self.in_ep_valid,
                 )
                 h = h + torch.tanh(model.ep_loop_gate).to(dtype) * ep_delta
 
-            z_new = model.loop_norm(h)
+            z_cand = model.loop_norm(h)
+            if infi_state is not None:
+                h_next, infi_state, _ = model._infiloop_update(infi_state, z_cand[:, 0])
+                z_new = h_next.unsqueeze(1)
+            else:
+                z_new = z_cand
+
             residual = (z_new - z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
             z = z_new
 
@@ -302,8 +362,6 @@ class _CortexStaticStepRunner:
 
     def _capture(self) -> None:
         try:
-            # cache_enabled=False is mandatory for CUDA Graphs + AMP so FP32->BF16 weight casts are recorded
-            # inside the graph and always read fresh in-place AdamW-updated parameters on every replay.
             with torch.no_grad(), torch.amp.autocast(
                 device_type="cuda", dtype=self.amp_dtype, enabled=self.use_amp, cache_enabled=False
             ):
@@ -326,7 +384,7 @@ class _CortexStaticStepRunner:
     @torch.no_grad()
     def load_prefill(self, cache: SOMACache) -> None:
         p_len = cache.seq_pos
-        for loop_idx, layer_caches in enumerate(cache.loop_caches):
+        for loop_idx, layer_caches in enumerate(cache.loop_caches[: self.n_kv_sets]):
             for idx, lc in enumerate(layer_caches):
                 assert lc is not None and lc.k is not None and lc.v is not None and lc.g is not None
                 self.k_bufs[loop_idx][idx].zero_()
@@ -347,6 +405,9 @@ class _CortexStaticStepRunner:
         ep_mask: Optional[torch.Tensor],
         tok_valid: torch.Tensor,
         pos_int: int,
+        ep_pos: Optional[torch.Tensor] = None,
+        ep_tok_pos: Optional[torch.Tensor] = None,
+        ep_valid: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         self.in_stream.copy_(stream)
         self.in_cos.copy_(cos)
@@ -359,6 +420,12 @@ class _CortexStaticStepRunner:
             self.in_ep_keys.copy_(ep_keys)
             self.in_ep_vals.copy_(ep_vals)
             self.in_ep_mask.copy_(ep_mask)
+            if self.in_ep_pos is not None and ep_pos is not None:
+                self.in_ep_pos.copy_(ep_pos)
+            if self.in_ep_tok_pos is not None and ep_tok_pos is not None:
+                self.in_ep_tok_pos.copy_(ep_tok_pos)
+            if self.in_ep_valid is not None and ep_valid is not None:
+                self.in_ep_valid.copy_(ep_valid)
         if self._graph is not None:
             self._graph.replay()
         elif self.use_amp:
@@ -382,9 +449,9 @@ def _get_static_runner(
     amp_dtype = torch.get_autocast_dtype(device.type) if use_amp else act_dtype
     ptr_sig = (
         model.adapter.tok_emb.weight.data_ptr(),
-        model.morphogen_dna.data_ptr(),
-        model.cell_col_delta.data_ptr(),
-        model.cell_persona.data_ptr(),
+        model.cell_key.data_ptr(),
+        model.cell_down.data_ptr(),
+        model.cell_up.data_ptr(),
     )
     key = (model.num_cells, n_branches, total_loops, max_buf, act_dtype, out_dtype, use_amp, amp_dtype, ptr_sig)
     cache = _STATIC_RUNNERS.get(model)
@@ -418,7 +485,7 @@ def _decode_branches_fast(
     think_budget: int,
     stop_ids: Sequence[int],
 ) -> List[_Branch]:
-    """Zero-sync-per-token vectorized GPU decoder for cached GRPO rollouts (mathematically exact)."""
+    """Zero-sync-per-token vectorized GPU decoder for cached SGES/GRPO rollouts (mathematically exact)."""
     device = next(model.parameters()).device
     n_branches = len(temperatures)
     stop_set = set(stop_ids)
@@ -466,6 +533,7 @@ def _decode_branches_fast(
     runner: Optional[_CortexStaticStepRunner] = None
     delta_cache = None
     ep_cache = None
+    engram_cache = None
     seq_pos = 0
     use_static_runner = _can_use_static_runner(model, noise, forced_cell)
     total_loops = max(1, int(loops or model.cfg.default_loops))
@@ -499,18 +567,23 @@ def _decode_branches_fast(
                         runner.load_prefill(cache)
                         delta_cache = cache.sensory_delta
                         ep_cache = cache.sensory_ep
+                        engram_cache = cache.engram
                         seq_pos = cache.seq_pos
                         cache = None
             elif runner is not None:
                 percept = model.perceive(
                     last_tok.unsqueeze(1), None, False, Tok.PAD_ID, Tok.BOS_ID,
-                    pos_offset=seq_pos, delta_cache=delta_cache, ep_cache=ep_cache, use_cache=True,
+                    pos_offset=seq_pos, delta_cache=delta_cache, ep_cache=ep_cache,
+                    engram_cache=engram_cache, use_cache=True,
                 )
-                delta_cache, ep_cache = percept.memory.delta_cache, percept.memory.ep_cache
+                delta_cache, ep_cache, engram_cache = (
+                    percept.memory.delta_cache, percept.memory.ep_cache, percept.engram_cache
+                )
                 step_logits, fp_res_step = runner.step(
                     percept.stream, percept.cos, percept.sin,
                     percept.ep_key_bank, percept.ep_val_bank, percept.ep_read_mask,
                     percept.tok_valid, seq_pos,
+                    ep_pos=percept.ep_bank_pos, ep_tok_pos=percept.ep_tok_pos, ep_valid=percept.ep_bank_valid,
                 )
                 seq_pos += 1
                 logits = step_logits[:, 0].float()
@@ -611,6 +684,8 @@ def _decode_branches(
     on_token: Optional[TokenCallback] = None,
     use_cache: bool = True,
     fast_rollout: bool = False,
+    diversity_prune: bool = False,
+    langevin_temp: Optional[Union[float, torch.Tensor]] = None,
 ) -> Tuple[List[_Branch], Telemetry]:
     if think_mode not in THINK_MODES:
         raise ValueError(f"think_mode must be one of {THINK_MODES}, got {think_mode!r}.")
@@ -626,7 +701,7 @@ def _decode_branches(
         and model.cfg.core_arch != "all_selective"
         and not model.cfg.use_slots
     )
-    if fast_rollout and kv_cached and on_token is None:
+    if fast_rollout and kv_cached and on_token is None and not diversity_prune and langevin_temp is None:
         return (
             _decode_branches_fast(
                 model, prompt_ids, temperatures, noise, max_new_tokens, mem_state, loops, top_p,
@@ -651,8 +726,8 @@ def _decode_branches(
         mem_state = mem_state.detach().to(device).expand(n_branches)
 
     cache = None
-
     telemetry = Telemetry()
+    prune_step = max(8, max_new_tokens // 3)
     was_training = model.training
     model.eval()
     try:
@@ -662,12 +737,18 @@ def _decode_branches(
         for step in range(max_new_tokens - n_forced):
             if all(b.finished for b in branches):
                 break
+            if diversity_prune and n_branches >= 4 and step == prune_step:
+                _niche_capped_prune(branches, max_per_niche=1, keep_min=2)
+                if all(b.finished for b in branches):
+                    break
+
             if kv_cached:
                 if step == 0:
                     inp = torch.tensor([[*prompt_ids, *b.ids] for b in branches], device=device)
                     out = model(
                         inp, loops=loops, mem_state=mem_state, forced_cell=forced_cell,
                         init_noise_std=noise, enable_knockout=False, record_trace=True, use_cache=True,
+                        langevin_temp=langevin_temp,
                     )
                     cache = out.cache
                     all_logits = out.logits[:, -1].float()
@@ -678,6 +759,7 @@ def _decode_branches(
                     out = model(
                         inp, loops=loops, forced_cell=forced_cell,
                         init_noise_std=noise, enable_knockout=False, cache=cache,
+                        langevin_temp=langevin_temp,
                     )
                     cache = out.cache
                     all_logits = out.logits[:, 0].float()
@@ -689,12 +771,13 @@ def _decode_branches(
                 out = model(
                     window, loops=loops, mem_state=mem_state, forced_cell=forced_cell,
                     init_noise_std=noise, enable_knockout=False, record_trace=step == 0,
+                    langevin_temp=langevin_temp,
                 )
                 last = torch.tensor([len(prompt_ids) + len(b.ids) - 1 for b in branches], device=device)
                 all_logits = out.logits[torch.arange(n_branches, device=device), last].float()
 
             if step == 0:
-                telemetry = _telemetry(out)
+                telemetry = _telemetry(model, out)
 
             log_probs, varentropy = _uncertainty(all_logits)
             residuals = out.fp_residual_per_sample.tolist()
@@ -710,9 +793,9 @@ def _decode_branches(
                 logits = all_logits[i].clone()
                 logits[forbidden] = float("-inf")
                 if step == 0 or thinking or just_closed_think:
-                    logits[list(stop_set)] = float("-inf")  # never stop empty or mid-<THINK>
+                    logits[list(stop_set)] = float("-inf")
                 if not thinking:
-                    logits[Tok.END_THINK_ID] = float("-inf")  # never emit stray </THINK>
+                    logits[Tok.END_THINK_ID] = float("-inf")
                 _penalize_repetition(logits, b.ids[-48:], repetition_penalty)
                 if thinking and len(b.ids) - b.ids.index(Tok.THINK_ID) > think_budget:
                     token = Tok.END_THINK_ID
@@ -759,7 +842,7 @@ def generate_batch(
     return [
         Generation(
             gen_ids=b.ids,
-            ended_naturally=b.finished,
+            ended_naturally=b.finished and not b.pruned,
             fp_residual=b.residual / max(b.steps, 1),
             score=b.score(typical),
             telemetry=telemetry,
@@ -786,30 +869,38 @@ def generate(
     stop_ids: Sequence[int] = DEFAULT_STOP_IDS,
     on_token: Optional[TokenCallback] = None,
     use_cache: bool = True,
+    langevin_temp: Optional[float] = None,
 ) -> Generation:
-    """Generate one reply with exact per-loop KV-cache and O(1) DeltaNet stepping."""
+    """Generate one reply with H-LPT Shared-KV cache and optional 2-axis Breadth + Stationary Distribution sampling."""
     device = next(model.parameters()).device
     breadth = max(1, min(int(breadth), 8))
     noise: Union[float, torch.Tensor] = 0.0
+    l_temp: Optional[Union[float, torch.Tensor]] = langevin_temp
     if breadth > 1:
         noise = torch.full((breadth,), _BREADTH_NOISE, device=device)
         noise[0] = 0.0
+        if l_temp is None and model.cfg.use_stochastic_loops:
+            # Branch 0 stays MAP (0.0), sibling branches sample genuinely distinct trajectories from pi_theta(z|x)!
+            l_temp = torch.ones((breadth,), device=device)
+            l_temp[0] = 0.0
     branches, telemetry = _decode_branches(
         model, prompt_ids, [temperature] * breadth, noise, max_new_tokens, mem_state, loops, top_p,
         repetition_penalty, forced_cell, think_mode, max_think_tokens, stop_ids,
-        on_token if breadth == 1 else None, use_cache=use_cache,
+        on_token if breadth == 1 else None, use_cache=use_cache, diversity_prune=(breadth >= 4),
+        langevin_temp=l_temp,
     )
 
-    typical = float(torch.tensor([len(b.ids) for b in branches], dtype=torch.float32).median())
-    scores = [b.score(typical) for b in branches]
-    best = max(range(breadth), key=scores.__getitem__)
-    winner = branches[best]
+    candidates = [b for b in branches if not b.pruned] or branches
+    typical = float(torch.tensor([len(b.ids) for b in candidates], dtype=torch.float32).median())
+    scores = [b.score(typical) for b in candidates]
+    best = max(range(len(candidates)), key=scores.__getitem__)
+    winner = candidates[best]
     if breadth > 1 and on_token is not None:
         for t in winner.ids:
             on_token(t, telemetry)
     return Generation(
         gen_ids=winner.ids,
-        ended_naturally=winner.finished,
+        ended_naturally=winner.finished and not winner.pruned,
         fp_residual=winner.residual / max(winner.steps, 1),
         score=scores[best],
         telemetry=telemetry,
@@ -825,7 +916,8 @@ class ResponseScore(NamedTuple):
     mask: torch.Tensor                           # (B, T-1), 1 on response tokens
     alive_weights: Optional[torch.Tensor] = None # (B, K, T-1)
     diff_loss: Optional[torch.Tensor] = None
-    niche_loss: Optional[torch.Tensor] = None
+    dam_sparsity_loss: Optional[torch.Tensor] = None
+    per_token_ce: Optional[torch.Tensor] = None
 
 
 def score_responses(
@@ -836,15 +928,11 @@ def score_responses(
     loops: Optional[int] = None,
     mem_state: Optional[SOMAState] = None,
     compute_entropy: bool = True,
-    target_niche: Optional[torch.Tensor] = None,
-    niche_token_mask: Optional[torch.Tensor] = None,
-    niche_strength: float = 0.65,
 ) -> ResponseScore:
-    """Log-probabilities of the response part of `prompt + response` sequences (used by GRPO, DPO, and evolve-rl)."""
+    """Log-probabilities of the response part of `prompt + response` sequences (used by SGES, GRPO, and DPO)."""
     inputs, targets = full_ids[:, :-1], full_ids[:, 1:]
     out = model(
         inputs, loops=loops, mem_state=mem_state, init_noise_std=0.0, enable_knockout=False, pad_id=pad_id,
-        target_niche=target_niche, niche_token_mask=niche_token_mask, niche_strength=niche_strength,
     )
     position = torch.arange(targets.shape[1], device=targets.device).unsqueeze(0)
     mask = ((position >= prompt_lens.unsqueeze(1) - 1) & (targets != pad_id)).float()
@@ -858,5 +946,5 @@ def score_responses(
     sum_lp = (token_lp * mask).sum(dim=1)
     return ResponseScore(
         sum_lp / mask.sum(dim=1).clamp(min=1.0), sum_lp, entropy, token_lp, mask,
-        out.alive_weights, out.diff_loss, out.niche_loss,
+        out.alive_weights, out.diff_loss, out.dam_sparsity_loss, (-token_lp).detach(),
     )

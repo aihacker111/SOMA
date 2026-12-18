@@ -5,7 +5,7 @@ import torch
 from conftest import awake_organism, script_model, tiny_config
 
 from soma.core import SOMAOrganism
-from soma.core.generation import _Branch, generate, generate_batch, score_responses
+from soma.core.generation import _Branch, _niche_capped_prune, generate, generate_batch, score_responses
 from soma.interface.session import ChatSession, ChatSettings, MessageTooLong
 from soma.interface.terminal import ReplyPrinter, TerminalChat
 
@@ -38,8 +38,8 @@ def test_replies_stop_and_stream_in_order(model, tokenizer, prompt):
 
 @pytest.mark.parametrize("cells", [1, 4])
 def test_cached_generation_matches_uncached_exactly(tokenizer, cells):
-    """Greedy generation with SOMACache must produce identical tokens to uncached full recomputation."""
-    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=cells, default_loops=4, branch_loops=2)
+    """Greedy generation with H-LPT SOMACache must produce identical tokens to uncached full recomputation."""
+    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=cells, default_loops=4)
     prompt = tokenizer.encode_prompt([{"role": "user", "content": "Tell me about math and numbers."}])
     past = torch.tensor([tokenizer.encode_history([{"role": "user", "content": "My lucky number is 42."}])])
     with torch.no_grad():
@@ -53,7 +53,7 @@ def test_cached_generation_matches_uncached_exactly(tokenizer, cells):
 @pytest.mark.parametrize("think_mode", ["auto", "on", "off"])
 def test_fast_rollout_matches_reference_decoder_bit_for_bit(tokenizer, think_mode):
     """Vectorized zero-sync GPU GRPO decoder must match the reference decoder identically."""
-    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=4, default_loops=4, branch_loops=2)
+    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=4, default_loops=4)
     prompt = tokenizer.encode_prompt([{"role": "user", "content": "Solve 12 + 34 step by step."}])
     past = torch.tensor([tokenizer.encode_history([{"role": "user", "content": "Remember x = 7."}])])
     with torch.no_grad():
@@ -80,7 +80,7 @@ def test_static_cortex_runner_matches_full_forward_and_tracks_live_weights(token
     from soma.core.generation import _STATIC_RUNNERS, clear_decode_graphs
     from soma.core.morphogenesis import bud_cell
 
-    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=cells, default_loops=4, branch_loops=2)
+    model = awake_organism(vocab_size=tokenizer.vocab_size, init_cells=cells, default_loops=4)
     prompt = tokenizer.encode_prompt([{"role": "user", "content": "Compute 19 + 27 - 8 step by step."}])
     past = torch.tensor([tokenizer.encode_history([{"role": "user", "content": "My lucky number is 42."}])])
     with torch.no_grad():
@@ -96,6 +96,8 @@ def test_static_cortex_runner_matches_full_forward_and_tracks_live_weights(token
         mem_state=state, think_mode="auto", max_think_tokens=8, fast_rollout=False,
     )
     assert model in _STATIC_RUNNERS and len(_STATIC_RUNNERS[model]) == 1
+    runner = next(iter(_STATIC_RUNNERS[model].values()))
+    assert runner.n_kv_sets == 1  # H-LPT Shared Loop-1 KV: 75% less KV VRAM!
     for f, r in zip(fast1, ref1):
         assert f.gen_ids == r.gen_ids
         assert f.fp_residual == pytest.approx(r.fp_residual, abs=1e-5)
@@ -159,6 +161,27 @@ def test_breadth_does_not_prefer_stock_replies():
     full = branch(22, -0.55, 1.2, 0.008)
     rambling = branch(22, -0.55, 1.2, 0.008, finished=False)
     assert max((curt, full, rambling), key=lambda b: b.score(22.0)) is full
+
+
+def test_niche_capped_diversity_pruning_prevents_homogeneous_beam_collapse():
+    """Reasoning-NCA diversity pruning must cap duplicate prefix buckets and preserve distinct reasoning paths."""
+    def make_branch(ids, logprob):
+        b = _Branch()
+        b.ids = list(ids)
+        for _ in ids:
+            b.record(logprob, 1.0, 0.01)
+        return b
+
+    # 3 near-duplicate high-scoring branches sharing the same niche sig (ids[:4] + ids[-2:]), plus 1 diverse runner-up
+    b1 = make_branch([10, 20, 30, 40, 50, 60, 70], -0.10)
+    b2 = make_branch([10, 20, 30, 40, 51, 60, 70], -0.11)
+    b3 = make_branch([10, 20, 30, 40, 52, 60, 70], -0.12)
+    diverse = make_branch([99, 88, 77, 66, 55, 44, 33], -0.20)
+    branches = [b1, b2, b3, diverse]
+    _niche_capped_prune(branches, max_per_niche=2, keep_min=2)
+    alive = [b for b in branches if not b.pruned]
+    assert len(alive) == 3
+    assert b1 in alive and b2 in alive and diverse in alive and b3.pruned
 
 
 def test_breadth_returns_the_whole_winning_reply(model, tokenizer, prompt):
@@ -262,9 +285,10 @@ def test_interrupting_a_reply_keeps_the_session_usable(model, tokenizer, monkeyp
 
 def test_terminal_commands(model, tokenizer, capsys):
     ui = TerminalChat(_chat(model, tokenizer))
-    for line in ("/loops 5", "/breadth 99", "/think on", "/talk 0", "/ctx Tom is tall.", "/stats", "/help", "/talk 9"):
+    for line in ("/loops 5", "/breadth 99", "/langevin 0.75", "/think on", "/talk 0", "/ctx Tom is tall.", "/stats", "/help", "/talk 9"):
         name, _, arg = line.partition(" ")
         ui.commands[name](arg)
     s = ui.session
     assert (s.settings.loops, s.settings.breadth, s.settings.think_mode, s.settings.forced_cell) == (5, 8, "on", 0)
+    assert s.settings.langevin_temp == pytest.approx(0.75)
     assert s.context == "Tom is tall." and "Usage: /talk" in capsys.readouterr().out

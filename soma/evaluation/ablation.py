@@ -1,4 +1,4 @@
-"""Ablation suite for SOMA v6: LM, cross-window, beyond-window, reasoning (ID/OOD), and Proactive Interference."""
+"""Ablation suite for SOMA v8: Engram, H-LPT Shared KV, InfiLoop, Distributed DAM, Sparsemax Episodic & Workspace."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from ..corpus.loaders import PretrainLoader, pad_rows
 from ..corpus.prepare import PRETRAIN_TRAIN, PRETRAIN_VAL, load_tokenizer
 from ..corpus.tasks import REASONING_CATEGORIES, generate_verifiable_task
 from ..corpus.tokenizer import IGNORE_INDEX, SingleDigitBPETokenizer
-from ..training.common import EVAL_SEED, mean, require_finite, run_batch, sample_train_loops, wsd_multiplier
+from ..training.common import EVAL_SEED, auxiliary_loss, mean, require_finite, run_batch, sample_train_loops, wsd_multiplier
 from ..training.optim import build_optimizer
 from ..utils import LiveProgressBar, RuntimeDevice, autocast_context, set_seed
 from .baseline import TransformerBaseline
@@ -25,25 +25,27 @@ from .baseline import TransformerBaseline
 Model = Union[SOMAOrganism, TransformerBaseline]
 
 VARIANTS: Dict[str, Dict[str, Any]] = {
-    "full": {},                                                      # SOMA v6: d=512 4L 8-Col Monarch All-FoX + Parallel SwiGLU/MH-GDAM + Thalamus 256
-    "dense_256": {                                                   # Matched ~4.61M dense d=256 baseline (ablate Cortical Columns)
-        "d_model": 256, "thalamus_dim": 0, "n_columns": 1, "tract_rank": 0, "ffn_tract_rank": 0,
-        "use_column_mix": False, "n_kv_heads": 2, "core_layers": 3, "core_arch": "hybrid", "ffn_type": "sandwich_mh",
-        "motor_mlp": 384, "core_mlp": 1024, "core_memories": 2816, "niche_memories": 384, "lens_rank": 24,
-    },
-    "no_monarch": {"use_column_mix": False},                         # Ablate 0-param 50/50 Monarch association-fiber column mixing
+    "full": {},                                                      # SOMA v8.1 full: Stochastic Equilibrium + DSM/EqProp + Temporal Latent DAM + Engram + H-LPT + Workspace
+    "deterministic_point": {"use_stochastic_loops": False, "stochastic_kl_weight": 0.0},  # Point fixed-point ablation
+    "sensory_raw_dam": {"ep_write_source": "sensory"},               # Raw Organ-1 embedding DAM write ablation
+    "permutation_dam": {"ep_temporal": False},                       # Bag-of-memories DAM without RoPE/Recency/Chain
+    "no_dsm_eqprop": {"dsm_weight": 0.0, "eqprop_weight": 0.0},      # Pure BPTT without Score Matching / Local EqProp
+    "phantom_1step": {"eq_bptt_mode": "phantom_1step"},              # BPTT-free O(1)-VRAM 1-step Equilibrium mode
+    "no_engram": {"use_engram": False},                              # Ablate DeepSeek Engram static N-gram memory
+    "no_shared_kv": {"use_shared_kv": False},                        # Ablate H-LPT Shared Loop-1 KV cache
+    "no_infiloop": {"use_infiloop": False},                          # Ablate InfiLoop online attention residuals (carry-last)
+    "no_workspace": {"use_workspace": False},                        # Ablate Shared Global Workspace + RIM cells
+    "no_deep_sup": {"deep_sup_weight": 0.0},                         # Ablate multi-depth Deep Supervision
+    "lsr2_episodic": {"ep_mode": "lsr2", "ep_temporal": False},      # Compare Sparsemax vs Epanechnikov LSR2 episodic
+    "swiglu_core": {"ffn_type": "swiglu"},                           # Ablate Kafraj 2026 Distributed Exponential DAM
+    "dist_dam_only": {"ffn_type": "dist_dam"},                       # Standalone Distributed DAM at mid-layer
+    "hybrid_dam": {"ffn_type": "hybrid_dam", "core_memories": 1024}, # Legacy LSE+LSR2 grandmother DAM ablation
+    "no_monarch": {"use_column_mix": False},                         # Ablate 0-param 50/50 Monarch column mixing
     "no_tracts": {"tract_rank": 0, "ffn_tract_rank": 0},             # Ablate white-matter inter-column tracts
-    "hybrid_delta": {"core_arch": "hybrid"},                         # Replace L0/L2 FoX with cortical DeltaNet layers
-    "all_selective": {"core_arch": "all_selective"},                 # v5.2 Selective Attention across all 3 core layers
-    "all_standard": {"core_arch": "all_standard"},                   # Plain RoPE attention across all 3 core layers
-    "swiglu_core": {"ffn_type": "swiglu"},                           # Ablate Parallel MH-GDAM (pure Monarch ColSwiGLU FFNs)
-    "sandwich_mh": {"ffn_type": "sandwich_mh", "core_memories": 7168},  # Standalone MH-GDAM in L1 (without parallel SwiGLU)
-    "sandwich_lse": {"ffn_type": "sandwich", "dam_mode": "lse"},     # Single-head Hetero-DAM LSE in middle layer
-    "lse_only": {"dam_mode": "lse"},                                 # Ablate Epanechnikov LSR2 inside MH-GDAM (pure LSE)
-    "lsr_only": {"dam_mode": "lsr"},                                 # Pure Epanechnikov LSR2 inside MH-GDAM
-    "no_episodic": {"use_episodic": False},                          # Ablate Key-Value Episodic LSR2 bank
+    "hybrid_delta": {"core_arch": "hybrid"},                         # Replace non-mid FoX layers with DeltaNet
+    "all_standard": {"core_arch": "all_standard"},                   # Plain RoPE attention across core layers
+    "no_episodic": {"use_episodic": False},                          # Ablate Episodic KV bank
     "no_memory": {"use_fast_weights": False, "use_episodic": False, "use_slots": False},
-    "no_branch": {"branch_loops": 0},                                # Disable late-loop morphogenetic branching
     "single_loop": {"default_loops": 1, "min_train_loops": 1, "max_train_loops": 1},
 }
 BASELINE = "transformer"
@@ -77,11 +79,7 @@ def _loss(model: Model, batch, loops: Optional[int] = None):
         loss = model(inputs, targets, use_doc_mask=True).final_lm_loss
         return loss, loss
     out = run_batch(model, batch, packed=True, loops=loops)
-    objective = out.lm_loss
-    if model.cfg.eq_loss_weight > 0.0:
-        objective = objective + model.cfg.eq_loss_weight * out.eq_loss
-    if model.cfg.exit_ent_weight > 0.0:
-        objective = objective + model.cfg.exit_ent_weight * out.exit_ent_loss
+    objective = out.lm_loss + auxiliary_loss(model, out)
     return objective, out.final_lm_loss
 
 

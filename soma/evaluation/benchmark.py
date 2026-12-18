@@ -111,6 +111,54 @@ class Benchmark:
                 hits[name].append(float(re.search(rf"\b{re.escape(dialogue.answer.lower())}\b", reply) is not None))
         return {name: round(mean(values), 4) for name, values in hits.items()}
 
+    def temporal_memory(self, num_tasks: int, seed: int = 654) -> Dict[str, float]:
+        """Probe Temporal Asymmetric DAM on (1) State Overwrite (`x=old -> x=new`) and (2) Order Recall (`A->B->C`)."""
+        rng = random.Random(seed)
+        keys = ["alpha", "beta", "gamma", "delta", "omega"]
+        events = ["opened the gate", "lit the lantern", "crossed the bridge", "locked the vault", "sent the signal"]
+        ow_hits: List[float] = []
+        ord_hits: List[float] = []
+        for _ in range(num_tasks):
+            # 1. State Overwrite across separate encoded past turns
+            k_name = rng.choice(keys)
+            v_old = rng.randint(10, 49)
+            v_new = rng.randint(50, 99)
+            t1 = [{"role": "user", "content": f"Remember that {k_name} is currently set to {v_old}."},
+                  {"role": "assistant", "content": f"Got it, {k_name} = {v_old}."}]
+            t2 = [{"role": "user", "content": "Tell me something unrelated about clouds and trees."},
+                  {"role": "assistant", "content": "Clouds drift across the sky over green trees."}]
+            t3 = [{"role": "user", "content": f"Update: {k_name} has now been changed to {v_new}."},
+                  {"role": "assistant", "content": f"Updated, {k_name} is now {v_new}."}]
+            state = None
+            for turn in (t1, t2, t3):
+                ids = torch.tensor([self.tokenizer.encode_history(turn)], device=self.runtime.device)
+                with torch.no_grad(), autocast_context(self.runtime):
+                    state = self.model.encode_memory(ids, state)
+            q_ow = self.tokenizer.encode_prompt([{"role": "user", "content": f"What is {k_name} now?"}])
+            _, text_ow = self._answer(q_ow, mem_state=state)
+            reply_ow = self.tokenizer.strip_think_tags(text_ow)
+            ow_hits.append(float(re.search(rf"\b{v_new}\b", reply_ow) is not None and re.search(rf"\b{v_old}\b", reply_ow) is None))
+
+            # 2. Temporal Order Recall (A -> B -> C, query successor of B)
+            seq = rng.sample(events, 3)
+            state_ord = None
+            for idx, ev in enumerate(seq):
+                turn = [{"role": "user", "content": f"Step {idx + 1}: Mina {ev}."},
+                        {"role": "assistant", "content": f"Noted step {idx + 1}."}]
+                ids = torch.tensor([self.tokenizer.encode_history(turn)], device=self.runtime.device)
+                with torch.no_grad(), autocast_context(self.runtime):
+                    state_ord = self.model.encode_memory(ids, state_ord)
+            q_ord = self.tokenizer.encode_prompt(
+                [{"role": "user", "content": f"What did Mina do right after she {seq[1]}?"}]
+            )
+            _, text_ord = self._answer(q_ord, mem_state=state_ord)
+            reply_ord = self.tokenizer.strip_think_tags(text_ord).lower()
+            ord_hits.append(float(seq[2].lower() in reply_ord))
+        return {
+            "state_overwrite": round(mean(ow_hits), 4),
+            "temporal_order": round(mean(ord_hits), 4),
+        }
+
     @torch.no_grad()
     def self_healing(self, seed: int = 77) -> Dict[str, Any]:
         """Loss on generated tasks when one daughter is removed halfway through the loops."""
@@ -161,7 +209,7 @@ def run_benchmark(
     out_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     bench = Benchmark(model, tokenizer, runtime)
-    print(f"\n=== SOMA v7 benchmark: {model.count_parameters():,} params, K={model.num_cells} ===", flush=True)
+    print(f"\n=== SOMA v8.1 benchmark: {model.count_parameters():,} params, K={model.num_cells} ===", flush=True)
     noise = min(1.0, 1.96 * (0.5 / max(num_tasks, 1)) ** 0.5)  # 95% interval for the difference of two accuracies
     print(f"  {num_tasks} tasks per row: differences below about {noise:.0%} can be chance", flush=True)
 
@@ -181,6 +229,9 @@ def run_benchmark(
     recall = bench.memory_recall(num_tasks)
     print(f"  [memory]      recall={recall['with_memory']:.1%} | control without memory={recall['without_memory']:.1%}", flush=True)
 
+    temporal = bench.temporal_memory(num_tasks)
+    print(f"  [temporal]    overwrite={temporal['state_overwrite']:.1%} | order={temporal['temporal_order']:.1%}", flush=True)
+
     healing = bench.self_healing()
     print(f"  [lesion]      intact={healing['intact_loss']:.4f} mean delta={healing['mean_delta']:+.4f} {healing['lesion_loss']}", flush=True)
 
@@ -194,6 +245,7 @@ def run_benchmark(
         "breadth_scaling": breadth,
         "harder_tasks": harder,
         "memory_recall": recall,
+        "temporal_memory": temporal,
         "self_healing": healing,
         "specialization": table,
     }

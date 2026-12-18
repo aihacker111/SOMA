@@ -1,4 +1,4 @@
-"""Stage 2: the stem cell divides into a small cortex while learning to chat, reason and remember."""
+"""Stage 2 (SOMA v8): Attractor Shaping (FPF + Noise + Replay), Multi-Turn Chat/Think SFT, and Endogenous GNG Mitosis."""
 
 from __future__ import annotations
 
@@ -10,13 +10,14 @@ import torch
 import torch.nn as nn
 
 from ..core import SOMAOrganism
+from ..core.generation import clear_decode_graphs
 from ..corpus.loaders import ChatLoader, read_jsonl
 from ..corpus.prepare import SFT_TRAIN, SFT_VAL
 from ..corpus.tokenizer import SingleDigitBPETokenizer
 from ..utils import LiveProgressBar, RuntimeDevice, autocast_context
 from .common import (
-    EVAL_SEED, RunRecorder, make_scaler, mean, require_finite, resolve_steps, run_batch, sample_train_loops,
-    wsd_multiplier,
+    EVAL_SEED, RunRecorder, auxiliary_loss, make_scaler, mean, require_finite, resolve_steps, run_batch,
+    sample_train_loops, wsd_multiplier,
 )
 from .evolution import CorticalEvolutionEngine
 from .optim import build_optimizer, forget_cell, rebuild_after_mitosis
@@ -27,9 +28,16 @@ _SELECTION_BATCH = 12
 
 
 def _mitosis_steps(births: int, total_steps: int) -> List[int]:
-    """Spread births over the first 35% of training, so every cell has time to mature."""
-    stride = max(births, int(0.35 * total_steps)) / max(births, 1)
-    return [max(1, round((i + 0.5) * stride)) for i in range(births)]
+    """Spread endogenous GNG births across 20%..65% of Stage 2 so the embryo stabilizes before differentiating."""
+    if births <= 0:
+        return []
+    if total_steps <= births + 1:
+        return list(range(1, births + 1))
+    lo = max(1, round(0.20 * total_steps))
+    hi = min(total_steps - 1, max(lo + births - 1, round(0.65 * total_steps)))
+    if births == 1:
+        return [lo]
+    return [max(1, round(lo + i * (hi - lo) / (births - 1))) for i in range(births)]
 
 
 @torch.no_grad()
@@ -66,25 +74,31 @@ def run_evolution(
     epochs: float = 0.0,
     batch_size: int = 16,
     grad_accum: int = 2,
-    lr: float = 6.0e-4,
+    lr: float = 5.0e-4,
     mother_lr_scale: float = 0.65,
     shell_lr_scale: float = 0.75,
+    engram_lr_scale: float = 1.0,
     memory_lr_scale: float = 0.85,
+    growth_lr_scale: float = 2.0,
     carry_prob: float = 0.30,
     task_mix: float = 0.15,
     recall_mix: float = 0.30,
+    fpf_prob: float = 0.25,
+    fpf_free_loops: int = 2,
+    fpf_noise_std: float = 0.05,
+    diff_weight: float = 0.08,
     target_cells: int = 4,
     tournament_candidates: int = 4,
     es_every: int = 400,
     es_pop: int = 6,
     es_sigma: float = 0.04,
-    apoptosis_every: int = 1000,
-    replay_every: int = 6,
-    eval_every: int = 500,
-    save_every: int = 1000,
+    apoptosis_every: int = 800,
+    replay_every: int = 5,
+    eval_every: int = 400,
+    save_every: int = 400,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Chat fine-tuning with growth."""
+    """Stage 2: Multi-turn chat/reasoning SFT + Fixed-Point Forcing + NCA Replay + Endogenous GNG Mitosis."""
     rng = random.Random(seed)
     model.to(runtime.device)
     pad_id = tokenizer.PAD_ID
@@ -103,17 +117,24 @@ def run_evolution(
     optim_args: Dict[str, Any] = dict(
         weight_decay=0.02,
         muon_scale=0.5,
-        family_scales={"mother": mother_lr_scale, "shell": shell_lr_scale, "memory": memory_lr_scale},
+        family_scales={
+            "mother": mother_lr_scale,
+            "shell": shell_lr_scale,
+            "engram": engram_lr_scale,
+            "memory": memory_lr_scale,
+            "growth": growth_lr_scale,
+        },
     )
     optimizer = build_optimizer(model, lr=lr, **optim_args)
     scaler = make_scaler(runtime)
     engine = CorticalEvolutionEngine(runtime, seed)
     replay = CorticalReplayPool()
     print(
-        f"\n[SOMA v7 | Stage 2 Evolve] {runtime.description} | cells {model.num_cells} -> {goal} | "
-        f"params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
-        f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} chats "
-        f"({len(train.multi):,} multi-turn) | bs={batch_size}x{grad_accum} carry={carry_prob:.0%}",
+        f"\n[SOMA v8 | Stage 2 Attractor + GNG Mitosis] {runtime.description} | cells {model.num_cells} -> {goal} "
+        f"(GNG births@{births}) | params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
+        f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} chats | "
+        f"bs={batch_size}x{grad_accum} carry={carry_prob:.0%} fpf={fpf_prob:.0%}(free={fpf_free_loops}) "
+        f"replay=1/{max(1, replay_every)}",
         flush=True,
     )
     bar = LiveProgressBar("EVOLVE", total=steps)
@@ -132,6 +153,8 @@ def run_evolution(
         optimizer.zero_grad(set_to_none=True)
 
         lm_values = []
+        last_out = None
+        last_batch = None
         for micro in range(grad_accum):
             replayed = None
             if micro == 0 and replay_every > 0 and step % replay_every == 0:
@@ -141,22 +164,26 @@ def run_evolution(
             else:
                 batch = train.next_batch(batch_size, runtime.device, rng, with_context=rng.random() < carry_prob)
             store = micro == 0 and replayed is None and batch.context is None
+            use_fpf = replayed is None and fpf_prob > 0.0 and fpf_free_loops > 0 and rng.random() < fpf_prob
             with autocast_context(runtime):
                 out = run_batch(
-                    model, batch, loops=sample_train_loops(model, rng), return_streams=store,
+                    model, batch,
+                    loops=sample_train_loops(model, rng),
+                    return_streams=store,
                     init_streams=None if replayed is None else replayed.streams,
+                    fpf_free_loops=fpf_free_loops if use_fpf else 0,
+                    fpf_noise_std=fpf_noise_std if use_fpf else 0.0,
                 )
-                loss = out.lm_loss + 0.12 * out.diff_loss
-                if model.cfg.eq_loss_weight > 0.0:
-                    loss = loss + model.cfg.eq_loss_weight * out.eq_loss
-                if model.cfg.exit_ent_weight > 0.0:
-                    loss = loss + model.cfg.exit_ent_weight * out.exit_ent_loss
+                loss = out.lm_loss + diff_weight * out.diff_loss + auxiliary_loss(model, out)
             scaler.scale(loss / grad_accum).backward()
+            model.observe_gng(out.alive_weights, out.per_token_ce, batch.inputs, pad_id)
             if replayed is None:
                 train.observe_batch_output(batch, out.logits)
             lm_values.append(out.final_lm_loss.detach())
-            if store:
+            last_out, last_batch = out, batch
+            if store and out.streams_out is not None:
                 replay.push(batch, out.streams_out)
+
         train_lm = float(torch.stack(lm_values).mean().item())
         require_finite(train_lm, step)
         scaler.unscale_(optimizer)
@@ -164,50 +191,53 @@ def run_evolution(
         scaler.step(optimizer)
         scaler.update()
 
-        if model.num_cells > 1:
-            in_apoptosis_window = apoptosis_every > 0 and 0.45 * steps < step <= 0.80 * steps
-            # Avoid artificially propping up starving daughters during the Darwinian selection window
+        if model.num_cells > 1 and last_out is not None and last_batch is not None and last_out.alive_weights is not None:
+            in_apoptosis_window = apoptosis_every > 0 and 0.45 * steps < step <= 0.85 * steps
             if not in_apoptosis_window:
-                model.update_alive_bias_balance(out.alive_weights, batch.inputs, pad_id)
-            engine.metabolize(model, model.alive_shares(out.alive_weights, batch.inputs, pad_id))
+                model.update_alive_bias_balance(last_out.alive_weights, last_batch.inputs, pad_id)
+            engine.metabolize(model, model.alive_shares(last_out.alive_weights, last_batch.inputs, pad_id))
             if in_apoptosis_window and step % apoptosis_every == 0:
                 report = engine.apoptosis(model)
-                if report is not None:
+                if report is not None and report.cell is not None:
                     forget_cell(optimizer, model, report.cell)
+                    clear_decode_graphs(model)
                     recorder.say(f">>> [APOPTOSIS] {report.details}")
 
         while births and step >= births[0]:
             births.pop(0)
             report, remap = engine.tournament_mitosis(model, selection_batch(step), tournament_candidates)
             rebuild_after_mitosis(optimizer, model, remap, lr=step_lr, **optim_args)
+            clear_decode_graphs(model)
             recorder.save_last(step, num_cells=model.num_cells)
             recorder.say(
-                f">>> [MITOSIS {model.num_cells}/{goal}] {report.details} | "
+                f">>> [GNG MITOSIS {model.num_cells}/{goal}] {report.details} | "
                 f"fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
             )
 
         if es_every > 0 and step % es_every == 0 and model.num_cells > 1:
             report = engine.evolve_genome(model, selection_batch(step), es_pop, es_sigma)
-            commits += report.committed
+            commits += int(report.committed)
             recorder.say(
-                f">>> [GENOME] {report.details} | fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
+                f">>> [SGES GENOME] {report.details} | fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
             )
 
         if step == 1 or step == steps or step % max(1, eval_every) == 0:
             scores = evaluate_chat(model, val, runtime, min(batch_size, 16))
             shares = [round(v, 3) for v in model.cell_alive_ema.tolist()]
+            gng_err = [round(v, 3) for v in model.gng_error.tolist()]
             recorder.log(
                 {
                     "step": step, "epoch": step / steps_per_epoch, "num_cells": model.num_cells,
                     "train_lm": train_lm, **scores, "alive_shares": shares,
+                    "gng_error": gng_err,
                     "atp": [round(v, 2) for v in model.cell_atp.tolist()], "genome_commits": commits,
                     "domain_weights": train.domain_weights,
                 }
             )
             recorder.say(
                 f"step {step:5d}/{steps} | K={model.num_cells} | lm={train_lm:.4f} | val={scores['val_lm']:.4f} "
-                f"(mid={scores['val_mid_lm']:.4f}) | memory val={scores['val_lm_memory']:.4f} | "
-                f"fp={scores['fp_residual']:.4f} | I(X;C)={scores['mi_xc']:.3f} | alive={shares}"
+                f"(mid={scores['val_mid_lm']:.4f}) | mem_val={scores['val_lm_memory']:.4f} | "
+                f"fp={scores['fp_residual']:.4f} | I(X;C)={scores['mi_xc']:.3f} | alive={shares} | err={gng_err}"
             )
             if model.num_cells == goal:
                 recorder.save_if_best(

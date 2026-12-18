@@ -344,17 +344,17 @@ def prepare_all_datasets(
     allow_missing: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Download, filter and pack everything SOMA v6 Stage 1 (+imprinting) and Stage 2 (`evolve-rl`) need."""
+    """Download, filter and pack everything SOMA v8 Stage 1 (pretrain), Stage 2 (evolve), and Stage 3 (evolve-rl) need."""
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
 
     # Open everything first: a missing source should be known before hours of packing
-    print("[SOMA v7] Pretraining sources", flush=True)
+    print("[SOMA v8] Pretraining sources", flush=True)
     pretrain_streams = open_sources(PRETRAIN_SOURCES, allow_missing)
     chat_streams: List[SourceStream] = []
     if max_sft_convs > 0:
-        print("[SOMA v7] Reasoning chat, QA & math sources", flush=True)
+        print("[SOMA v8] Reasoning chat, QA & math sources", flush=True)
         chat_streams = open_sources(CHAT_SOURCES, allow_missing)
 
     tokenizer = _train_tokenizer(data_dir / TOKENIZER, vocab_size, pretrain_streams, rng)
@@ -388,7 +388,7 @@ def refresh_chat_dataset(
     data_dir = Path(data_dir)
     tokenizer = load_tokenizer(data_dir)
     rng = random.Random(seed)
-    print("[SOMA v7 | --chat-only] Refreshing reasoning chat, QA & math sources", flush=True)
+    print("[SOMA v8 | --chat-only] Refreshing reasoning chat, QA & math sources", flush=True)
     chat_streams = open_sources(CHAT_SOURCES, allow_missing)
     chat_meta = _collect_chat(data_dir, tokenizer, chat_streams, max_sft_convs, max_seq_len, rng)
 

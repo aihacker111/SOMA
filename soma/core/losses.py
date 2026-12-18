@@ -1,4 +1,8 @@
-"""Auxiliary objectives. Every statistic is averaged over real tokens only, never over padding."""
+"""Auxiliary objectives for SOMA v8.1: Deep Supervision, RIM Load Balance, DAM Sparsity, DSM, Langevin KL & Contraction.
+
+Every statistic is averaged over real tokens only (`tok_valid > 0.5`), never over padding.
+Hand-coded domain/niche losses from v7 are removed in favor of purely endogenous specialization.
+"""
 
 from __future__ import annotations
 
@@ -19,7 +23,7 @@ def token_cross_entropy(logits: torch.Tensor, targets: torch.Tensor) -> torch.Te
 def contraction_loss(
     last_residual: torch.Tensor, mid_residual: Optional[torch.Tensor], tok_valid: torch.Tensor
 ) -> torch.Tensor:
-    """Pull the recurrence towards a fixed point. Residuals are `(B, K, T)`."""
+    """Pull the recurrence towards a fixed point. Residuals are `(B, 1, T)` or `(B, K, T)`."""
     valid = tok_valid.unsqueeze(1)
     denom = (valid.sum() * last_residual.shape[1]).clamp(min=1.0)
     loss = (last_residual.pow(2) * valid).sum() / denom
@@ -37,19 +41,60 @@ def exit_entropy_loss(exit_probs: List[torch.Tensor], tok_valid: torch.Tensor) -
     return (0.55 * math.log(len(exit_probs)) - entropy).clamp(min=0.0)
 
 
-def differentiation_loss(
-    alive_weights: torch.Tensor, y_cells: torch.Tensor, tok_valid: torch.Tensor
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Encourage cells to share the work while specializing. Returns `(loss, I(X; C))`.
+def dam_sparsity_loss(firing_rate: Optional[torch.Tensor], target_rate: float = 0.20) -> torch.Tensor:
+    """Encourage Kafraj 2026 Distributed Exponential DAM to stay in the ~20% sparse compositional regime."""
+    if firing_rate is None:
+        return torch.tensor(0.0)
+    return (firing_rate.float() - float(target_rate)).pow(2)
 
-    0.5 * homeostatic log-barrier + 0.3 * context-cell mutual information + 0.2 * Notch-Delta repulsion.
+
+def denoising_score_loss(
+    z_denoised: torch.Tensor, z_target: torch.Tensor, tok_valid: torch.Tensor
+) -> torch.Tensor:
+    """Denoising Score Matching (Vincent 2011 / Diffusion Curriculum 2026) on settled latent attractor `z_target`.
+
+    Trains the 1-step score/drift from perturbed `z_tilde = norm(z* + sigma*eps)` to pull cleanly back to `z*`
+    without BPTT across loops. Strictly masked over valid tokens (`tok_valid > 0.5`).
+    """
+    err = (z_denoised.float() - z_target.detach().float()).pow(2).mean(dim=-1)  # (B, 1, T) or (B, T)
+    valid = tok_valid.unsqueeze(1) if err.ndim == 3 else tok_valid
+    return (err * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def stochastic_kl_loss(
+    sigma: torch.Tensor, max_sigma: float, tok_valid: torch.Tensor
+) -> torch.Tensor:
+    """Gaussian variance KL regularizer for the Langevin stationary transition `sigma_theta(z)`.
+
+    Encourages confident tokens to collapse toward a sharp point (`sigma -> 0`) while letting ambiguous /
+    multi-modal states retain stochasticity (`sigma > 0`) when supported by LM / DSM reward.
+    """
+    scale = max(float(max_sigma), 1e-4)
+    norm_var = (sigma.float() / scale).pow(2).mean(dim=-1)  # (B, 1, T) or (B, T)
+    valid = tok_valid.unsqueeze(1) if norm_var.ndim == 3 else tok_valid
+    return (norm_var * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def differentiation_loss(
+    alive_weights: torch.Tensor,
+    cell_keys: Optional[torch.Tensor],
+    tok_valid: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Endogenous RIM specialization & load-balance objective. Returns `(loss, I(X; C))`.
+
+    0.50 * homeostatic log-barrier + 0.30 * context-cell mutual information + 0.20 * prototype key repulsion.
+    Encourages born cells to share workload and carve distinct regions of the workspace without hand-coded roles.
     """
     k_cells = alive_weights.shape[1]
     if k_cells < 2:
         zero = tok_valid.new_zeros(())
         return zero, zero
 
-    w = alive_weights.float()
+    # Renormalize active cell weights excluding null-slot abstention for clean cell-vs-cell MI
+    w_raw = alive_weights.float()
+    w_sum = w_raw.sum(dim=1, keepdim=True)
+    w = torch.where(w_sum > 1e-5, w_raw / w_sum.clamp(min=1e-5), torch.full_like(w_raw, 1.0 / k_cells))
+
     n_tok = tok_valid.sum().clamp(min=1.0)
     mean_w = ((w * tok_valid.unsqueeze(1)).sum(dim=(0, 2)) / n_tok).clamp(min=1e-6)
     log_barrier = (-torch.log((k_cells * mean_w).clamp(min=1e-4)).mean()).clamp(min=0.0)
@@ -60,113 +105,20 @@ def differentiation_loss(
     mutual_info = (marginal - conditional).clamp(min=0.0)
     mi_loss = (0.55 * math.log(k_cells) - mutual_info).clamp(min=0.0)
 
-    weight = tok_valid[:, None, :, None]
-    profile = (y_cells.float() * weight).sum(dim=2) / tok_valid.sum(dim=1).clamp(min=1.0)[:, None, None]
-    profile = F.normalize(profile, dim=-1)
-    cosine = profile @ profile.transpose(1, 2)
-    off_diag = ~torch.eye(k_cells, dtype=torch.bool, device=w.device)
-    notch = F.relu(cosine - 0.80).pow(2)[:, off_diag].mean()
+    repulsion = tok_valid.new_zeros(())
+    if cell_keys is not None:
+        if cell_keys.ndim == 2 and cell_keys.shape[0] == k_cells:
+            norm_k = F.normalize(cell_keys.float(), dim=-1)
+            cos = norm_k @ norm_k.t()
+            off_diag = ~torch.eye(k_cells, dtype=torch.bool, device=cos.device)
+            repulsion = F.relu(cos[off_diag] - 0.50).pow(2).mean()
+        elif cell_keys.ndim == 4 and cell_keys.shape[1] == k_cells:
+            # Backward-compatible profile repulsion for `(B, K, T, D)` cell states
+            weight = tok_valid[:, None, :, None]
+            profile = (cell_keys.float() * weight).sum(dim=2) / tok_valid.sum(dim=1).clamp(min=1.0)[:, None, None]
+            profile = F.normalize(profile, dim=-1)
+            cos = profile @ profile.transpose(1, 2)
+            off_diag = ~torch.eye(k_cells, dtype=torch.bool, device=w.device)
+            repulsion = F.relu(cos - 0.80).pow(2)[:, off_diag].mean()
 
-    return 0.50 * log_barrier + 0.30 * mi_loss + 0.20 * notch, mutual_info.detach()
-
-
-def math_think_niche_mask(
-    input_ids: torch.Tensor, target_niche: torch.Tensor, end_think_id: int
-) -> torch.Tensor:
-    """For math-niche tokens (`target_niche == 1`) with `</THINK>`, focus niche pull on prompt + `<THINK>`
-    so `C1` drives calculation while tokens strictly after `</THINK>` remain free for `C0`/`C1` phrasing.
-    Supports both 1D `(B,)` sample niches and 2D `(B, T)` per-turn token niches."""
-    after_close = (input_ids == end_think_id).cumsum(dim=1) > 0
-    strictly_after = torch.zeros_like(after_close)
-    strictly_after[:, 1:] = after_close[:, :-1]
-    niche = target_niche.to(device=input_ids.device)
-    is_math = (niche == 1) if niche.ndim == 2 else (niche == 1).unsqueeze(1)
-    return (~(is_math & strictly_after)).float()
-
-
-def morphogen_niche_loss(
-    alive_weights: torch.Tensor,
-    target_niche: torch.Tensor,
-    tok_valid: torch.Tensor,
-    niche_strength: float = 0.65,
-    token_mask: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Soft developmental niche attraction KL(q || p) on cortical consensus weights `(B, K, T)`.
-
-    Supports both:
-      - 1D `target_niche: (B,)` — pulls each active sample's mean routing distribution toward its niche cell.
-      - 2D `target_niche: (B, T)` — per-turn token-level niche routing so a single multi-turn conversation can
-        switch cleanly between `C0` (chat), `C1` (math), `C2` (logic), and `C3` (memory) from turn to turn!
-    Normalizes by total batch size `B` so micro-batching stays bit-exact even when some niches are unborn.
-    """
-    bsz, k_cells, seq_len = alive_weights.shape
-    if bsz == 0 or k_cells < 2 or target_niche.numel() == 0:
-        return tok_valid.new_zeros(())
-
-    niche = target_niche.to(device=alive_weights.device, dtype=torch.long)
-    mask = (
-        tok_valid.float()
-        if token_mask is None
-        else (tok_valid.float() * token_mask.to(device=tok_valid.device, dtype=torch.float32))
-    )
-    s = max(1.0 / k_cells, min(0.95, float(niche_strength)))
-    off = (1.0 - s) / float(k_cells - 1)
-
-    if niche.ndim == 2:
-        if niche.shape != (bsz, seq_len):
-            raise ValueError(f"2D target_niche shape {tuple(niche.shape)} does not match {(bsz, seq_len)}.")
-        valid_tok = (niche >= 0) & (niche < k_cells) & (mask > 0.5)
-        if not bool(valid_tok.any()):
-            return tok_valid.new_zeros(())
-        w = alive_weights.float().clamp(min=1e-6)  # (B, K, T)
-        safe_idx = niche.clamp(min=0, max=k_cells - 1).unsqueeze(1)  # (B, 1, T)
-        q = torch.full_like(w, off)
-        q.scatter_(1, safe_idx, s)
-        kl_bt = (q * (q.clamp(min=1e-6).log() - w.log())).sum(dim=1)  # (B, T)
-        tok_m = valid_tok.float()
-        row_cnt = tok_m.sum(dim=-1)
-        row_kl = torch.where(row_cnt > 0.5, (kl_bt * tok_m).sum(dim=-1) / row_cnt.clamp(min=1.0), torch.zeros_like(row_cnt))
-        return row_kl.sum() / float(bsz)
-
-    row_tok = mask.sum(dim=-1)
-    active = (niche >= 0) & (niche < k_cells) & (row_tok > 0.5)
-    if not bool(active.any()):
-        return tok_valid.new_zeros(())
-
-    w = alive_weights.float()[active]
-    m = mask[active]
-    p = ((w * m.unsqueeze(1)).sum(dim=-1) / m.sum(dim=-1, keepdim=True).clamp(min=1.0)).clamp(min=1e-6)
-
-    q = torch.full_like(p, off)
-    q.scatter_(1, niche[active].unsqueeze(1), s)
-
-    kl = (q * (q.clamp(min=1e-6).log() - p.log())).sum(dim=-1)
-    return kl.sum() / float(bsz)
-
-
-def column_partition_loss(
-    cell_col_delta: torch.Tensor,
-    max_cells: int,
-    active_boost: float = 0.85,
-    suppress_val: float = -0.75,
-) -> torch.Tensor:
-    """Soft, zero-lobotomy epigenetic column ownership prior on `cell_col_delta: (K, L, G)`.
-
-    Splits the `G` cortical columns into:
-      - `n_shared = max(0, G - max_cells)` shared trunk columns (`target = 0.0`, always active at gate 1.0),
-      - `min(max_cells, G)` specialist columns where born cell `c` amplifies its home column `n_shared + c`
-        (`tanh(delta) -> +active_boost`, gate ~1.55) and gently attenuates other born cells' specialist
-        columns (`tanh(delta) -> suppress_val`, gate ~0.51 — ~3x gradient isolation while preserving >50%
-        of pretrained features at K=3..4 so language fluency never collapses).
-    """
-    k_cells, _, g_cols = cell_col_delta.shape
-    if k_cells < 2 or g_cols < 2:
-        return cell_col_delta.new_zeros(())
-    n_shared = max(0, g_cols - max_cells)
-    target = torch.zeros((k_cells, g_cols), device=cell_col_delta.device, dtype=torch.float32)
-    n_born_spec = min(k_cells, g_cols - n_shared)
-    for c in range(n_born_spec):
-        for j in range(n_born_spec):
-            target[c, n_shared + j] = active_boost if j == c else suppress_val
-    pred = torch.tanh(cell_col_delta.float())
-    return F.mse_loss(pred, target.unsqueeze(1).expand_as(pred))
+    return 0.50 * log_barrier + 0.30 * mi_loss + 0.20 * repulsion, mutual_info.detach()

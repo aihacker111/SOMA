@@ -1,0 +1,161 @@
+# SOMA v8 (Host-Offloaded Engram Preset): Active Reasoning Core <= 5M + Large Static 16,381-bucket Engram (~2.1M).
+# Follows DeepSeek Engram (Jul 2026): deterministic N-gram IDs allow async host-DRAM prefetch (<3% overhead) while
+# keeping the entire active recurrent reasoning cortex strictly under 5,000,000 parameters!
+model:
+  vocab_size: 3072
+  d_model: 512
+  thalamus_dim: 256
+  n_columns: 8
+  tract_rank: 20
+  ffn_tract_rank: 40
+  use_column_mix: true
+  n_heads: 8
+  n_kv_heads: 2
+  motor_mlp: 1024
+
+  # Offloaded Static Engram Table (4 heads x 16,381 prime buckets x 32d = 2,096,768 static lookup weights)
+  use_engram: true
+  engram_table_size: 16381
+  engram_heads: 4
+  engram_dim_per_head: 32
+  engram_dropout: 0.15
+  engram_counts_toward_cap: false
+
+  mem_heads: 8
+  mem_chunk_size: 64
+  mem_min_halflife: 8.0
+  mem_max_halflife: 1024.0
+  ep_chunk_size: 16
+  ep_capacity: 256
+  ep_mode: sparsemax
+  ep_temporal: true
+  ep_heads: 4
+  ep_write_source: post_cortex
+  ep_encode_loops: 2
+  use_fast_weights: true
+  use_mem_conv: true
+  use_episodic: true
+  use_slots: false
+
+  # Full 2048-wide Monarch SwiGLU inside active 5M reasoning core since Engram table is host-offloaded
+  core_layers: 4
+  core_arch: all_fox
+  core_mlp: 2048
+  core_memories: 256
+  ffn_type: parallel_dist_dam
+  dam_target_sparsity: 0.20
+  dam_sparsity_weight: 0.01
+  use_shared_kv: true
+  use_infiloop: true
+  fprm_res_scale: 0.70
+
+  use_workspace: true
+  ws_slots: 4
+  ws_dim: 64
+  rim_top_k: 2
+  cell_rank: 12
+  max_cells: 6
+  init_cells: 1
+  gng_max_age: 50
+
+  max_seq_len: 1024
+  rope_base: 50000.0
+  default_loops: 4
+  min_train_loops: 2
+  max_train_loops: 6
+  max_step_emb: 16
+  bptt_loops: 6
+  eq_bptt_mode: full
+  use_stochastic_loops: true
+  langevin_rank: 8
+  langevin_max_sigma: 0.08
+  langevin_eval_temp: 0.0
+  stochastic_kl_weight: 0.01
+  dsm_weight: 0.05
+  dsm_noise_std: 0.15
+  eqprop_weight: 0.05
+  eqprop_beta: 0.15
+  eqprop_steps: 2
+  use_step_emb: false
+  async_fire_prob: 1.0
+  knockout_prob: 0.20
+  eq_noise_std: 0.0
+  deep_sup_weight: 0.30
+  early_exit_tol: 0.0
+  entropy_exit_tol: 0.0
+  halt_residual_beta: 0.50
+  ouro_weight: 0.0
+  eq_loss_weight: 0.0
+  exit_ent_weight: 0.0
+  grad_checkpoint: true
+  param_cap: 5000000
+
+pretrain:
+  epochs: 2.0
+  batch_size: 32
+  grad_accum: 4
+  seq_len: 1024
+  lr: 2.0e-3
+  engram_lr_scale: 1.5
+  warmup_steps: 400
+  carry_prob: 0.30
+  imprint_steps: 0
+  eval_every: 500
+  save_every: 2000
+
+evolve:
+  epochs: 2.0
+  batch_size: 16
+  grad_accum: 2
+  lr: 5.0e-4
+  mother_lr_scale: 0.65
+  shell_lr_scale: 0.75
+  engram_lr_scale: 1.0
+  memory_lr_scale: 0.85
+  growth_lr_scale: 2.0
+  carry_prob: 0.30
+  task_mix: 0.15
+  recall_mix: 0.30
+  fpf_prob: 0.25
+  fpf_free_loops: 2
+  fpf_noise_std: 0.05
+  diff_weight: 0.08
+  target_cells: 4
+  tournament_candidates: 4
+  es_every: 400
+  es_pop: 6
+  es_sigma: 0.04
+  apoptosis_every: 800
+  replay_every: 5
+  eval_every: 400
+  save_every: 400
+
+evolve_rl:
+  rl_method: sges
+  steps: 600
+  sges_pairs: 8
+  sges_sigma: 0.02
+  sges_lr: 0.04
+  sges_math_tasks: 4
+  sges_recall_tasks: 2
+  kl_beta: 0.08
+  dpo_beta: 2.0
+  dpo_batch_size: 4
+  sft_batch_size: 4
+  target_cells: 6
+  tournament_candidates: 4
+  apoptosis_every: 200
+  loops: 4
+  rollout_tokens: 192
+  eval_every: 50
+  save_every: 100
+
+align_rl:
+  grpo_steps: 400
+  grpo_group: 4
+  grpo_lr: 4.0e-5
+  grpo_kl_beta: 0.10
+  dpo_epochs: 1.0
+  dpo_batch_size: 16
+  dpo_lr: 3.0e-5
+  dpo_beta: 0.12

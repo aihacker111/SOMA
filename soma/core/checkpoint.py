@@ -11,7 +11,7 @@ import torch
 from .config import SOMAConfig
 from .organism import SOMAOrganism
 
-FORMAT = "soma_v7"
+FORMAT = "soma_v8"
 CHECKPOINT_NAME = "organism.pt"
 
 
@@ -47,8 +47,9 @@ def load_checkpoint(run_dir: Path, device: torch.device = torch.device("cpu")) -
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if payload.get("format") != FORMAT:
         raise ValueError(
-            f"{path} is a '{payload.get('format')}' checkpoint. SOMA v7 has a self-partitioning column architecture, "
-            "so earlier checkpoints cannot be converted: train Stage 1 again."
+            f"{path} is a '{payload.get('format')}' checkpoint. SOMA v8 introduces Engram, H-LPT Shared KV, "
+            "InfiLoop, Distributed DAM, and RIM/Global Workspace, so earlier checkpoints cannot be converted: "
+            "train Stage 1 again."
         )
     cfg = replace(SOMAConfig.from_dict(payload["config"]), init_cells=payload["num_cells"])
     model = SOMAOrganism(cfg)

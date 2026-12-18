@@ -1,4 +1,4 @@
-"""Stage 3: verifiable reinforcement learning (GRPO) followed by preference tuning (DPO)."""
+"""Stage 3 (Optional Classic Alignment): Verifiable GRPO followed by Preference DPO."""
 
 from __future__ import annotations
 
@@ -31,13 +31,22 @@ _ROLLOUT_TOKENS = 96
 def deterministic_cortex(model: SOMAOrganism) -> Iterator[None]:
     """Switch off all stochastic regularization and dynamic exits, so that policy == reference at step 0."""
     saved = model.cfg
+    saved_eng_drop = None if model.engram is None else model.engram.dropout
+    saved_det = getattr(model, "_deterministic_mode", False)
     model.cfg = replace(
-        saved, eq_noise_std=0.0, async_fire_prob=1.0, knockout_prob=0.0, early_exit_tol=0.0, entropy_exit_tol=0.0
+        saved, eq_noise_std=0.0, async_fire_prob=1.0, knockout_prob=0.0, early_exit_tol=0.0, entropy_exit_tol=0.0,
+        engram_dropout=0.0,
     )
+    model._deterministic_mode = True
+    if model.engram is not None:
+        model.engram.dropout = 0.0
     try:
         yield
     finally:
         model.cfg = saved
+        model._deterministic_mode = saved_det
+        if model.engram is not None and saved_eng_drop is not None:
+            model.engram.dropout = saved_eng_drop
 
 
 class _Aligner:
@@ -69,7 +78,6 @@ class _Aligner:
 
 
 def _rollout(aligner: _Aligner, task: VerifiableTask, group: int) -> Optional[Tuple[List[int], List[List[int]], List[float], int]]:
-    """Sample a group of replies in one batched pass. Returns `(prompt, sequences, rewards, passed)`, or None."""
     tok, model = aligner.tokenizer, aligner.model
     prompt = tok.encode_prompt(task.messages, task.context)
     if len(prompt) + _ROLLOUT_TOKENS > model.cfg.max_seq_len:
@@ -78,14 +86,13 @@ def _rollout(aligner: _Aligner, task: VerifiableTask, group: int) -> Optional[Tu
     with autocast_context(aligner.runtime):
         gens = generate_batch(
             model, prompt, temperatures=temps, max_new_tokens=_ROLLOUT_TOKENS, loops=aligner.loops,
-            top_p=0.92, max_think_tokens=_ROLLOUT_TOKENS,  # only tokens the policy chose itself may be scored
+            top_p=0.92, max_think_tokens=_ROLLOUT_TOKENS,
         )
     sequences, rewards, passed = [], [], 0
     for gen in gens:
         correct, score = verify_reasoning_answer(tok.decode(gen.gen_ids, skip_special=False), task)
         passed += correct
         rewards.append(score + (0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10) if correct else 0.0))
-        # A reply cut by the length limit did not choose to stop, so it earns no credit for an <END>
         sequences.append([*prompt, *gen.gen_ids, *([tok.END_ID] if gen.ended_naturally else [])])
     return prompt, sequences, rewards, passed
 
@@ -96,7 +103,7 @@ def _run_grpo(
     model, device = aligner.model, aligner.runtime.device
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     bar = LiveProgressBar("GRPO", total=steps)
-    print(f"\n[SOMA v7 | Stage 3A GRPO] {steps} steps | group={group} | gsm8k={len(tasks):,}", flush=True)
+    print(f"\n[SOMA v8 | Stage 3A GRPO] {steps} steps | group={group} | gsm8k={len(tasks):,}", flush=True)
     passed = rolled = 0
     kls: List[float] = []
     for step in range(1, steps + 1):
@@ -109,7 +116,7 @@ def _run_grpo(
                 tasks.observe(domain, correct / group)
             passed += correct
             rolled += group
-            if 0 < correct < group:  # a group that all pass or all fail teaches nothing
+            if 0 < correct < group:
                 reward = torch.tensor(rewards, device=device)
                 advantage = ((reward - reward.mean()) / (reward.std(unbiased=False) + 1e-4)).clamp(-2.5, 2.5)
                 ids = pad_rows(sequences, aligner.tokenizer.PAD_ID, device)
@@ -136,7 +143,7 @@ def _run_dpo(
     model = aligner.model
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     bar = LiveProgressBar("DPO", total=steps)
-    print(f"\n[SOMA v7 | Stage 3B DPO] {steps} steps | {len(pairs):,} pairs | beta={beta}", flush=True)
+    print(f"\n[SOMA v8 | Stage 3B DPO] {steps} steps | {len(pairs):,} pairs | beta={beta}", flush=True)
     losses, accuracies = [], []
     for step in range(1, steps + 1):
         batch = pairs.next_batch(batch_size, aligner.runtime.device, rng)
@@ -148,7 +155,6 @@ def _run_dpo(
             chosen = aligner.score(model, batch.chosen, batch.prompt_lens)
             rejected = aligner.score(model, batch.rejected, batch.prompt_lens)
             margin = beta * ((chosen.sum_logprob - ref_c) - (rejected.sum_logprob - ref_r))
-            # The likelihood term keeps the preferred replies fluent while the margin grows
             loss = -F.logsigmoid(margin).mean() - 0.10 * chosen.mean_logprob.mean()
         aligner.update(optimizer, loss)
         losses.append(loss.item())
@@ -185,7 +191,7 @@ def run_align_rl(
         if grpo_steps > 0:
             tasks = ReasoningTaskPool(data_dir / GSM8K_TASKS)
             results.update(_run_grpo(aligner, tasks, grpo_steps, max(2, grpo_group), grpo_lr, grpo_kl_beta, rng))
-            aligner.refresh_reference()  # DPO starts from, and is anchored to, the policy GRPO produced
+            aligner.refresh_reference()
         if dpo_steps > 0 or dpo_epochs > 0.0:
             pairs = PreferenceLoader(data_dir / DPO_PAIRS, tokenizer, model.cfg.max_seq_len)
             if not len(pairs):

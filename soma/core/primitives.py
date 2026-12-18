@@ -1,4 +1,4 @@
-"""Shared tensor primitives: RMSNorm, CorticalColumnLinear, RoPE, masks, causal conv3, GQA, FoX, and Selective Attn."""
+"""Shared tensor primitives: RMSNorm, Sparsemax, CorticalColumnLinear, RoPE, masks, causal conv3, GQA, and FoX."""
 
 from __future__ import annotations
 
@@ -23,6 +23,58 @@ class RMSNorm(nn.Module):
 def unit_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Scale the last dimension to unit RMS (i.e. norm sqrt(dim)) without learnable parameters."""
     return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+
+
+def masked_sparsemax(
+    logits: torch.Tensor, mask: Optional[torch.Tensor] = None, dim: int = -1
+) -> torch.Tensor:
+    """Exact differentiable Sparsemax (Martins & Astudillo 2016; Hu et al. 2023 Sparse Modern Hopfield).
+
+    Projects `logits` onto the probability simplex over entries where `mask` is True, assigning exact 0.0
+    outside the active support (zero bleed across unrelated memories or dormant specialist modules).
+    Rows with zero valid entries return all zeros cleanly without NaNs.
+    """
+    if dim != -1 and dim != logits.ndim - 1:
+        logits = logits.transpose(dim, -1)
+        if mask is not None:
+            mask = mask.transpose(dim, -1)
+        out = masked_sparsemax(logits, mask, dim=-1)
+        return out.transpose(dim, -1)
+
+    orig_dtype = logits.dtype
+    z = logits.float()
+    if mask is not None:
+        valid = mask.to(dtype=torch.bool, device=z.device)
+        any_valid = valid.any(dim=-1, keepdim=True)
+        z_masked = z.masked_fill(~valid, -1e9)
+    else:
+        valid = None
+        any_valid = None
+        z_masked = z
+
+    # Shift by row max for numerical invariance under large logits
+    z_max = z_masked.max(dim=-1, keepdim=True).values.clamp(min=-1e8)
+    z_shift = z_masked - z_max
+    if valid is not None:
+        z_shift = z_shift.masked_fill(~valid, -1e9)
+
+    z_sorted, _ = torch.sort(z_shift, dim=-1, descending=True)
+    k_range = torch.arange(1, z.shape[-1] + 1, device=z.device, dtype=torch.float32)
+    z_safe = z_sorted.clamp(min=-1e8)
+    cumsum = z_safe.cumsum(dim=-1)
+    support = (1.0 + k_range * z_sorted) > cumsum
+    if valid is not None:
+        n_valid = valid.sum(dim=-1, keepdim=True)
+        support = support & (k_range.to(torch.long) <= n_valid)
+
+    k_z = support.sum(dim=-1, keepdim=True).clamp(min=1)
+    tau_sum = cumsum.gather(-1, k_z - 1)
+    tau = (tau_sum - 1.0) / k_z.float()
+    probs = F.relu(z_shift - tau)
+    if valid is not None:
+        probs = probs.masked_fill(~valid, 0.0)
+        probs = torch.where(any_valid, probs, torch.zeros_like(probs))
+    return probs.to(orig_dtype)
 
 
 def column_shuffle(x: torch.Tensor, n_columns: int) -> torch.Tensor:

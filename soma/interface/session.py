@@ -26,6 +26,7 @@ class ChatSettings:
     max_new_tokens: int = 192
     think_mode: str = "auto"
     forced_cell: Optional[int] = None
+    langevin_temp: float = 0.0
 
 
 @dataclass
@@ -94,6 +95,7 @@ class ChatSession:
             self.model, self._prompt_for(message), mem_state=self.state, max_new_tokens=s.max_new_tokens,
             loops=s.loops, breadth=s.breadth, temperature=s.temperature, top_p=s.top_p,
             forced_cell=s.forced_cell, think_mode=s.think_mode, on_token=on_token,
+            langevin_temp=s.langevin_temp if s.langevin_temp > 0.0 else None,
         )
         raw = self.tokenizer.decode(gen.gen_ids, skip_special=False)
         thought = re.search(r"<THINK>(.*?)(?:</THINK>|$)", raw, flags=re.DOTALL)

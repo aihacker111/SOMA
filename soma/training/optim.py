@@ -1,4 +1,4 @@
-"""Hybrid optimizer: Muon for 2D hidden & prototype matrices, AdamW for embeddings/vectors/3D daughter banks."""
+"""Hybrid optimizer: Muon for 2D hidden & 3D cortical column matrices, AdamW for embeddings/Engram/RIM/vectors."""
 
 from __future__ import annotations
 
@@ -12,28 +12,36 @@ from ..core.morphogenesis import DAUGHTER_TENSORS, GENOME_TENSORS, ParamRemap
 from ..core.organism import SOMAOrganism
 
 _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("shell", ("adapter.", "motor.", "prelude.", "coda.")),
+    ("shell", ("adapter.", "motor.")),
+    ("engram", ("engram.",)),
     ("memory", ("memory.",)),
     (
         "mother",
         (
             "core_layers.", "step_emb", "loop_norm.", "inject_norm.",
-            "anchor_gate", "ep_loop_gate", "out_gate", "exit_head.",
+            "anchor_gate", "ep_loop_gate", "out_gate", "exit_head.", "infiloop_",
+            "sigma_down.", "sigma_up.",
         ),
     ),
 )
-# Token/step embeddings, personas, daughter banks, and regulatory genome use AdamW;
-# 2D core/tract matrices and 3D cortical column tensors (G, out, in) use Muon
-_NEVER_MUON = ("tok_emb", "step_emb", "cell_persona", "cell_col_delta", *GENOME_TENSORS)
+# Token/Engram embeddings, step_emb, InfiLoop/Langevin vectors, RIM low-rank cells & genome use AdamW;
+# 2D core/tract/DAM/Workspace matrices and 3D cortical column tensors (G, out, in) use Muon
+_NEVER_MUON = (
+    "tok_emb", "engram.table", "step_emb", "infiloop_", "sigma_down", "sigma_up",
+    *GENOME_TENSORS, *DAUGHTER_TENSORS,
+)
 _NO_DECAY = (
-    "init_slots", "step_emb", "cell_persona", "cell_col_delta", "q_conv", "k_conv", "ep_pool_q",
-    ".ffn.xi", ".xi_key", "raw_beta", "raw_alpha", "raw_eta",
+    "init_slots", "step_emb", "engram.table", "engram.conv_kernel", "engram.gate_bias", "engram.out_gate",
+    "q_conv", "k_conv", "ep_pool_q", "ep_null_logit", "raw_recency_decay", "ep_prev_gate", "ep_next_gate",
+    "null_logit", "infiloop_", "sigma_up.bias",
+    ".ffn.xi", ".xi_in", "raw_beta", "raw_alpha", "raw_eta", "raw_gamma", "raw_inhib", "raw_attn_scale",
+    "raw_ffn_scale", "raw_route_temp", ".theta",
     *GENOME_TENSORS,
 )
 
 
 def parameter_family(name: str) -> str:
-    """`shell`, `memory`, `mother`, or `growth` for daughters, genome and the cortical engine."""
+    """`shell`, `engram`, `memory`, `mother`, or `growth` for RIM cells and the Global Workspace."""
     return next((family for family, prefixes in _FAMILIES if name.startswith(prefixes)), "growth")
 
 
@@ -103,8 +111,6 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 n_p, g_cols, rows, cols = updates.shape
                 ortho = _orthogonalize(updates.reshape(n_p * g_cols, rows, cols), group["ns_steps"])
                 directions = list(ortho.reshape(n_p, g_cols, rows, cols).unbind(0))
-                # Moonlight RMS 0.2 scaled by sqrt(2) for 3D column blocks (matching dense 256d relative step size
-                # without distorting rectangular 2D projections like w2, tract_down/up, thalamus, or DAM prototypes).
                 scale = 0.2 * math.sqrt(2.0) * math.sqrt(max(rows, cols))
             else:
                 directions = list(_orthogonalize(updates, group["ns_steps"]).unbind(0))

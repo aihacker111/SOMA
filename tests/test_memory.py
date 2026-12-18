@@ -1,4 +1,4 @@
-"""SOMA v6 plastic memory: exact WY & O(1) cached DeltaNet, KV Episodic LSR2, isolation and cross-window learning."""
+"""SOMA v8 plastic memory: exact WY & O(1) cached DeltaNet, Zero-Bleed Sparsemax & LSR2 Episodic, isolation and cross-window learning."""
 
 import pytest
 import torch
@@ -93,15 +93,18 @@ def test_fast_weights_cached_matches_full(use_mem_conv, use_post_norm):
 
 
 @torch.no_grad()
-def test_episodic_kv_cached_matches_full():
-    ep = EpisodicLSRMemory(d_model=32, chunk_size=8, capacity=16).eval()
+@pytest.mark.parametrize("mode", ["sparsemax", "lsr2"])
+def test_episodic_kv_cached_matches_full(mode):
+    ep = EpisodicLSRMemory(d_model=32, chunk_size=8, capacity=16, mode=mode, use_temporal=(mode == "sparsemax")).eval()
     past = torch.randn(2, 20, 32)
-    _, prev_k, prev_v, prev_valid, *_ = ep(past)
+    _, prev_k, prev_v, prev_valid, prev_pos, prev_step, *_ = ep(past)
 
     x = torch.randn(2, 32, 32)  # 4 full chunks of 8; prefill=11 splits across chunk boundary
-    full_out, fk, fv, fvalid, *_ = ep(x, prev_k, prev_v, prev_valid)
+    full_out, fk, fv, fvalid, fpos, fstep, *_ = ep(x, prev_k, prev_v, prev_valid, ep_pos=prev_pos, ep_step=prev_step)
 
-    pre_out, cache, *_ = ep.forward_cached(x[:, :11], init_keys=prev_k, init_vals=prev_v, init_valid=prev_valid)
+    pre_out, cache, *_ = ep.forward_cached(
+        x[:, :11], init_keys=prev_k, init_vals=prev_v, init_valid=prev_valid, init_pos=prev_pos, init_step=prev_step
+    )
     parts = [pre_out]
     for t in range(11, x.shape[1]):
         step_out, cache, *_ = ep.forward_cached(x[:, t : t + 1], cache=cache)
@@ -109,8 +112,102 @@ def test_episodic_kv_cached_matches_full():
     cached_out = torch.cat(parts, dim=1)
     assert torch.allclose(cached_out, full_out, atol=1e-5)
     assert torch.equal(cache.ep_valid, fvalid)
+    assert torch.equal(cache.ep_pos, fpos)
+    assert torch.equal(cache.ep_step, fstep)
     assert torch.allclose(cache.ep_keys[fvalid], fk[fvalid], atol=1e-5)
     assert torch.allclose(cache.ep_vals[fvalid], fv[fvalid], atol=1e-5)
+
+
+@torch.no_grad()
+def test_sparsemax_episodic_zero_bleed_null_slot_abstains_on_unrelated_keys():
+    """SOMA v8.1 zero-bleed proof: orthogonal/opposite past keys receive EXACT 0.0 weight via Sparsemax null-slot."""
+    from soma.core.primitives import unit_rms
+
+    ep = EpisodicLSRMemory(d_model=32, chunk_size=8, capacity=16, mode="sparsemax", use_temporal=False).eval()
+    ep.raw_beta_ep.fill_(4.0)      # sharp similarity (cos=1 -> score~4.0, cos=0 -> score=0.0)
+    ep.ep_null_logit.fill_(1.05)   # >= 1.0 above orthogonal score=0.0 -> EXACT 0.0 Sparsemax bleed!
+
+    q_vec = unit_rms(torch.randn(1, 1, 32))
+    bad_k1 = -q_vec
+    bad_k2 = unit_rms(torch.randn(1, 1, 32))
+    bad_k2 = unit_rms(bad_k2 - (bad_k2 * q_vec).mean(dim=-1, keepdim=True) * q_vec)
+    ep.ep_q_proj.linear.weight.copy_(torch.eye(32))
+
+    vals = torch.randn(1, 2, 32)
+    mask = torch.ones(1, 1, 2, dtype=torch.bool)
+    delta_unrelated, act_unrelated = ep.read_lsr2(q_vec, torch.cat([bad_k1, bad_k2], dim=1), vals, mask)
+    assert float(delta_unrelated.abs().max()) == 0.0
+    assert float(act_unrelated) == 0.0
+
+    match_val = torch.full((1, 1, 32), 3.0)
+    poison_val = torch.full((1, 1, 32), -999.0)
+    delta_match, act_match = ep.read_lsr2(
+        q_vec, torch.cat([q_vec, bad_k1], dim=1), torch.cat([match_val, poison_val], dim=1), mask
+    )
+    assert float(act_match) == pytest.approx(0.5)
+    assert torch.allclose(delta_match, match_val, atol=1e-5)
+
+
+@torch.no_grad()
+def test_temporal_asymmetric_dam_order_overwrite_and_causal_chaining():
+    """SOMA v8.1 proofs: Temporal DAM breaks permutation invariance, resolves state overwrites, and chains v_{m+/-1} causally."""
+    from soma.core.primitives import unit_rms
+
+    ep = EpisodicLSRMemory(d_model=32, chunk_size=8, capacity=16, mode="sparsemax", use_temporal=True, n_ep_heads=4).eval()
+    ep.ep_q_proj.linear.weight.copy_(torch.eye(32))
+    ep.raw_beta_ep.fill_(4.0)
+    ep.ep_null_logit.fill_(0.5)
+
+    # 1. Permutation invariance broken: storing [A, B] vs [B, A] yields distinct readouts
+    k_a = unit_rms(torch.randn(1, 1, 32))
+    k_b = unit_rms(torch.randn(1, 1, 32))
+    v_a = torch.full((1, 1, 32), 2.0)
+    v_b = torch.full((1, 1, 32), -2.0)
+    q = unit_rms(k_a + k_b)
+    pos_12 = torch.tensor([[1, 2]], dtype=torch.long)
+    tok_3 = torch.tensor([[3]], dtype=torch.long)
+    valid_2 = torch.ones((1, 2), dtype=torch.bool)
+    mask_2 = torch.ones((1, 1, 2), dtype=torch.bool)
+
+    out_ab, _ = ep.read_lsr2(q, torch.cat([k_a, k_b], dim=1), torch.cat([v_a, v_b], dim=1), mask_2, bank_pos=pos_12, tok_pos=tok_3, bank_valid=valid_2)
+    out_ba, _ = ep.read_lsr2(q, torch.cat([k_b, k_a], dim=1), torch.cat([v_b, v_a], dim=1), mask_2, bank_pos=pos_12, tok_pos=tok_3, bank_valid=valid_2)
+    assert not torch.allclose(out_ab, out_ba, atol=1e-2), "Temporal DAM must distinguish order [A, B] from [B, A]"
+
+    # 2. State Overwrite: identical key stored at t=1 (old=-5.0) and t=10 (new=+5.0) -> newer state strictly dominates!
+    ep.ep_prev_gate.zero_()
+    ep.ep_next_gate.zero_()
+    pos_ow = torch.tensor([[1, 10]], dtype=torch.long)
+    tok_ow = torch.tensor([[11]], dtype=torch.long)
+    v_old = torch.full((1, 1, 32), -5.0)
+    v_new = torch.full((1, 1, 32), 5.0)
+    out_ow, _ = ep.read_lsr2(k_a, torch.cat([k_a, k_a], dim=1), torch.cat([v_old, v_new], dim=1), mask_2, bank_pos=pos_ow, tok_pos=tok_ow, bank_valid=valid_2)
+    assert float(out_ow.mean()) > 1.0, f"Newer overwritten fact (+5) should dominate older (-5), got {out_ow.mean():.3f}"
+
+    # 3. Causal Asymmetric Chaining (A@1 -> B@2 -> C@3): querying B retrieves v_B + gated v_A + gated v_C,
+    #    and when C is NOT causally visible (`mask[2]=False`), C contributes EXACT 0.0!
+    ep.ep_prev_gate.fill_(0.5)
+    ep.ep_next_gate.fill_(0.5)
+    ep.ep_null_logit.fill_(1.0)
+    # Build 3 mutually orthogonal keys so query B hits slot 1 cleanly
+    q_orth, _ = torch.linalg.qr(torch.randn(32, 3))
+    keys_3 = unit_rms(q_orth.t().unsqueeze(0))  # (1, 3, 32)
+    vals_3 = torch.cat([torch.full((1, 1, 32), 1.0), torch.full((1, 1, 32), 0.0), torch.full((1, 1, 32), 100.0)], dim=1)
+    pos_3 = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    tok_4 = torch.tensor([[4]], dtype=torch.long)
+    valid_3 = torch.ones((1, 3), dtype=torch.bool)
+    mask_all = torch.tensor([[[True, True, True]]])
+    mask_no_c = torch.tensor([[[True, True, False]]])
+    q_b = keys_3[:, 1:2]
+
+    out_with_c, _ = ep.read_lsr2(q_b, keys_3, vals_3, mask_all, bank_pos=pos_3, tok_pos=tok_4, bank_valid=valid_3)
+    out_without_c, _ = ep.read_lsr2(q_b, keys_3, vals_3, mask_no_c, bank_pos=pos_3, tok_pos=tok_4, bank_valid=valid_3)
+    # With C visible, next_gate surfaces v_C = +100.0; without C visible, C is strictly blocked!
+    assert float(out_with_c.mean()) > float(out_without_c.mean()) + 15.0
+    # Verify exact zero leakage from invisible future slot C even if C is changed to -9999
+    vals_poison = vals_3.clone()
+    vals_poison[:, 2] = -9999.0
+    out_poison_c, _ = ep.read_lsr2(q_b, keys_3, vals_poison, mask_no_c, bank_pos=pos_3, tok_pos=tok_4, bank_valid=valid_3)
+    assert torch.allclose(out_without_c, out_poison_c, atol=1e-6)
 
 
 @torch.no_grad()
@@ -171,8 +268,9 @@ def test_state_must_match_the_batch(memory):
 
 
 @torch.no_grad()
-def test_encode_memory_equals_the_state_of_a_full_forward():
-    model = awake_organism(init_cells=2, use_slots=True)
+@pytest.mark.parametrize("ep_write_source", ["post_cortex", "sensory"])
+def test_encode_memory_equals_the_state_of_a_full_forward(ep_write_source):
+    model = awake_organism(init_cells=2, use_slots=True, ep_write_source=ep_write_source, ep_encode_loops=0)
     ids = random_ids(2, 30)
     light, full = model.encode_memory(ids), model(ids).mem_state
     assert torch.equal(light.fast_weights, full.fast_weights)
@@ -180,6 +278,30 @@ def test_encode_memory_equals_the_state_of_a_full_forward():
     assert torch.equal(light.ep_keys, full.ep_keys)
     assert torch.equal(light.ep_vals, full.ep_vals)
     assert torch.equal(light.ep_valid, full.ep_valid)
+    assert torch.equal(light.ep_pos, full.ep_pos)
+    assert torch.equal(light.ep_step, full.ep_step)
+
+
+def test_post_cortex_latent_memory_propagates_gradients_through_cortex():
+    """SOMA v8.1: Under ep_write_source='post_cortex', query LM loss must train the context window's Cortex + Episodic DAM."""
+    model = awake_organism(init_cells=2, ep_write_source="post_cortex", ep_encode_loops=2).train()
+    past = random_ids(2, 24)
+    query = random_ids(2, 16)
+    state = model.encode_memory(past)
+    assert state.ep_pos is not None and int(state.ep_step[0]) == 3
+    # Verify commit_latent_memory writes directly with zero extra cortex pass
+    with torch.no_grad():
+        lat = model(past, return_latent=True).latent_out
+        assert lat is not None and lat.shape == (2, 24, model.d_model)
+        direct_state = model.commit_latent_memory(lat)
+        assert direct_state.ep_valid is not None and int(direct_state.ep_valid.sum()) == 6
+    # Backward through query window must reach cortex weights via the post-cortex episodic bank
+    model.zero_grad()
+    # Freeze query pass's direct grad on layer 0 by verifying context state requires grad
+    assert state.ep_keys.requires_grad and state.ep_vals.requires_grad
+    model(query, target_ids=query, mem_state=state).lm_loss.backward()
+    assert model.memory.episodic.ep_key_proj.col_w.grad.abs().sum() > 0
+    assert model.memory.episodic.raw_recency_decay.grad.abs().sum() > 0
 
 
 def test_gradients_reach_writes_made_in_an_earlier_window():

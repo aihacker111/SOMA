@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from soma.core import SOMAConfig, SOMAOrganism  # noqa: E402
+from soma.core.workspace import make_orthogonal_keys  # noqa: E402
 from soma.corpus.prepare import load_tokenizer, prepare_smoke_dataset  # noqa: E402
 from soma.utils import resolve_device, set_seed  # noqa: E402
 
@@ -47,12 +48,18 @@ def tiny_config(**overrides) -> SOMAConfig:
     values = dict(
         vocab_size=256, d_model=64, thalamus_dim=32, n_columns=4, tract_rank=8, ffn_tract_rank=8,
         n_heads=4, n_kv_heads=2, motor_mlp=128,
+        use_engram=True, engram_table_size=127, engram_heads=2, engram_dim_per_head=16, engram_dropout=0.0,
         mem_heads=4, mem_slots=4, mem_slot_dim=32, mem_chunk_size=8,
-        ep_capacity=16, ep_chunk_size=8,
-        core_layers=3, core_arch="all_fox", core_mlp=128, core_memories=192,
-        ffn_type="parallel_mh", dam_mode="hybrid",
-        niche_memories=64, lens_rank=8, morph_dim=16,
-        max_cells=4, branch_loops=0, max_seq_len=160,
+        ep_capacity=16, ep_chunk_size=8, ep_mode="sparsemax",
+        ep_temporal=True, ep_heads=4, ep_write_source="post_cortex", ep_encode_loops=0,
+        core_layers=3, core_arch="all_fox", core_mlp=128, core_memories=32,
+        ffn_type="parallel_dist_dam", dam_target_sparsity=0.20, dam_sparsity_weight=0.01,
+        use_shared_kv=True, use_infiloop=True, fprm_res_scale=0.70,
+        use_stochastic_loops=True, langevin_rank=4, langevin_max_sigma=0.08,
+        stochastic_kl_weight=0.01, dsm_weight=0.05, dsm_noise_std=0.15,
+        eqprop_weight=0.05, eqprop_beta=0.15, eqprop_steps=2, eq_bptt_mode="full",
+        use_workspace=True, ws_slots=4, ws_dim=16, rim_top_k=2, cell_rank=4,
+        max_cells=6, init_cells=1, gng_max_age=10, max_seq_len=160,
         default_loops=4, min_train_loops=2, max_train_loops=4, bptt_loops=4, param_cap=0,
     )
     return SOMAConfig(**{**values, **overrides})
@@ -62,12 +69,18 @@ def awake_organism(**overrides) -> SOMAOrganism:
     """An organism whose zero-initialized paths are switched on, so tests exercise every connection."""
     model = SOMAOrganism(tiny_config(**overrides)).eval()
     with torch.no_grad():
-        for name in ("cell_col_delta", "cell_persona"):
-            getattr(model, name).normal_(0.0, 0.05)
+        model.cell_key.copy_(make_orthogonal_keys(model.num_cells, model.cfg.ws_dim, seed=41))
+        model.cell_bias.normal_(0.0, 0.05)
+        model.cell_down.normal_(0.0, 0.08)
+        model.cell_up.normal_(0.0, 0.05)
+        model.cell_ws_proj.normal_(0.0, 0.05)
         model.epigenetic_genes.normal_(0.0, 0.15)
-        model.engine.perc_up.weight.normal_(0.0, 0.05)
-        if model.engine.energy_vote_scale is not None:
-            model.engine.energy_vote_scale.fill_(0.2)
+        if model.workspace is not None:
+            model.workspace.ws_to_tok.weight.normal_(0.0, 0.05)
+            model.workspace.input_gate.weight.normal_(0.0, 0.05)
+            model.workspace.forget_gate.weight.normal_(0.0, 0.05)
+        if model.infiloop_q is not None:
+            model.infiloop_q.normal_(0.0, 0.15)
         if model.exit_head is not None:
             model.exit_head.weight.normal_(0.0, 0.05)
         for layer in model.core_layers:

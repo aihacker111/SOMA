@@ -60,6 +60,25 @@ def run_batch(model: SOMAOrganism, batch: Batch, packed: bool = False, **kwargs:
     return model(batch.inputs, target_ids=batch.targets, mem_state=state, use_doc_mask=packed, **kwargs)
 
 
+def auxiliary_loss(model: SOMAOrganism, out: SOMAOutput) -> torch.Tensor:
+    """Sum of enabled SOMA v8.1 auxiliary losses: DAM sparsity, DSM, Local Symmetric EqProp, Langevin KL, Eq, Ouro."""
+    c = model.cfg
+    loss = out.lm_loss.new_zeros(()) if out.lm_loss is not None else out.logits.new_zeros(())
+    if c.dam_sparsity_weight > 0.0 and out.dam_sparsity_loss is not None:
+        loss = loss + c.dam_sparsity_weight * out.dam_sparsity_loss
+    if c.dsm_weight > 0.0 and out.dsm_loss is not None:
+        loss = loss + c.dsm_weight * out.dsm_loss
+    if c.eqprop_weight > 0.0 and out.eqprop_loss is not None:
+        loss = loss + c.eqprop_weight * out.eqprop_loss
+    if c.stochastic_kl_weight > 0.0 and out.stochastic_kl_loss is not None:
+        loss = loss + c.stochastic_kl_weight * out.stochastic_kl_loss
+    if c.eq_loss_weight > 0.0 and out.eq_loss is not None:
+        loss = loss + c.eq_loss_weight * out.eq_loss
+    if c.exit_ent_weight > 0.0 and out.exit_ent_loss is not None:
+        loss = loss + c.exit_ent_weight * out.exit_ent_loss
+    return loss
+
+
 def require_finite(loss: float, step: int) -> None:
     if not math.isfinite(loss):
         raise FloatingPointError(f"The loss became {loss} at step {step}. The best checkpoint so far is intact.")

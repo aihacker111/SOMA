@@ -1,21 +1,21 @@
-"""Outer evolutionary loop: tournament mitosis, antithetic evolution strategies, metabolism and apoptosis."""
+"""SOMA v8 Outer Evolutionary Loop: GNG Error-Driven Mitosis, Self-Guided ES (SGES), Metabolism & Age-Based Apoptosis."""
 
 from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
 from ..core import SOMAOrganism
 from ..core.morphogenesis import GENOME_TENSORS, ParamRemap, bud_cell, make_child, read_cell, rebirth_cell, write_cell
+from ..core.workspace import select_gng_parent_and_neighbor
 from ..corpus.loaders import Batch
 from ..utils import RuntimeDevice, autocast_context
+from .sges import SelfGuidedES
 
-Genome = List[torch.Tensor]
-
-# A daughter starves when its long-run share falls below this fraction of a fair share (4% at K=4)
+# A daughter starves when its long-run share falls below this fraction of a fair share
 STARVATION_LEVEL = 0.16
 
 
@@ -32,23 +32,18 @@ class CorticalEvolutionEngine:
     def __init__(self, runtime: RuntimeDevice, seed: int = 42) -> None:
         self.runtime = runtime
         self.rng = random.Random(seed)
-        self._torch_rng = torch.Generator().manual_seed(seed)
+        self._seed = seed
+        self._sges: Optional[SelfGuidedES] = None
 
     @staticmethod
     def _fitness_from_metrics(lm: float, fp: float, mi: float, diff: float) -> float:
         return -lm - 0.15 * fp + 0.12 * mi - 0.15 * diff
 
     @staticmethod
-    def _fitness_from_output(out) -> float:
-        return CorticalEvolutionEngine._fitness_from_metrics(
-            float(out.final_lm_loss), out.fp_residual, out.mi_xc, float(out.diff_loss)
-        )
-
-    @staticmethod
     def _chunk_size(model: SOMAOrganism, batch: Batch) -> int:
         bsz, seq_len = batch.inputs.shape
-        if model.num_cells > 1 or seq_len >= 512:
-            return min(bsz, 2)
+        if seq_len >= 512:
+            return min(bsz, 4)
         return bsz
 
     @staticmethod
@@ -62,7 +57,7 @@ class CorticalEvolutionEngine:
 
     @torch.no_grad()
     def fitness(self, model: SOMAOrganism, batch: Batch) -> float:
-        """Deterministic multi-objective score (chunked at K>1 / long seq to stay low-VRAM), higher is better."""
+        """Deterministic multi-objective score (chunked on long seq to stay low-VRAM), higher is better."""
         was_training = model.training
         model.eval()
         bsz = batch.inputs.shape[0]
@@ -84,20 +79,14 @@ class CorticalEvolutionEngine:
         finally:
             model.train(was_training)
 
-    def _score_mother_newborn(self, model: SOMAOrganism, cell: int, batch: Batch) -> Tuple[float, float]:
-        """Compute `(rank_score, fitness)` in chunked low-VRAM passes for a newborn budding from Mother.
-
-        Because `cell_col_delta[cell]` and `cell_persona[cell]` start cloned from Mother for exact newborn
-        invariance, forward logits are identical across candidates. Adding the GradMax RMS w.r.t. those
-        newborn epigenetic parameters measures how strongly each candidate's orthogonal `morphogen_dna`
-        routes high-signal niche tokens onto the 8 cortical columns on `batch`.
-        """
+    def _score_newborn_gradmax(self, model: SOMAOrganism, cell: int, batch: Batch) -> Tuple[float, float]:
+        """Score newborn candidate via fitness + GradMax RMS w.r.t. newborn RIM specialist weights `(cell_up, cell_ws_proj)`."""
         was_training = model.training
         model.eval()
         bsz = batch.inputs.shape[0]
         mb = self._chunk_size(model, batch)
         lm_acc = fp_acc = mi_acc = diff_acc = 0.0
-        targets = (model.cell_col_delta, model.cell_persona)
+        targets = (model.cell_up, model.cell_ws_proj)
         grad_acc: List[Optional[torch.Tensor]] = [None] * len(targets)
         try:
             for s in range(0, bsz, mb):
@@ -127,17 +116,16 @@ class CorticalEvolutionEngine:
         self, model: SOMAOrganism, batch: Batch, candidates: int = 4, mutation_std: float = 0.025,
         parent: Optional[int] = None, label: Optional[str] = None,
     ) -> Tuple[EvolutionReport, ParamRemap]:
-        """Grow one cell and keep the fittest of several mutated newborns."""
-        if parent is None:
-            parent = int(model.cell_atp.argmax())
+        """GNG Error-Driven Mitosis: split the most overloaded cell `q = argmax gng_error` and keep the best candidate."""
+        q, f_nb = select_gng_parent_and_neighbor(model.gng_error, model.gng_edges, forced_parent=parent)
         before = self.fitness(model, batch)
-        existing_dna = model.morphogen_dna.detach().clone()
+        existing_keys = model.cell_key.detach().clone()
         seed = self.rng.randrange(1 << 30)
-        cell, remap = bud_cell(model, parent, label=label, mutation_std=mutation_std, seed=seed)
+        cell, remap = bud_cell(model, parent=q, label=label, mutation_std=mutation_std, seed=seed)
 
         def score_candidate() -> Tuple[float, float]:
-            if parent == 0 and mutation_std > 0.0:
-                return self._score_mother_newborn(model, cell, batch)
+            if mutation_std > 0.0 and float(model.cell_up[cell].abs().max().item()) == 0.0:
+                return self._score_newborn_gradmax(model, cell, batch)
             fit = self.fitness(model, batch)
             return fit, fit
 
@@ -145,61 +133,52 @@ class CorticalEvolutionEngine:
         best_rank, best_fitness = score_candidate()
         scores = [best_fitness]
         for i in range(1, max(1, candidates)):
-            child = make_child(model, parent, mutation_std, seed=seed + i, existing_dna=existing_dna)
+            child = make_child(
+                model, q, mutation_std, seed=seed + i, neighbor=f_nb, existing_keys=existing_keys
+            )
+            child.cell_bias = best.cell_bias.clone()
             write_cell(model, cell, child)
             rank, fit = score_candidate()
             scores.append(fit)
             if rank > best_rank:
                 best, best_rank, best_fitness = child, rank, fit
         write_cell(model, cell, best)
+        nb_tag = f"+C{f_nb}" if f_nb is not None else ""
         tag = f"({label})" if label else ""
-        details = f"C{parent} -> C{cell}{tag} | candidates: {', '.join(f'{s:.4f}' for s in scores)}"
+        details = f"GNG C{q}{nb_tag} -> C{cell}{tag} | candidates: {', '.join(f'{s:.4f}' for s in scores)}"
         return EvolutionReport(details, before, best_fitness, cell=cell), remap
 
     @torch.no_grad()
     def evolve_genome(
         self, model: SOMAOrganism, batch: Batch, population: int = 6, sigma: float = 0.04, step_size: float = 0.25
     ) -> EvolutionReport:
-        """One antithetic NES step on the regulatory genome, committed only if fitness improves on `batch`."""
+        """One forward-only Self-Guided ES (SGES) step on the regulatory RIM genome (`cell_key/bias/epigenetic_genes`)."""
         if model.num_cells < 2:
             return EvolutionReport("skipped: a single cell has nothing to regulate", committed=False)
-        base: Genome = [getattr(model, name).detach().clone() for name in GENOME_TENSORS]
+        genome_params = [getattr(model, name) for name in GENOME_TENSORS]
+        if self._sges is None:
+            self._sges = SelfGuidedES(
+                genome_params, sigma=sigma, lr=step_size * sigma, weight_decay=1e-3, seed=self._seed
+            )
+        else:
+            self._sges.reset_params(genome_params)
+            self._sges.sigma = sigma
+            self._sges.lr = step_size * sigma
 
-        def load(genome: Genome) -> None:
-            for name, value in zip(GENOME_TENSORS, genome):
-                getattr(model, name).copy_(value)
-
-        def evaluate(genome: Genome) -> float:
-            load(genome)
-            return self.fitness(model, batch)
-
-        base_fitness = evaluate(base)
-        trials: List[Tuple[float, Genome, Genome]] = []  # (fitness, noise, genome)
-        for _ in range(max(1, population // 2)):
-            noise = [torch.randn(t.shape, generator=self._torch_rng).to(t) for t in base]
-            for sign in (1.0, -1.0):
-                signed = [sign * n for n in noise]
-                genome = [b + sigma * n for b, n in zip(base, signed)]
-                trials.append((evaluate(genome), signed, genome))
-
-        options: Dict[str, Tuple[float, Genome]] = {"best individual": max(((f, g) for f, _, g in trials), key=lambda t: t[0])}
-        scores = torch.tensor([f for f, _, _ in trials])
-        spread = float(scores.std(unbiased=False))
-        if spread > 1e-6:
-            advantage = ((scores - scores.mean()) / spread).tolist()
-            scale = step_size / (len(trials) * sigma)
-            step = [
-                sum(a * noise[i] for a, (_, noise, _) in zip(advantage, trials)) * scale for i in range(len(base))
-            ]
-            genome = [b + s.clamp(-0.25, 0.25) for b, s in zip(base, step)]
-            options["gradient step"] = (evaluate(genome), genome)
-
-        name, (fitness, genome) = max(options.items(), key=lambda kv: kv[1][0])
-        if fitness > base_fitness + 1e-5:
-            load(genome)
-            return EvolutionReport(f"{name} committed", base_fitness, fitness)
-        load(base)
-        return EvolutionReport("no improvement, rolled back", base_fitness, base_fitness, committed=False)
+        res = self._sges.step(lambda: self.fitness(model, batch), n_pairs=max(1, population // 2), verify_commit=True)
+        if res.committed:
+            return EvolutionReport(
+                f"SGES committed (alpha={res.alpha:.2f}, sub={res.subspace_dim})",
+                res.base_fitness,
+                res.after_fitness,
+                committed=True,
+            )
+        return EvolutionReport(
+            f"SGES no improvement, rolled back (alpha={res.alpha:.2f})",
+            res.base_fitness,
+            res.base_fitness,
+            committed=False,
+        )
 
     @torch.no_grad()
     def metabolize(self, model: SOMAOrganism, shares: torch.Tensor) -> None:
@@ -220,12 +199,12 @@ class CorticalEvolutionEngine:
         """Counterfactual RL ATP metabolism: cells earn ATP when participating in winning rollouts (`adv > 0`)."""
         if model.num_cells < 2 or alive_weights is None:
             return
-        w = alive_weights.detach().float()                                  # (B, K, T)
-        mask = response_mask.detach().float().unsqueeze(1)                  # (B, 1, T)
-        cell_part = (w * mask).sum(dim=-1) / mask.sum(dim=-1).clamp(min=1.0)  # (B, K)
+        w = alive_weights.detach().float()
+        mask = response_mask.detach().float().unsqueeze(1)
+        cell_part = (w * mask).sum(dim=-1) / mask.sum(dim=-1).clamp(min=1.0)
         shares = cell_part.mean(dim=0).to(model.cell_alive_ema)
-        adv = advantages.detach().float().unsqueeze(1)                      # (B, 1)
-        rl_credit = (adv * cell_part).mean(dim=0).to(model.cell_atp)        # (K,)
+        adv = advantages.detach().float().unsqueeze(1)
+        rl_credit = (adv * cell_part).mean(dim=0).to(model.cell_atp)
 
         model.cell_alive_ema.mul_(0.94).add_(0.06 * shares)
         target = (shares * model.num_cells + 0.60 * model.num_cells * rl_credit).clamp(0.05, 2.50)
@@ -233,21 +212,31 @@ class CorticalEvolutionEngine:
 
     @torch.no_grad()
     def apoptosis(self, model: SOMAOrganism) -> Optional[EvolutionReport]:
-        """Replace the weakest daughter if it starves in usage or RL ATP. The mother cell is protected."""
+        """Prune/rebirth a daughter that is starved in usage/RL-ATP OR topologically isolated by GNG edge aging."""
         if model.num_cells < 3:
             return None
         relative = model.cell_alive_ema[1:] * model.num_cells
         atp = model.cell_atp[1:]
-        # Pick the daughter with lowest health = min(relative_share, atp)
+        degrees = model.gng_edges[1:].sum(dim=-1)  # (K-1,)
+
+        # A daughter dies if (a) starved in usage/ATP, or (b) completely disconnected (degree=0) with low share
         health = torch.minimum(relative, atp)
-        victim = int(health.argmin()) + 1
-        rel_level = float(relative[victim - 1])
-        atp_level = float(atp[victim - 1])
-        if rel_level >= STARVATION_LEVEL and atp_level >= 0.25:
-            return None
-        donor = int(model.cell_atp.argmax())
-        donor = 0 if donor == victim else donor
+        isolated = (degrees == 0) & (relative < 0.50)
+        if bool(isolated.any()):
+            iso_scores = torch.where(isolated, health, torch.full_like(health, 1e6))
+            victim = int(iso_scores.argmin()) + 1
+            reason = f"GNG-isolated (deg=0, share={float(relative[victim - 1]):.0%})"
+        else:
+            victim = int(health.argmin()) + 1
+            rel_level = float(relative[victim - 1])
+            atp_level = float(atp[victim - 1])
+            if rel_level >= STARVATION_LEVEL and atp_level >= 0.25:
+                return None
+            reason = f"starved (share={rel_level:.0%}, atp={atp_level:.2f})"
+
+        # Prefer highest-error or highest-ATP living donor
+        donor_scores = model.cell_atp.clone()
+        donor_scores[victim] = -1e9
+        donor = int(donor_scores.argmax())
         rebirth_cell(model, victim, donor, seed=self.rng.randrange(1 << 30))
-        return EvolutionReport(
-            f"C{victim} starved (share={rel_level:.0%}, atp={atp_level:.2f}) -> reborn from C{donor}", cell=victim
-        )
+        return EvolutionReport(f"C{victim} {reason} -> reborn from C{donor}", cell=victim)

@@ -1,12 +1,11 @@
-"""Terminal chat: shows the thought first, then types the answer as it is generated."""
+"""Terminal chat (SOMA v8): displays InfiLoop trace, RIM/GNG topology, Engram/Episodic memory, Thought & Answer."""
 
 from __future__ import annotations
 
 import sys
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
-from ..core import SOMAOrganism
 from ..core.config import LoopTraceStep
 from ..core.generation import THINK_MODES, Telemetry
 from ..corpus.tokenizer import SingleDigitBPETokenizer
@@ -18,21 +17,14 @@ DIM, BOLD, RESET = "\033[2m", "\033[1m", "\033[0m"
 
 def _format_trace(trace: List[LoopTraceStep], eff_loops: float) -> str:
     shown = trace if len(trace) <= 5 else [trace[0], trace[1], trace[len(trace) // 2], trace[-1]]
-    steps = " -> ".join(f"L{s.loop_idx}({s.state_delta:.2f})" for s in shown)
+    steps = " -> ".join(f"L{s.loop_idx}({s.state_delta:.2f},a={s.infiloop_alpha:.2f})" for s in shown)
     return f"{steps}  [{len(trace)} loops, eff={eff_loops}]"
 
 
-def _format_synapses(model: SOMAOrganism, affinity: Optional[List[List[float]]], top_k: int = 4) -> str:
-    if affinity is None:
-        return "(single cell)"
-    neighbors, mask = model.neighbor_idx.tolist(), model.neighbor_mask.tolist()
-    edges = [
-        (weight, source, cell)
-        for cell, row in enumerate(affinity)
-        for weight, source, real in zip(row, neighbors[cell], mask[cell])
-        if real
-    ]
-    return ", ".join(f"C{s}->C{c}({w:.2f})" for w, s, c in sorted(edges, reverse=True)[:top_k])
+def _format_gng(edges: Optional[List[Tuple[int, int]]], top_k: int = 5) -> str:
+    if not edges:
+        return "(single embryo)"
+    return "GNG[" + ", ".join(f"C{u}-C{v}" for u, v in edges[:top_k]) + "]"
 
 
 class ReplyPrinter:
@@ -56,8 +48,7 @@ class ReplyPrinter:
             self._ids, self._shown = [], ""
             return
         self._ids.append(token)
-        # Decode the whole section again: a character split over several tokens appears once it is complete
-        text = self._tok.decode(self._ids).lstrip().rstrip("�")
+        text = self._tok.decode(self._ids).lstrip().rstrip("")
         new, self._shown = text[len(self._shown) :], text
         if new:
             self._open("think" if self._thinking else "answer")
@@ -67,18 +58,22 @@ class ReplyPrinter:
         self._header_done = True
         s = self.session
         shares = " ".join(f"C{i}:{v:.0%}" for i, v in enumerate(t.alive_shares))
+        idle = f" idle:{t.null_weight:.0%}" if t.null_weight > 0.01 else ""
+        ep_count = 0
+        if s.state is not None and s.state.ep_valid is not None:
+            ep_count = int(s.state.ep_valid.sum().item())
         rows = [
-            ("Loops", f"{DIM}{_format_trace(t.loop_trace, t.eff_loops)}{RESET}"),
-            ("Cells", f"{shares} | {MAGENTA}{_format_synapses(s.model, t.synaptic_affinity)}{RESET}"),
+            ("Loops", f"{DIM}{_format_trace(t.loop_trace, t.eff_loops)} sig={t.langevin_sigma:.3f}{RESET}"),
+            ("RIM", f"{shares}{idle} | {MAGENTA}{_format_gng(t.gng_edges)}{RESET}"),
             (
                 "Memory",
-                f"{s.memorized_turns} older turns memorized | {len(s.window) // 2} in window | "
-                f"write={t.surprise_lr:.2f} slots={t.slot_write:.2f}",
+                f"{s.memorized_turns} memorized ({ep_count} ep) | {len(s.window) // 2} in window | "
+                f"delta={t.surprise_lr:.2f} ep={t.slot_write:.2f} eng={t.engram_gate:.2f}",
             ),
         ]
         if s.context:
             rows.append(("Context", f"{DIM}{s.context[:80]}{RESET}"))
-        print(f"\n{CYAN}┌─ SOMA v7 | K={s.model.num_cells} | breadth={s.settings.breadth}{RESET}")
+        print(f"\n{CYAN}┌─ SOMA v8.1 | K={s.model.num_cells} | breadth={s.settings.breadth}{RESET}")
         for name, value in rows:
             print(f"{CYAN}│{RESET}  {name:9s}: {value}")
         sys.stdout.flush()
@@ -117,6 +112,7 @@ class TerminalChat:
             "/talk": self._cmd_talk,
             "/loops": lambda a: self._set_int("loops", a, 1, 128),
             "/breadth": lambda a: self._set_int("breadth", a, 1, 8),
+            "/langevin": self._cmd_langevin,
             "/think": self._cmd_think,
             "/ctx": self._cmd_ctx,
             "/clear": self._cmd_clear,
@@ -131,9 +127,18 @@ class TerminalChat:
     def _help(self) -> None:
         last = self.session.model.num_cells - 1
         print(
-            f"  /talk <0..{last}|all>   /loops <n>   /breadth <n>   /think <auto|on|off>\n"
+            f"  /talk <0..{last}|all>   /loops <n>   /breadth <n>   /langevin <0..2>   /think <auto|on|off>\n"
             "  /ctx <text|clear>   /clear   /stats   /help   /quit      Ctrl+C stops a reply"
         )
+
+    def _cmd_langevin(self, arg: str) -> None:
+        try:
+            val = float(arg)
+        except ValueError:
+            self._note("Usage: /langevin <0.0..2.0>")
+            return
+        self.session.settings.langevin_temp = max(0.0, min(2.0, val))
+        self._note(f"langevin_temp = {self.session.settings.langevin_temp:.2f}")
 
     def _set_int(self, name: str, arg: str, low: int, high: int) -> None:
         if not arg.isdigit():
@@ -146,7 +151,7 @@ class TerminalChat:
         model = self.session.model
         if arg in ("", "all"):
             self.session.settings.forced_cell = None
-            self._note("All cells vote.")
+            self._note("All RIM specialists compete via Global Workspace.")
         elif arg.isdigit() and int(arg) < model.num_cells:
             self.session.settings.forced_cell = int(arg)
             self._note(f"Talking to C{arg} ({model.cell_labels[int(arg)]}) only.")
@@ -171,12 +176,14 @@ class TerminalChat:
     def _cmd_stats(self, arg: str) -> None:
         s, m = self.session, self.session.model
         genes = [[round(v, 2) for v in row] for row in m.epigenetic_genes.tolist()]
+        gng_err = [round(v, 3) for v in m.gng_error.tolist()]
+        deg = m.gng_edges.sum(dim=-1).tolist()
         print(
             f"  {m.count_parameters():,} params | K={m.num_cells} {m.cell_labels}\n"
             f"  settings: {s.settings}\n"
             f"  memory: {s.memorized_turns} turns memorized, {len(s.window) // 2} in window\n"
             f"  alive={[round(v, 3) for v in m.cell_alive_ema.tolist()]} atp={[round(v, 2) for v in m.cell_atp.tolist()]}\n"
-            f"  genes [lens, niche, diff, beta, ep] = {genes}"
+            f"  gng_error={gng_err} gng_deg={deg} | genes [dam_temp, ep_gain, ws_write] = {genes}"
         )
 
     def answer(self, text: str) -> Optional[Reply]:
@@ -193,7 +200,7 @@ class TerminalChat:
         return reply
 
     def run(self) -> None:
-        print(f"\n{BOLD}SOMA v7{RESET} | {self.session.model.count_parameters():,} params | {self.session.model.num_cells} cells")
+        print(f"\n{BOLD}SOMA v8.1{RESET} | {self.session.model.count_parameters():,} params | {self.session.model.num_cells} RIM cells")
         self._help()
         while True:
             cell = self.session.settings.forced_cell
@@ -215,6 +222,6 @@ class TerminalChat:
 
 
 def run_terminal_chat(
-    model: SOMAOrganism, tokenizer: SingleDigitBPETokenizer, settings: ChatSettings, type_delay: float = 0.012
+    model, tokenizer: SingleDigitBPETokenizer, settings: ChatSettings, type_delay: float = 0.012
 ) -> None:
     TerminalChat(ChatSession(model, tokenizer, settings), type_delay).run()
