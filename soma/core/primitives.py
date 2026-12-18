@@ -322,14 +322,15 @@ def fox_flex_available(device: torch.device, dtype: torch.dtype) -> bool:
             g = (-torch.rand(2, 8, 128, device=device, dtype=torch.float32) * 0.2).cumsum(dim=-1).detach().requires_grad_(True)
             ds = torch.zeros(2, 128, device=device, dtype=torch.bool)
             ds[:, 64] = True
-            doc_ids = ds.to(torch.int32).cumsum(dim=1)
+            doc_ids = ds.cumsum(dim=1, dtype=torch.int32).contiguous()
 
             def doc_causal(b, h, q_idx, kv_idx):
                 return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
 
             bm = create_block_mask(doc_causal, B=2, H=None, Q_LEN=128, KV_LEN=128, device=device)
             fn = _get_compiled_flex_fox()
-            out_flex = _ckpt(lambda q_, k_, v_, g_: fn(q_, k_, v_, g_, g_, bm), q, k, v, g, use_reentrant=False)
+            # Separate g_q and g_k buffers satisfy PyTorch FlexAttention's single-read-per-grad-buffer backward rule
+            out_flex = _ckpt(lambda q_, k_, v_, g_: fn(q_, k_, v_, g_, g_.clone(), bm), q, k, v, g, use_reentrant=False)
             out_flex.float().pow(2).mean().backward()
             g_grad_flex = g.grad.detach().clone()
 
@@ -347,7 +348,8 @@ def fox_flex_available(device: torch.device, dtype: torch.dtype) -> bool:
             )
     except Exception as exc:
         ok = False
-        reason = f"{type(exc).__name__}: {exc}"
+        first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+        reason = f"{type(exc).__name__}: {first_line[:160]}" if first_line else type(exc).__name__
     _FLEX_PROBED[key] = ok
     if ok:
         print(f"  [SOMA] FoX FlexAttention (fused Triton FlashAttention) active on {device} ({dtype})", flush=True)
@@ -379,7 +381,7 @@ def build_fox_block_mask(
             _FLEX_CAUSAL_CACHE[key] = bm
         return bm
 
-    doc_ids = doc_starts.to(torch.int32).cumsum(dim=1).contiguous()
+    doc_ids = doc_starts.cumsum(dim=1, dtype=torch.int32).contiguous()
     bsz = doc_ids.shape[0]
 
     def doc_causal_mod(b, h, q_idx, kv_idx):
@@ -418,7 +420,8 @@ def forgetting_causal_attention(
         and block_mask.shape[0] in (1, n_batch)
     ):
         g_q_f = g_q.float().contiguous()
-        g_k_f = g_q_f if g_k is None else g_key.float().contiguous()
+        # Separate g_k buffer satisfies FlexAttention's single-read-per-grad-buffer backward requirement
+        g_k_f = g_q_f.clone() if (g_k is None or g_k is g_q) else g_key.float().contiguous()
         if hasattr(torch, "compiler") and torch.compiler.is_compiling():
             return _flex_fox_eager(q, k, v, g_q_f, g_k_f, block_mask)
         return _get_compiled_flex_fox()(q, k, v, g_q_f, g_k_f, block_mask)

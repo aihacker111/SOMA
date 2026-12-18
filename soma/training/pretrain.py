@@ -17,7 +17,7 @@ from ..corpus.tokenizer import SingleDigitBPETokenizer
 from ..utils import LiveProgressBar, RuntimeDevice, autocast_context
 from .common import (
     EVAL_SEED, RunRecorder, compile_cortex_blocks, make_scaler, mean, require_finite, resolve_steps, run_batch,
-    sample_train_loops, wsd_multiplier,
+    sample_train_loops, unwrap_compiled_blocks, wsd_multiplier,
 )
 from .optim import build_optimizer
 
@@ -160,9 +160,9 @@ def run_pretrain(
 
     imprint_lm = None
     if imprint_steps > 0 and (Path(data_dir) / SFT_TRAIN).exists():
-        # Switch to dynamic=True compilation for variable-length ChatLoader buckets (avoids 8x static recompiles)
-        if use_compile and runtime.mode == "cuda":
-            compile_cortex_blocks(model, dynamic=True)
+        # Stage 1B uses 8 variable ChatLoader buckets for only ~1,500 short steps: eager BF16 + fused bmm + FlexAttention
+        # finishes in ~5 min on H200 without paying 10+ min of Inductor recompilation stalls across buckets.
+        unwrap_compiled_blocks(model)
         chat = ChatLoader(read_jsonl(Path(data_dir) / SFT_TRAIN), tokenizer, model.cfg.max_seq_len, task_mix=0.15, recall_mix=0.30)
         imp_opt = build_optimizer(model, lr=imprint_lr, weight_decay=0.02, muon_scale=0.5)
         imp_bs = min(batch_size, 12)

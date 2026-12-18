@@ -30,6 +30,14 @@ _COMPILED_LSR2_KERNEL: Any = None
 _COMPILED_MEM_DYNAMIC: Optional[bool] = None
 
 
+def disable_compiled_memory_kernels() -> None:
+    """Restore eager memory kernels (avoids recompilation churn on variable-length stages like Stage 1B Imprinting)."""
+    global _COMPILED_DELTA_REC, _COMPILED_LSR2_KERNEL, _COMPILED_MEM_DYNAMIC
+    _COMPILED_DELTA_REC = None
+    _COMPILED_LSR2_KERNEL = None
+    _COMPILED_MEM_DYNAMIC = None
+
+
 def enable_compiled_memory_kernels(dynamic: bool = True) -> None:
     """Compile pure-tensor DeltaNet recurrence & Episodic LSR2 kernels (avoids `state is None` recompile churn)."""
     global _COMPILED_DELTA_REC, _COMPILED_LSR2_KERNEL, _COMPILED_MEM_DYNAMIC

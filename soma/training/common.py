@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import warnings
 from pathlib import Path
 from typing import Any, Dict
 
@@ -108,7 +109,10 @@ class RunRecorder:
 
 
 def unwrap_compiled_blocks(model: SOMAOrganism) -> None:
-    """Restore eager modules from torch.compile wrappers (e.g. before switching static -> dynamic compilation)."""
+    """Restore eager modules and memory kernels from torch.compile wrappers."""
+    from ..core.memory import disable_compiled_memory_kernels
+
+    disable_compiled_memory_kernels()
     model.motor = getattr(model.motor, "_orig_mod", model.motor)
     for i, layer in enumerate(model.core_layers):
         model.core_layers[i] = getattr(layer, "_orig_mod", layer)
@@ -119,6 +123,7 @@ def compile_cortex_blocks(model: SOMAOrganism, dynamic: bool = True) -> None:
     from ..core.memory import enable_compiled_memory_kernels
 
     unwrap_compiled_blocks(model)
+    warnings.filterwarnings("ignore", message=r".*torch\._prims_common\.check.*", category=FutureWarning)
     try:
         import torch._dynamo as dynamo
 
