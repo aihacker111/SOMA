@@ -202,8 +202,8 @@ def _extract_pref_pair(
     if chosen[:-1] != rejected[:-1]:
         return None
     if with_think:
-        c_last = normalize_think_tag(chosen[-1]["content"], max_think_chars=900, max_reply_chars=900)
-        r_last = normalize_think_tag(rejected[-1]["content"], max_think_chars=900, max_reply_chars=900)
+        c_last = normalize_think_tag(chosen[-1]["content"], max_think_chars=1850, max_reply_chars=1200)
+        r_last = normalize_think_tag(rejected[-1]["content"], max_think_chars=1850, max_reply_chars=1200)
         if c_last is None or r_last is None:
             return None
         chosen[-1]["content"], rejected[-1]["content"] = c_last, r_last
@@ -374,6 +374,34 @@ def prepare_all_datasets(
     manifest["verifiable_tasks"] = verifiable_counts
     manifest["gsm8k_tasks"] = sum(verifiable_counts.values())
     (data_dir / MANIFEST).write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return manifest
+
+
+def refresh_chat_dataset(
+    data_dir: Path,
+    max_sft_convs: int = 120_000,
+    max_seq_len: int = 1024,
+    allow_missing: bool = True,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Refresh only `sft_train.jsonl` + `sft_val.jsonl` using the existing tokenizer (keeps pretrain/Stage 1 intact)."""
+    data_dir = Path(data_dir)
+    tokenizer = load_tokenizer(data_dir)
+    rng = random.Random(seed)
+    print("[SOMA v6 | --chat-only] Refreshing reasoning chat, QA & math sources", flush=True)
+    chat_streams = open_sources(CHAT_SOURCES, allow_missing)
+    chat_meta = _collect_chat(data_dir, tokenizer, chat_streams, max_sft_convs, max_seq_len, rng)
+
+    manifest_path = data_dir / MANIFEST
+    manifest: Dict[str, Any] = (
+        json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+    )
+    licenses = dict(manifest.get("licenses") or {})
+    for s in chat_streams:
+        licenses[s.source.name] = s.source.license
+    manifest["licenses"] = licenses
+    manifest["chat"] = chat_meta
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     return manifest
 
 

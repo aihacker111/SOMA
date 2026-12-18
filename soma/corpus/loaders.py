@@ -29,6 +29,9 @@ class Batch(NamedTuple):
 
 _SOURCE_TO_DOMAIN: Dict[str, str] = {
     "smoltalk2-think": "dialogue",
+    "smoltalk2-everyday-think": "dialogue",
+    "smoltalk2-system-think": "dialogue",
+    "dolphin-r1-flash": "dialogue",
     "smol-smoltalk": "dialogue",
     "soda-social": "dialogue",
     "soda": "dialogue",

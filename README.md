@@ -24,7 +24,7 @@
    * **Counterfactual RL-ATP & Darwinian Apoptosis:** Cells earn/lose ATP directly from GRPO rollout advantages (`metabolize_rl`); starved daughters die and rebirth from the highest-ATP donor.
 4. **2-Stage Living Training + Homeostatic Data Diet:**
    * **Stage 1 (`K=1`):** Reasoning-First Pretrain (`1,024` window, `50%` cross-window memory) + Cold-Start Imprinting (`--imprint-steps`).
-   * **Stage 2 (`K=1 → K=4`, `evolve-rl`):** Frozen `K=1` stem KL anchor + KV-cached **Online GRPO** (math, word problems, logic, `<CTX>`, and cross-window recall with gradients through `encode_memory`) + interleaved **DPO** + **Homeostatic Balancing** (`count^0.30` stratification, Loss-EMA balancing, and ZPD RL curriculum).
+   * **Stage 2 (`K=1 → K=4`, `evolve-rl`):** Frozen `K=1` stem KL anchor + 3-pillar balanced training (**40% Multi-turn Chat/Think SFT** with memory carry + **35% CUDA-Graph Online GRPO** on math, word problems, logic, `<CTX>`, and cross-window recall + **25% Length-Normalized DPO-Positive**) + **Homeostatic Balancing** (`count^0.30` stratification, Loss-EMA balancing, and ZPD RL curriculum).
 
 ---
 
@@ -88,8 +88,8 @@ python3 main.py chat --run-dir runs/soma_v6/stage2_rl --device cuda:0
 | Phase | Datasets (Parquet-native, verified live on HF Hub) | Self-Balancing Mechanism |
 |---|---|---|
 | **Stage 1 Pretrain** | `TinyStoriesV2`, `TinyDialogues`, `SODA`, `Cosmopedia v2`, `FineWeb-Edu`, **`FineMath-4plus`**, **`ScienceQA`** (text), **`MetaMathQA`** (GSM), Synthetic Planning (`8%`) | Linear curriculum token mixer (`start → end`) |
-| **Imprinting / Chat** | **`SmolTalk2`** (`everyday_convs_think`), **`Smol-SmolTalk`**, **`SODA`** (Theory-of-Mind `<THINK>`), **`ScienceQA`**, **`ECQA`**, **`StrategyQA`**, **`SlimOrca-Dedup`**, `GSM8K`, **`MetaMathQA`**, **`OpenMathInstruct-2`** (GSM), `Orca-Math`, **`SVAMP`** | `HomeostaticDomainBalancer` ($N_d^{0.30}$ prior + live per-sample Loss-EMA) |
-| **Stage 2 `evolve-rl`** | Verifiable GRPO (`GSM8K` + `OpenMathInstruct-2 GSM` + `SVAMP` + `StrategyQA` + Synthetic `word_math`/logic/recall) + Interleaved DPO (`SmolTalk2 Preference` + `UltraFeedback`) | `HomeostaticRLCurriculum` (active ZPD pass-rate targeting + GRPO/DPO homeostasis) |
+| **Imprinting / Chat** | **`SmolTalk2`** (`everyday_convs_think` + `systemchats_think`), **`Dolphin-R1`** (`reasoning-flash`), **`Smol-SmolTalk`**, **`SODA`** (Theory-of-Mind `<THINK>`), **`ScienceQA`**, **`ECQA`**, **`StrategyQA`**, **`SlimOrca-Dedup`**, `GSM8K`, **`MetaMathQA`**, **`OpenMathInstruct-2`** (GSM), `Orca-Math`, **`SVAMP`** | `HomeostaticDomainBalancer` ($N_d^{0.30}$ prior + live per-sample Loss-EMA) |
+| **Stage 2 `evolve-rl`** | 40% Multi-turn Chat/Think SFT (`ChatLoader`, 30% memory carry) + 35% Verifiable GRPO (`GSM8K` + `OpenMathInstruct-2 GSM` + `SVAMP` + `StrategyQA` + Synthetic `word_math`/logic/recall) + 25% DPO-Positive (`SmolTalk2 Preference` + `UltraFeedback`) | `HomeostaticDomainBalancer` + `HomeostaticRLCurriculum` (active ZPD targeting + GRPO/DPO homeostasis) |
 
 ---
 

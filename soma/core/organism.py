@@ -544,7 +544,7 @@ class SOMAOrganism(nn.Module):
         truncate = training and torch.is_grad_enabled() and 0 < c.bptt_loops < total_loops
         grad_start = total_loops - c.bptt_loops if truncate else 0
         use_ckpt = (
-            training
+            (not caching)
             and torch.is_grad_enabled()
             and c.grad_checkpoint
             and (k_cells > 1 or stream.shape[1] >= 512)

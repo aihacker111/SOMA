@@ -35,23 +35,56 @@ class CorticalEvolutionEngine:
         self._torch_rng = torch.Generator().manual_seed(seed)
 
     @staticmethod
+    def _fitness_from_metrics(lm: float, fp: float, mi: float, diff: float) -> float:
+        return -lm - 0.15 * fp + 0.12 * mi - 0.15 * diff
+
+    @staticmethod
     def _fitness_from_output(out) -> float:
-        return -float(out.final_lm_loss) - 0.15 * out.fp_residual + 0.12 * out.mi_xc - 0.15 * float(out.diff_loss)
+        return CorticalEvolutionEngine._fitness_from_metrics(
+            float(out.final_lm_loss), out.fp_residual, out.mi_xc, float(out.diff_loss)
+        )
+
+    @staticmethod
+    def _chunk_size(model: SOMAOrganism, batch: Batch) -> int:
+        bsz, seq_len = batch.inputs.shape
+        if model.num_cells > 1 or seq_len >= 512:
+            return min(bsz, 2)
+        return bsz
+
+    @staticmethod
+    def _slice_batch(batch: Batch, start: int, end: int) -> Batch:
+        return Batch(
+            batch.inputs[start:end],
+            batch.targets[start:end],
+            None if batch.context is None else batch.context[start:end],
+            None if batch.domains is None else batch.domains[start:end],
+        )
 
     @torch.no_grad()
     def fitness(self, model: SOMAOrganism, batch: Batch) -> float:
-        """Deterministic multi-objective score, higher is better."""
+        """Deterministic multi-objective score (chunked at K>1 / long seq to stay low-VRAM), higher is better."""
         was_training = model.training
         model.eval()
+        bsz = batch.inputs.shape[0]
+        mb = self._chunk_size(model, batch)
+        lm_acc = fp_acc = mi_acc = diff_acc = 0.0
         try:
-            with autocast_context(self.runtime):
-                out = model(batch.inputs, target_ids=batch.targets, enable_knockout=False)
-            return self._fitness_from_output(out)
+            for s in range(0, bsz, mb):
+                e = min(bsz, s + mb)
+                w = (e - s) / float(bsz)
+                sub = self._slice_batch(batch, s, e)
+                with autocast_context(self.runtime):
+                    out = model(sub.inputs, target_ids=sub.targets, enable_knockout=False)
+                lm_acc += w * float(out.final_lm_loss)
+                fp_acc += w * out.fp_residual
+                mi_acc += w * out.mi_xc
+                diff_acc += w * float(out.diff_loss)
+            return self._fitness_from_metrics(lm_acc, fp_acc, mi_acc, diff_acc)
         finally:
             model.train(was_training)
 
     def _score_mother_newborn(self, model: SOMAOrganism, cell: int, batch: Batch) -> Tuple[float, float]:
-        """Compute `(rank_score, fitness)` in one pass for a zero-initialized newborn budding from Mother.
+        """Compute `(rank_score, fitness)` in chunked low-VRAM passes for a zero-initialized newborn from Mother.
 
         Because `d_q_up`, `d_v_up`, and `d_niche_gate` start at 0.0 for exact newborn invariance, forward logits
         are identical across candidates. Adding the GradMax RMS w.r.t. those zero output projections measures
@@ -60,18 +93,29 @@ class CorticalEvolutionEngine:
         was_training = model.training
         model.eval()
         idx = cell - 1
+        bsz = batch.inputs.shape[0]
+        mb = self._chunk_size(model, batch)
+        lm_acc = fp_acc = mi_acc = diff_acc = 0.0
+        targets = (model.d_q_up, model.d_v_up, model.d_niche_gate)
+        grad_acc: List[Optional[torch.Tensor]] = [None] * len(targets)
         try:
-            with torch.enable_grad(), autocast_context(self.runtime):
-                out = model(batch.inputs, target_ids=batch.targets, enable_knockout=False)
-                grads = torch.autograd.grad(
-                    out.final_lm_loss,
-                    (model.d_q_up, model.d_v_up, model.d_niche_gate),
-                    allow_unused=True,
-                )
-            fit = self._fitness_from_output(out)
-            gradmax = sum(
-                float(g[idx].detach().float().pow(2).mean().sqrt()) for g in grads if g is not None
-            )
+            for s in range(0, bsz, mb):
+                e = min(bsz, s + mb)
+                w = (e - s) / float(bsz)
+                sub = self._slice_batch(batch, s, e)
+                with torch.enable_grad(), autocast_context(self.runtime):
+                    out = model(sub.inputs, target_ids=sub.targets, enable_knockout=False)
+                    grads = torch.autograd.grad(out.final_lm_loss, targets, allow_unused=True)
+                lm_acc += w * float(out.final_lm_loss.detach())
+                fp_acc += w * out.fp_residual
+                mi_acc += w * out.mi_xc
+                diff_acc += w * float(out.diff_loss.detach())
+                for i, g in enumerate(grads):
+                    if g is not None:
+                        piece = g[idx].detach().float() * w
+                        grad_acc[i] = piece if grad_acc[i] is None else (grad_acc[i] + piece)
+            fit = self._fitness_from_metrics(lm_acc, fp_acc, mi_acc, diff_acc)
+            gradmax = sum(float(g.pow(2).mean().sqrt()) for g in grad_acc if g is not None)
             return fit + 0.10 * gradmax, fit
         finally:
             model.train(was_training)

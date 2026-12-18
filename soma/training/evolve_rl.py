@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from ..core import SOMAOrganism, save_checkpoint
 from ..core.generation import clear_decode_graphs, generate_batch, score_responses
 from ..corpus.loaders import Batch, ChatLoader, PreferenceLoader, ReasoningTaskPool, pad_rows, read_jsonl
-from ..corpus.prepare import DPO_PAIRS, GSM8K_TASKS, SFT_VAL
+from ..corpus.prepare import DPO_PAIRS, GSM8K_TASKS, SFT_TRAIN, SFT_VAL
 from ..corpus.sources import synthetic_conversation
 from ..corpus.tasks import VerifiableTask, generate_recall_dialogue, verify_reasoning_answer
 from ..corpus.tokenizer import IGNORE_INDEX, SingleDigitBPETokenizer
@@ -82,13 +82,16 @@ def _task_rollout_budget(category: str, max_rollout_tokens: int) -> Tuple[int, i
     return tokens, think
 
 
-def _trim_pad(ids: torch.Tensor, pad_id: int) -> torch.Tensor:
-    """Drop trailing columns that are all padding in a micro-batch so short pairs avoid O(T^2) padded attention."""
+def _trim_pad_len(ids: torch.Tensor, pad_id: int) -> int:
     non_pad = (ids != pad_id).any(dim=0)
     if not bool(non_pad.any()):
-        return ids[:, :2]
-    last = int(non_pad.nonzero(as_tuple=False)[-1].item()) + 1
-    return ids[:, : max(2, last)]
+        return 2
+    return max(2, int(non_pad.nonzero(as_tuple=False)[-1].item()) + 1)
+
+
+def _trim_pad(ids: torch.Tensor, pad_id: int) -> torch.Tensor:
+    """Drop trailing columns that are all padding in a micro-batch so short pairs avoid O(T^2) padded attention."""
+    return ids[:, : _trim_pad_len(ids, pad_id)]
 
 
 def _synthetic_selection_batch(
@@ -212,11 +215,25 @@ def _evaluate_selection(
     model.eval()
     lm_vals, fp_vals, mi_vals = [], [], []
     for batch in val_batches:
-        with autocast_context(runtime):
-            out = run_batch(model, batch, loops=loops)
-        lm_vals.append(float(out.final_lm_loss))
-        fp_vals.append(out.fp_residual)
-        mi_vals.append(out.mi_xc)
+        bsz = batch.inputs.shape[0]
+        mb = min(bsz, 2) if (model.num_cells > 1 or batch.inputs.shape[1] >= 512) else bsz
+        lm_acc = fp_acc = mi_acc = 0.0
+        for s in range(0, bsz, mb):
+            e = min(bsz, s + mb)
+            w = (e - s) / float(bsz)
+            sub = Batch(
+                batch.inputs[s:e],
+                batch.targets[s:e],
+                None if batch.context is None else batch.context[s:e],
+            )
+            with autocast_context(runtime):
+                out = run_batch(model, sub, loops=loops)
+            lm_acc += w * float(out.final_lm_loss)
+            fp_acc += w * out.fp_residual
+            mi_acc += w * out.mi_xc
+        lm_vals.append(lm_acc)
+        fp_vals.append(fp_acc)
+        mi_vals.append(mi_acc)
     model.train(was_training)
     return {"val_lm": mean(lm_vals), "fp_residual": mean(fp_vals), "mi_xc": mean(mi_vals)}
 
@@ -385,8 +402,11 @@ def _dpo_step(
     """Exact micro-batched Length-Normalized DPO-Positive update (zero OOM + prevents val_lm likelihood displacement)."""
     n_total = batch.chosen.shape[0]
     mb = max(1, min(n_total, dpo_micro_batch))
-    if model.num_cells == 1 and max(batch.chosen.shape[1], batch.rejected.shape[1]) <= 384:
+    max_seq = max(batch.chosen.shape[1], batch.rejected.shape[1])
+    if model.num_cells == 1 and max_seq <= 384:
         mb = min(n_total, max(mb, 4))
+    elif model.num_cells >= 3 and max_seq > 640:
+        mb = 1
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -434,13 +454,78 @@ def _dpo_step(
     return hits / max(n_total, 1)
 
 
+def _sft_step(
+    model: SOMAOrganism,
+    optimizer: Any,
+    scaler: torch.amp.GradScaler,
+    engine: CorticalEvolutionEngine,
+    train_chat: ChatLoader,
+    batch: Batch,
+    pad_id: int,
+    n_loops: int,
+    diff_weight: float,
+    sft_micro_batch: int,
+    in_nursery: bool,
+    step: int,
+    runtime: RuntimeDevice,
+) -> float:
+    """Exact micro-batched multi-turn chat/reasoning SFT anchor (balances dialogue, QA & math + memory carry)."""
+    n_total = batch.inputs.shape[0]
+    mb = max(1, min(n_total, sft_micro_batch))
+    max_seq = batch.inputs.shape[1]
+    if model.num_cells == 1 and max_seq <= 384:
+        mb = min(n_total, max(mb, 4))
+    elif model.num_cells >= 3 and max_seq > 640:
+        mb = 1
+
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    lm_acc = 0.0
+    share_accum: Optional[torch.Tensor] = None
+
+    for s in range(0, n_total, mb):
+        e = min(n_total, s + mb)
+        mb_n = e - s
+        w = mb_n / float(n_total)
+        inp_mb = batch.inputs[s:e]
+        cut = _trim_pad_len(inp_mb, pad_id)
+        ctx_mb = None if batch.context is None else _trim_pad(batch.context[s:e], pad_id)
+        dom_mb = None if batch.domains is None else batch.domains[s:e]
+        sub = Batch(inp_mb[:, :cut], batch.targets[s:e, :cut], ctx_mb, dom_mb)
+        with autocast_context(runtime):
+            out = run_batch(model, sub, loops=n_loops)
+            mb_loss = out.lm_loss
+            if out.diff_loss is not None and diff_weight > 0.0:
+                mb_loss = mb_loss + diff_weight * out.diff_loss
+            scaled_loss = mb_loss * w
+
+        require_finite(float(mb_loss.detach().item()), step)
+        scaler.scale(scaled_loss).backward()
+        train_chat.observe_batch_output(sub, out.logits)
+        lm_acc += w * float(out.final_lm_loss.detach().item())
+        if model.num_cells > 1 and out.alive_weights is not None:
+            mb_shares = model.alive_shares(out.alive_weights, sub.inputs, pad_id) * w
+            share_accum = mb_shares if share_accum is None else (share_accum + mb_shares)
+            if in_nursery:
+                model.update_alive_bias_balance(out.alive_weights, sub.inputs, pad_id, step_size=0.015 * w)
+
+    scaler.unscale_(optimizer)
+    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    scaler.step(optimizer)
+    scaler.update()
+
+    if model.num_cells > 1 and share_accum is not None:
+        engine.metabolize(model, share_accum)
+    return lm_acc
+
+
 def run_evolve_rl(
     model: SOMAOrganism,
     tokenizer: SingleDigitBPETokenizer,
     data_dir: Path,
     run_dir: Path,
     runtime: RuntimeDevice,
-    steps: int = 2500,
+    steps: int = 3000,
     grpo_group: int = 6,
     lr: float = 1.2e-4,
     mother_lr_scale: float = 0.65,
@@ -452,10 +537,14 @@ def run_evolve_rl(
     dpo_batch_size: int = 8,
     dpo_micro_batch: int = 2,
     grpo_micro_batch: int = 4,
-    verifiable_prob: float = 0.75,
+    sft_prob: float = 0.40,
+    sft_batch_size: int = 8,
+    sft_micro_batch: int = 2,
+    sft_carry_prob: float = 0.30,
+    verifiable_prob: float = 0.35,
     recall_prob: float = 0.20,
     diff_weight: float = 0.10,
-    guided_fail_weight: float = 0.20,
+    guided_fail_weight: float = 0.05,
     target_cells: int = 4,
     tournament_candidates: int = 4,
     apoptosis_every: int = 400,
@@ -469,7 +558,7 @@ def run_evolve_rl(
     use_compile: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Unified Stage 2: grow K=1 -> K=target_cells via Online GRPO + DPO-Positive + RL-ATP Natural Selection."""
+    """Unified Stage 2: grow K=1 -> K=target_cells via balanced Multi-turn SFT + Online GRPO + DPO-Positive + Evolution."""
     rng = random.Random(seed)
     data_dir = Path(data_dir)
     model.to(runtime.device)
@@ -480,8 +569,27 @@ def run_evolve_rl(
 
     tasks = ReasoningTaskPool(data_dir / GSM8K_TASKS)
     pairs = PreferenceLoader(data_dir / DPO_PAIRS, tokenizer, max_len)
+
+    train_chat: Optional[ChatLoader] = None
+    sft_train_path = data_dir / SFT_TRAIN
+    if sft_prob > 0.0 and sft_train_path.exists():
+        train_records = read_jsonl(sft_train_path)
+        if train_records:
+            try:
+                train_chat = ChatLoader(train_records, tokenizer, max_len, task_mix=0.06, recall_mix=0.25)
+            except ValueError:
+                train_chat = None
+
     has_dpo = len(pairs) > 0 and verifiable_prob < 1.0
-    eff_verifiable_prob = verifiable_prob if has_dpo else 1.0
+    has_sft = train_chat is not None and sft_prob > 0.0
+    eff_sft_prob = (
+        min(sft_prob, max(0.0, 1.0 - verifiable_prob - (0.15 if has_dpo else 0.0)))
+        if has_sft
+        else 0.0
+    )
+    rl_budget = max(0.0, 1.0 - eff_sft_prob)
+    eff_verifiable_prob = min(verifiable_prob, rl_budget) if has_dpo else rl_budget
+    eff_dpo_prob = max(0.0, rl_budget - eff_verifiable_prob) if has_dpo else 0.0
 
     sft_val_path = data_dir / SFT_VAL
     val_chat: Optional[ChatLoader] = None
@@ -489,7 +597,7 @@ def run_evolve_rl(
         records = read_jsonl(sft_val_path)
         if records:
             try:
-                val_chat = ChatLoader(records, tokenizer, max_len, task_mix=0.25, recall_mix=0.35)
+                val_chat = ChatLoader(records, tokenizer, max_len, task_mix=0.15, recall_mix=0.30)
             except ValueError:
                 val_chat = None
 
@@ -528,22 +636,25 @@ def run_evolve_rl(
         f"\n[SOMA v6 | Unified Stage 2 RL+Evolution] {runtime.description} | "
         f"cells {model.num_cells} -> {goal} (births@{births}) | "
         f"params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
-        f"  {steps:,} steps | GRPO group={group} (mb={grpo_micro_batch}, tok<={rollout_tokens}, "
-        f"verifiable={eff_verifiable_prob:.0%}, recall={recall_prob:.0%}, gsm8k={len(tasks):,}) | "
-        f"DPO pairs={len(pairs):,} (bs={dpo_batch_size}/mb={dpo_micro_batch}, beta={dpo_beta}) | "
-        f"lr={lr:.1e} (growth={growth_lr_scale:.1f}x) | loops={n_loops}",
+        f"  {steps:,} steps | mix: SFT={eff_sft_prob:.0%} ({len(train_chat) if train_chat else 0:,} chats, "
+        f"bs={sft_batch_size}/mb={sft_micro_batch}, carry={sft_carry_prob:.0%}) | "
+        f"GRPO={eff_verifiable_prob:.0%} (group={group}/mb={grpo_micro_batch}, tok<={rollout_tokens}, "
+        f"recall={recall_prob:.0%}, gsm8k={len(tasks):,}) | "
+        f"DPO={eff_dpo_prob:.0%} ({len(pairs):,} pairs, bs={dpo_batch_size}/mb={dpo_micro_batch}, beta={dpo_beta})\n"
+        f"  lr={lr:.1e} (growth={growth_lr_scale:.1f}x) | guided_fail={guided_fail_weight} | loops={n_loops}",
         flush=True,
     )
     bar = LiveProgressBar("EVOLVE-RL", total=steps)
     recorder = RunRecorder("evolve_rl", run_dir, model, tokenizer, bar)
 
-    grpo_updates = guided_updates = grpo_passed = grpo_rolled = 0
+    sft_updates = grpo_updates = guided_updates = grpo_passed = grpo_rolled = 0
     recall_passed = recall_rolled = 0
     dpo_updates = apoptosis_count = genome_commits = 0
     recall_pass_ema = 0.50
     dpo_acc_ema = 0.75
     kls: List[float] = []
     dpo_accs: List[float] = []
+    sft_lms: List[float] = []
     recent_pass: List[float] = []
     recent_rec: List[float] = []
     scores: Dict[str, float] = {}
@@ -562,78 +673,92 @@ def run_evolve_rl(
             in_nursery = step <= 0.50 * steps
             in_apoptosis_window = apoptosis_every > 0 and 0.50 * steps < step <= 0.85 * steps
 
-            # Homeostatic GRPO vs DPO balance: gently shift toward DPO if preference acc slips, else toward GRPO
-            if has_dpo:
-                dpo_shift = max(-0.12, min(0.12, 0.40 * (dpo_acc_ema - 0.78)))
-                live_verifiable_prob = max(0.50, min(0.92, eff_verifiable_prob + dpo_shift))
-            else:
-                live_verifiable_prob = 1.0
-
-            if rng.random() < live_verifiable_prob:
-                if recall_prob > 0.0:
-                    zpd_rec = 3.0 * recall_pass_ema * (1.0 - recall_pass_ema) + 0.85 * (1.0 - recall_pass_ema) + 0.15
-                    live_recall_prob = max(0.08, min(0.40, recall_prob * zpd_rec))
-                else:
-                    live_recall_prob = 0.0
-                is_recall = rng.random() < live_recall_prob
-                task_domain = ""
-                task: Optional[VerifiableTask] = None
-                if is_recall:
-                    rollout = _rollout_recall(model, tokenizer, runtime, rng, group, n_loops, rollout_tokens)
-                else:
-                    task = tasks.sample(rng)
-                    task_domain = tasks.last_domain
-                    rollout = _rollout_reasoning(model, tokenizer, runtime, task, group, n_loops, rollout_tokens)
-
-                if rollout is not None:
-                    prompt, sequences, rewards, correct, past_ids = rollout
-                    step_rate = correct / group
-                    grpo_passed += correct
-                    grpo_rolled += group
-                    recent_pass.append(step_rate)
-                    if is_recall:
-                        recall_passed += correct
-                        recall_rolled += group
-                        recent_rec.append(step_rate)
-                        recall_pass_ema = 0.90 * recall_pass_ema + 0.10 * step_rate
-                    elif task_domain:
-                        tasks.observe(task_domain, step_rate)
-
-                    reward_t = torch.tensor(rewards, device=runtime.device, dtype=torch.float32)
-                    reward_std = float(reward_t.std(unbiased=False).item())
-                    if reward_std > 1e-4:
-                        advantage = ((reward_t - reward_t.mean()) / (reward_std + 1e-4)).clamp(-2.5, 2.5)
-                        ids = pad_rows(sequences, pad_id, runtime.device)
-                        prompt_lens = torch.full((group,), len(prompt), device=runtime.device, dtype=torch.long)
-                        kl_val = _grpo_step(
-                            model, reference, optimizer, scaler, engine, ids, prompt_lens, advantage, past_ids,
-                            pad_id, tokenizer.BOS_ID, n_loops, kl_beta, diff_weight, grpo_micro_batch, in_nursery,
-                            runtime,
-                        )
-                        if kl_val is not None:
-                            grpo_updates += 1
-                            kls.append(kl_val)
-                    elif not is_recall and correct == 0 and task is not None and guided_fail_weight > 0.0:
-                        if _guided_fail_step(
-                            model, reference, optimizer, scaler, engine, tokenizer, prompt, task, n_loops,
-                            kl_beta, diff_weight, guided_fail_weight, in_nursery, runtime,
-                        ):
-                            guided_updates += 1
-            else:
-                batch = pairs.next_batch(dpo_batch_size, runtime.device, rng)
-                batch_dpo_acc = _dpo_step(
-                    model, reference, optimizer, scaler, engine, batch, pad_id, n_loops, dpo_beta,
-                    diff_weight, dpo_micro_batch, in_nursery, step, runtime,
+            # Three-pillar routing: anchored SFT prevents chat collapse, while RL budget shifts between GRPO & DPO
+            u = rng.random()
+            if u < eff_sft_prob and train_chat is not None:
+                sft_batch = train_chat.next_batch(
+                    sft_batch_size, runtime.device, rng, with_context=rng.random() < sft_carry_prob
                 )
-                dpo_updates += 1
-                dpo_accs.append(batch_dpo_acc)
-                dpo_acc_ema = 0.90 * dpo_acc_ema + 0.10 * batch_dpo_acc
+                sft_lm = _sft_step(
+                    model, optimizer, scaler, engine, train_chat, sft_batch, pad_id, n_loops,
+                    diff_weight, sft_micro_batch, in_nursery, step, runtime,
+                )
+                sft_updates += 1
+                sft_lms.append(sft_lm)
+            else:
+                if has_dpo and rl_budget > 1e-6:
+                    dpo_shift = max(-0.08, min(0.08, 0.30 * (dpo_acc_ema - 0.78)))
+                    live_verifiable = max(0.35 * rl_budget, min(0.85 * rl_budget, eff_verifiable_prob + dpo_shift))
+                else:
+                    live_verifiable = rl_budget
+                use_grpo = (u - eff_sft_prob) < live_verifiable
+                if use_grpo:
+                    if recall_prob > 0.0:
+                        zpd_rec = 3.0 * recall_pass_ema * (1.0 - recall_pass_ema) + 0.85 * (1.0 - recall_pass_ema) + 0.15
+                        live_recall_prob = max(0.08, min(0.40, recall_prob * zpd_rec))
+                    else:
+                        live_recall_prob = 0.0
+                    is_recall = rng.random() < live_recall_prob
+                    task_domain = ""
+                    task: Optional[VerifiableTask] = None
+                    if is_recall:
+                        rollout = _rollout_recall(model, tokenizer, runtime, rng, group, n_loops, rollout_tokens)
+                    else:
+                        task = tasks.sample(rng)
+                        task_domain = tasks.last_domain
+                        rollout = _rollout_reasoning(model, tokenizer, runtime, task, group, n_loops, rollout_tokens)
+
+                    if rollout is not None:
+                        prompt, sequences, rewards, correct, past_ids = rollout
+                        step_rate = correct / group
+                        grpo_passed += correct
+                        grpo_rolled += group
+                        recent_pass.append(step_rate)
+                        if is_recall:
+                            recall_passed += correct
+                            recall_rolled += group
+                            recent_rec.append(step_rate)
+                            recall_pass_ema = 0.90 * recall_pass_ema + 0.10 * step_rate
+                        elif task_domain:
+                            tasks.observe(task_domain, step_rate)
+
+                        reward_t = torch.tensor(rewards, device=runtime.device, dtype=torch.float32)
+                        reward_std = float(reward_t.std(unbiased=False).item())
+                        if reward_std > 1e-4:
+                            advantage = ((reward_t - reward_t.mean()) / (reward_std + 1e-4)).clamp(-2.5, 2.5)
+                            ids = pad_rows(sequences, pad_id, runtime.device)
+                            prompt_lens = torch.full((group,), len(prompt), device=runtime.device, dtype=torch.long)
+                            kl_val = _grpo_step(
+                                model, reference, optimizer, scaler, engine, ids, prompt_lens, advantage, past_ids,
+                                pad_id, tokenizer.BOS_ID, n_loops, kl_beta, diff_weight, grpo_micro_batch, in_nursery,
+                                runtime,
+                            )
+                            if kl_val is not None:
+                                grpo_updates += 1
+                                kls.append(kl_val)
+                        elif not is_recall and correct == 0 and task is not None and guided_fail_weight > 0.0:
+                            if _guided_fail_step(
+                                model, reference, optimizer, scaler, engine, tokenizer, prompt, task, n_loops,
+                                kl_beta, diff_weight, guided_fail_weight, in_nursery, runtime,
+                            ):
+                                guided_updates += 1
+                else:
+                    batch = pairs.next_batch(dpo_batch_size, runtime.device, rng)
+                    batch_dpo_acc = _dpo_step(
+                        model, reference, optimizer, scaler, engine, batch, pad_id, n_loops, dpo_beta,
+                        diff_weight, dpo_micro_batch, in_nursery, step, runtime,
+                    )
+                    dpo_updates += 1
+                    dpo_accs.append(batch_dpo_acc)
+                    dpo_acc_ema = 0.90 * dpo_acc_ema + 0.10 * batch_dpo_acc
 
             # Morphogenesis: GradMax Tournament Mitosis (K=1 -> target_cells)
             while births and step >= births[0]:
                 births.pop(0)
-                report, remap = engine.tournament_mitosis(model, make_selection_batch(step), tournament_candidates)
                 clear_decode_graphs(model)
+                if runtime.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                report, remap = engine.tournament_mitosis(model, make_selection_batch(step), tournament_candidates)
                 rebuild_after_mitosis(optimizer, model, remap, lr=step_lr, **optim_args)
                 if runtime.device.type == "cuda":
                     torch.cuda.empty_cache()
@@ -672,6 +797,9 @@ def run_evolve_rl(
                     {
                         "step": step,
                         "num_cells": model.num_cells,
+                        "sft_updates": sft_updates,
+                        "sft_lm": mean(sft_lms[-50:]) if sft_lms else 0.0,
+                        "sft_domain_weights": train_chat.domain_weights if train_chat is not None else {},
                         "grpo_updates": grpo_updates,
                         "guided_updates": guided_updates,
                         "grpo_pass_rate": pass_cum,
@@ -691,8 +819,9 @@ def run_evolve_rl(
                         "compiled": compiled,
                     }
                 )
+                sft_str = f"sft={sft_updates}({mean(sft_lms[-50:]):.2f}) | " if sft_updates else ""
                 recorder.say(
-                    f"step {step:5d}/{steps} | K={model.num_cells} | grpo={grpo_updates}(+{guided_updates}g) "
+                    f"step {step:5d}/{steps} | K={model.num_cells} | {sft_str}grpo={grpo_updates}(+{guided_updates}g) "
                     f"pass={pass_roll:.1%}[cum {pass_cum:.1%}] (rec={rec_roll:.1%}) kl={mean(kls[-50:]):.3f} | "
                     f"dpo={dpo_updates} acc={dpo_acc:.1%} | val={scores['val_lm']:.4f} "
                     f"I(X;C)={scores['mi_xc']:.3f} | atp={atp}"
@@ -713,7 +842,7 @@ def run_evolve_rl(
             bar.update(
                 step,
                 info=(
-                    f"K={model.num_cells} upd={grpo_updates}+{guided_updates}g+{dpo_updates}d "
+                    f"K={model.num_cells} upd={sft_updates}s+{grpo_updates}r+{guided_updates}g+{dpo_updates}d "
                     f"pass={mean(recent_pass[-50:]):.1%} kl={mean(kls[-20:]):.3f}"
                 ),
             )
@@ -722,6 +851,8 @@ def run_evolve_rl(
     summary: Dict[str, Any] = {
         "steps": steps,
         "num_cells": model.num_cells,
+        "sft_updates": sft_updates,
+        "sft_lm": mean(sft_lms[-50:]) if sft_lms else 0.0,
         "grpo_updates": grpo_updates,
         "guided_updates": guided_updates,
         "grpo_pass_rate": grpo_passed / max(grpo_rolled, 1),

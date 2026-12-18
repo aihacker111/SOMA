@@ -177,6 +177,32 @@ def test_extractors_read_the_published_formats():
         {"role": "assistant", "content": "Gravity pulls objects with mass toward each other."},
     ]
 
+    # Conversational `<THINK>` extractors accept up to 1,850-char thoughts and Dolphin-R1 separate/inline traces
+    long_thought = "First understand the user's mood and respond warmly. " * 25  # ~1,325 chars (> old 950 limit)
+    st = src.smoltalk_think_messages({
+        "messages": [
+            {"role": "user", "content": "Hey, how are you?"},
+            {"role": "assistant", "content": f"<think>{long_thought}</think>I'm doing great! How's your day?"},
+        ]
+    })
+    assert st is not None and st[1]["content"].startswith("<THINK>") and "I'm doing great!" in st[1]["content"]
+
+    dl_sep = src.dolphin_think_messages({
+        "messages": [
+            {"role": "user", "content": "Why do cats purr?"},
+            {"role": "assistant", "content": "Cats purr to communicate comfort and sometimes to self-soothe."},
+        ],
+        "reasoning": "The user asks a friendly biology question. Give a clear, warm answer.",
+    })
+    assert dl_sep is not None and dl_sep[1]["content"].startswith("<THINK>The user asks")
+    dl_inline = src.dolphin_think_messages({
+        "messages": [
+            {"role": "user", "content": "Hi there!"},
+            {"role": "assistant", "content": "<|begin_of_thought|>Greet them warmly.<|end_of_thought|>Hey! Great to hear from you."},
+        ]
+    })
+    assert dl_inline is not None and dl_inline[1]["content"] == "<THINK>Greet them warmly.</THINK>Hey! Great to hear from you."
+
 
 # ---------------------------------------------------------------------- packing with a fake hub
 
@@ -227,6 +253,13 @@ def _fake_hub(monkeypatch, broken=()):
                 {"role": "user", "content": "Why is the sky blue?"},
                 {"role": "assistant", "content": "Sunlight scatters in the atmosphere, and blue light scatters more than red."},
             ]
+        },
+        "cognitivecomputations/dolphin-r1": {
+            "messages": [
+                {"role": "user", "content": "How can I sleep better tonight?"},
+                {"role": "assistant", "content": "Try dimming screens an hour before bed and keeping the room cool."},
+            ],
+            "reasoning": "Give two simple, practical sleep hygiene tips in a warm tone.",
         },
         "tasksource/ecqa": {
             "q_text": "What keeps rain off your head?", "q_op1": "umbrella", "q_op2": "shoe",
@@ -299,7 +332,16 @@ def test_preparation_hits_token_shares_and_reports_exhaustion(tmp_path, monkeypa
     tokens = np.fromfile(tmp_path / PRETRAIN_TRAIN, dtype=np.uint16)
     assert tokens.max() < tok.vocab_size and tokens[0] == tok.BOS_ID
     sft_sources = {r["source"] for r in read_jsonl(tmp_path / SFT_TRAIN)}
-    assert sft_sources >= {"smoltalk2-think", "smol-smoltalk", "soda-social", "ecqa", "strategyqa", "metamath-gsm", "openmath2-gsm", "svamp"}
+    assert sft_sources >= {
+        "smoltalk2-everyday-think", "smoltalk2-system-think", "dolphin-r1-flash",
+        "smol-smoltalk", "soda-social", "ecqa", "strategyqa", "metamath-gsm", "openmath2-gsm", "svamp",
+    }
+    # `--chat-only` refreshes sft_train/sft_val while leaving pretrain_train.bin and tokenizer untouched
+    from soma.corpus.prepare import refresh_chat_dataset
+    pre_before = (tmp_path / PRETRAIN_TRAIN).read_bytes()
+    refreshed = refresh_chat_dataset(tmp_path, max_sft_convs=200, max_seq_len=256, allow_missing=False, seed=7)
+    assert (tmp_path / PRETRAIN_TRAIN).read_bytes() == pre_before
+    assert refreshed["chat"]["train"] > 0 and "dolphin-r1-flash" in refreshed["chat"]["per_source"]
 
 
 def test_a_missing_source_is_loud(tmp_path, monkeypatch, capsys):

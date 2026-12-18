@@ -11,7 +11,7 @@ import yaml
 
 from .core import SOMAConfig, SOMAOrganism, load_checkpoint
 from .core.generation import THINK_MODES
-from .corpus.prepare import load_tokenizer, prepare_all_datasets, prepare_smoke_dataset
+from .corpus.prepare import load_tokenizer, prepare_all_datasets, prepare_smoke_dataset, refresh_chat_dataset
 from .utils import resolve_device, set_seed
 
 DEFAULT_CONFIG = "configs/soma_v6_5m.yaml"
@@ -79,6 +79,10 @@ def cmd_prepare_data(args: argparse.Namespace) -> None:
     cfg = model_config(load_config(args.config))
     if args.smoke:
         manifest = prepare_smoke_dataset(Path(args.data_dir), min(cfg.vocab_size, 1024), cfg.max_seq_len, args.seed)
+    elif args.chat_only:
+        manifest = refresh_chat_dataset(
+            Path(args.data_dir), args.max_sft_convs, cfg.max_seq_len, args.allow_missing_sources, args.seed
+        )
     else:
         manifest = prepare_all_datasets(
             Path(args.data_dir), cfg.vocab_size, args.pretrain_tokens, args.max_sft_convs, args.max_dpo_pairs,
@@ -220,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-sft-convs", type=int, default=120_000)
     p.add_argument("--max-dpo-pairs", type=int, default=20_000)
     p.add_argument("--allow-missing-sources", action="store_true", help="continue when a source cannot be opened")
+    p.add_argument("--chat-only", action="store_true", help="refresh only sft_train/sft_val using existing tokenizer")
     p.add_argument("--smoke", action="store_true", help="tiny offline dataset for testing")
 
     p = command("pretrain", cmd_pretrain, "stage 1: language, memory and optional cold-start imprinting (K=1)", config=True, data=True)
@@ -235,10 +240,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-dir", default="runs/v6_stage2_evolved_rl")
     p.add_argument("--compile", action="store_true", help="torch.compile cortical blocks with dynamic shapes (CUDA)")
     _add_overrides(p, steps=int, grpo_group=int, lr=float, growth_lr_scale=float, kl_beta=float, dpo_beta=float,
-                   dpo_batch_size=int, dpo_micro_batch=int, grpo_micro_batch=int, verifiable_prob=float,
-                   recall_prob=float, diff_weight=float, guided_fail_weight=float, target_cells=int,
-                   tournament_candidates=int, apoptosis_every=int, es_every=int, es_pop=int,
-                   loops=int, rollout_tokens=int, eval_every=int, save_every=int)
+                   dpo_batch_size=int, dpo_micro_batch=int, grpo_micro_batch=int, sft_prob=float, sft_batch_size=int,
+                   sft_micro_batch=int, sft_carry_prob=float, verifiable_prob=float, recall_prob=float,
+                   diff_weight=float, guided_fail_weight=float, target_cells=int, tournament_candidates=int,
+                   apoptosis_every=int, es_every=int, es_pop=int, loops=int, rollout_tokens=int,
+                   eval_every=int, save_every=int)
 
     p = command("evolve", cmd_evolve, "stage 2 (classic optional SFT): growth to several cells and chat", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 1 run directory")

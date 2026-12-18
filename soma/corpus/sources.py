@@ -30,7 +30,10 @@ _ROBOTIC_PATTERNS = (
     "i am an ai assistant",
     "i'm an ai assistant",
 )
-_THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", flags=re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(
+    r"(?:<think>|<\|begin_of_thought\|>)\s*(.*?)\s*(?:</think>|<\|end_of_thought\|>)",
+    flags=re.DOTALL | re.IGNORECASE,
+)
 _CLEAN_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 
@@ -273,7 +276,7 @@ def chat_messages(row: Row) -> Optional[Messages]:
 
 
 def smoltalk_think_messages(row: Row) -> Optional[Messages]:
-    """Extract SmolTalk2 `<think>` multi-turn chats: strip old thoughts, keep concise final `<THINK>` (fits 1024)."""
+    """Extract SmolTalk2 `<think>` multi-turn chats: strip old thoughts, keep final `<THINK>` fitting 1024 tokens."""
     raw = [
         {"role": str(m.get("role", "")).lower(), "content": clean_text(m.get("content"))}
         for m in row.get("messages") or []
@@ -289,29 +292,69 @@ def smoltalk_think_messages(row: Row) -> Optional[Messages]:
     if not pairs:
         return None
 
-    # Try keeping up to 3 recent exchanges whose final turn has a concise `<think>` trace fitting the 5M budget
+    # Keep up to 3 recent exchanges whose final turn has a conversational `<think>` trace (tokenizer checks <=1024)
     for end in range(min(len(pairs), 4), 0, -1):
         sub = pairs[max(0, end - 3) : end]
-        final_reply = normalize_think_tag(sub[-1][1], max_think_chars=950, max_reply_chars=900)
+        final_reply = normalize_think_tag(sub[-1][1], max_think_chars=1850, max_reply_chars=1200)
         if final_reply is None or "<THINK>" not in final_reply:
             continue
         out: Messages = []
         for u_txt, a_txt in sub[:-1]:
             clean_a = strip_any_think(a_txt)
-            if not u_txt or not clean_a or len(u_txt) > 500 or len(clean_a) > 600:
+            if not u_txt or not clean_a or len(u_txt) > 550 or len(clean_a) > 650:
                 out = []
                 break
             out.append({"role": "user", "content": u_txt})
             out.append({"role": "assistant", "content": clean_a})
         if len(sub) > 1 and not out:
             continue
-        if len(sub[-1][0]) > 600:
+        if len(sub[-1][0]) > 650:
             continue
         out.append({"role": "user", "content": sub[-1][0]})
         out.append({"role": "assistant", "content": final_reply})
-        if sum(len(m["content"]) for m in out) <= 2200:
+        if sum(len(m["content"]) for m in out) <= 2750:
             return out
     return None
+
+
+def dolphin_think_messages(row: Row) -> Optional[Messages]:
+    """Extract concise conversational thinking traces from Dolphin-R1 (`reasoning-flash`).
+
+    Supports both a separate `reasoning` column and inline `<think>` / `<|begin_of_thought|>` tags.
+    """
+    raw = [
+        {"role": str(m.get("role", "")).lower(), "content": clean_text(m.get("content"))}
+        for m in row.get("messages") or []
+    ]
+    messages = [m for m in raw if m["role"] in ("user", "assistant") and m["content"]]
+    if len(messages) < 2 or messages[0]["role"] != "user" or messages[-1]["role"] != "assistant":
+        return None
+
+    # Strip thoughts from earlier assistant turns so only the last turn keeps `<THINK>`
+    cleaned: Messages = []
+    for m in messages[:-1]:
+        txt = strip_any_think(m["content"]) if m["role"] == "assistant" else m["content"]
+        if not txt or len(txt) > 650:
+            return None
+        cleaned.append({"role": m["role"], "content": txt})
+
+    last_reply = messages[-1]["content"]
+    sep_reason = clean_text(row.get("reasoning"))
+    if sep_reason and not _THINK_BLOCK_RE.search(last_reply):
+        reply = strip_any_think(last_reply)
+        if not reply or len(sep_reason) > 1850 or len(reply) > 1200:
+            return None
+        final_reply = f"<THINK>{sep_reason}</THINK>{reply}"
+    else:
+        norm = normalize_think_tag(last_reply, max_think_chars=1850, max_reply_chars=1200)
+        if norm is None or "<THINK>" not in norm:
+            return None
+        final_reply = norm
+
+    cleaned.append({"role": "assistant", "content": final_reply})
+    if sum(len(m["content"]) for m in cleaned) > 2750:
+        return None
+    return cleaned
 
 
 def scienceqa_messages(row: Row) -> Optional[Messages]:
@@ -493,25 +536,28 @@ PRETRAIN_SOURCES: Tuple[Source, ...] = (
 SYNTHETIC_SHARE = 0.08  # structured planning tasks (arithmetic, word_math, var_track, logic, grounded_ctx)
 
 CHAT_SOURCES: Tuple[Source, ...] = (
-    # Conversational reasoning & understanding (44%)
-    Source("smoltalk2-think", "Apache-2.0", smoltalk_think_messages,
-           (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think"),
-            HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_systemchats_Qwen3_32B_think")), 0.14),
+    # Conversational reasoning & understanding (50% total; 38% with rich conversational `<THINK>`)
+    Source("smoltalk2-everyday-think", "Apache-2.0", smoltalk_think_messages,
+           (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think"),), 0.06),
+    Source("smoltalk2-system-think", "Apache-2.0", smoltalk_think_messages,
+           (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_systemchats_Qwen3_32B_think"),), 0.10),
+    Source("dolphin-r1-flash", "Apache-2.0", dolphin_think_messages,
+           (HubDataset("cognitivecomputations/dolphin-r1", "reasoning-flash", split="train"),), 0.10),
     Source("smol-smoltalk", "Apache-2.0", chat_messages,
-           (HubDataset("HuggingFaceTB/smol-smoltalk"),), 0.16),
+           (HubDataset("HuggingFaceTB/smol-smoltalk"),), 0.12),
     Source("soda-social", "CC-BY-4.0", soda_social_messages,
-           (HubDataset("allenai/soda", skip_rows=400_000),), 0.14),
-    # QA, commonsense & multi-hop logic with explicit planning (24%)
+           (HubDataset("allenai/soda", skip_rows=400_000),), 0.12),
+    # QA, commonsense & multi-hop logic with explicit planning (22%)
     Source("scienceqa-qa", "MIT", scienceqa_messages,
-           (HubDataset("derek-thomas/ScienceQA", no_decode_columns=("image",)),), 0.08),
+           (HubDataset("derek-thomas/ScienceQA", no_decode_columns=("image",)),), 0.06),
     Source("ecqa", "MIT", ecqa_messages, (HubDataset("tasksource/ecqa"),), 0.06),
     Source("strategyqa", "MIT", strategyqa_messages, (HubDataset("ChilleD/StrategyQA"),), 0.04),
     Source("slimorca", "MIT", slimorca_messages, (HubDataset("Open-Orca/SlimOrca-Dedup"),), 0.06),
-    # Multi-step word math & generalization with planning (32%)
+    # Multi-step word math & generalization with planning (28%)
     Source("gsm8k", "MIT", math_messages, (HubDataset("openai/gsm8k", "main"),), 0.06),
-    Source("metamath-gsm", "MIT", metamath_messages, (HubDataset("meta-math/MetaMathQA"),), 0.10),
+    Source("metamath-gsm", "MIT", metamath_messages, (HubDataset("meta-math/MetaMathQA"),), 0.08),
     Source("openmath2-gsm", "CC-BY-4.0", openmath2_messages,
-           (HubDataset("nvidia/OpenMathInstruct-2", split="train_1M"),), 0.10),
+           (HubDataset("nvidia/OpenMathInstruct-2", split="train_1M"),), 0.08),
     Source("orca-math", "MIT", math_messages, (HubDataset("microsoft/orca-math-word-problems-200k"),), 0.04),
     Source("svamp", "MIT", svamp_messages, (HubDataset("ChilleD/SVAMP"),), 0.02),
 )

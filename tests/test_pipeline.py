@@ -69,11 +69,12 @@ def test_unified_evolve_rl_grows_cells_and_trains_with_frozen_k1_anchor(cpu, dat
     monkeypatch.setattr(evolve_rl, "verify_reasoning_answer", mixed_judge)
     result = evolve_rl.run_evolve_rl(
         model, tokenizer, data_dir, tmp_path / "erl", cpu,
-        steps=8, grpo_group=4, lr=5e-4, verifiable_prob=0.75, recall_prob=0.0,
-        target_cells=3, tournament_candidates=2, apoptosis_every=4,
-        loops=2, rollout_tokens=8, eval_every=4, save_every=4,
+        steps=10, grpo_group=4, lr=5e-4, sft_prob=0.35, sft_batch_size=4, dpo_batch_size=4,
+        verifiable_prob=0.40, recall_prob=0.0, target_cells=3, tournament_candidates=2,
+        apoptosis_every=5, loops=2, rollout_tokens=8, eval_every=5, save_every=5,
     )
     assert model.num_cells == 3 and result["num_cells"] == 3
+    assert result["sft_updates"] > 0
     assert result["grpo_updates"] > 0
     assert result["dpo_updates"] > 0
     loaded, _ = load_checkpoint(tmp_path / "erl")

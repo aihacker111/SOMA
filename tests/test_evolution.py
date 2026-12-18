@@ -154,3 +154,18 @@ def test_selection_never_makes_fitness_worse(cpu):
     assert engine.fitness(model, batch) == pytest.approx(report.fitness_after, abs=1e-5)
     if not report.committed:
         assert all(torch.equal(v, snapshot[k]) for k, v in model.state_dict().items())
+
+
+def test_mitosis_gradmax_uses_checkpointing_and_matches_chunked_fitness(cpu):
+    """Regression: _score_mother_newborn runs in eval()+enable_grad(); must keep grad_checkpoint active and match fitness."""
+    from dataclasses import replace
+
+    engine = CorticalEvolutionEngine(cpu)
+    model = awake_organism(init_cells=3)
+    model.cfg = replace(model.cfg, grad_checkpoint=True)
+    x = random_ids(6, 20)
+    batch = Batch(x, x)
+    report, _ = engine.tournament_mitosis(model, batch, candidates=2, parent=0)
+    assert model.num_cells == 4
+    assert engine.fitness(model, batch) == pytest.approx(report.fitness_after, abs=1e-5)
+    assert all(p.grad is None for p in model.parameters())
