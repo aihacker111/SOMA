@@ -507,6 +507,7 @@ class SOMAOrganism(nn.Module):
             differentiated: bool,
             do_knockout: bool,
             prev_layer_caches: Optional[List[Optional[LayerCache]]] = None,
+            allow_flex: bool = True,
         ) -> Tuple[
             torch.Tensor,
             torch.Tensor,
@@ -522,8 +523,12 @@ class SOMAOrganism(nn.Module):
 
             next_ce: Optional[torch.Tensor] = None
             next_caches: Optional[List[Optional[LayerCache]]] = [] if caching else None
-            a_mask = percept.attn_mask
-            b_mask = percept.block_mask
+            b_mask = percept.block_mask if allow_flex else None
+            a_mask = (
+                percept.attn_mask
+                if (b_mask is not None or percept.attn_mask is not None or percept.doc_starts is None)
+                else document_causal_mask(percept.doc_starts)
+            )
 
             for idx, layer in enumerate(self.core_layers):
                 want_e = need_cell_energy and layer.is_dam
@@ -564,20 +569,27 @@ class SOMAOrganism(nn.Module):
             diff_flag: bool,
             ko_flag: bool,
         ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+            # Standalone torch.compile'd flex_attention cannot be called inside FX-traced checkpoint recompute when
+            # core_layers are eager (`not is_compiled`); compiled core_layers trace `_flex_fox_eager` natively.
+            flex_ok = is_compiled
             if torch.is_autocast_enabled(z.device.type) and not (is_compiled and z.is_cuda):
                 with torch.amp.autocast(
                     device_type=z.device.type, dtype=torch.get_autocast_dtype(z.device.type), cache_enabled=False
                 ):
-                    zn, al, zc, aff, nce, _ = cortical_step(z, step_cue, live, prev_ce, diff_flag, ko_flag, None)
+                    zn, al, zc, aff, nce, _ = cortical_step(
+                        z, step_cue, live, prev_ce, diff_flag, ko_flag, None, allow_flex=flex_ok
+                    )
                     return zn, al, zc, aff, nce
-            zn, al, zc, aff, nce, _ = cortical_step(z, step_cue, live, prev_ce, diff_flag, ko_flag, None)
+            zn, al, zc, aff, nce, _ = cortical_step(
+                z, step_cue, live, prev_ce, diff_flag, ko_flag, None, allow_flex=flex_ok
+            )
             return zn, al, zc, aff, nce
 
         truncate = training and torch.is_grad_enabled() and 0 < c.bptt_loops < total_loops
         grad_start = total_loops - c.bptt_loops if truncate else 0
-        # Single-stream SOMA v7 + compiled CUDA blocks: only checkpoint genuinely large batches so
-        # variable-length Stage 1B/Stage 2 compiled batches avoid use_reentrant=False Inductor conflicts & run ~30% faster.
-        if is_compiled and stream.is_cuda:
+        # Single-stream SOMA v7 runs exact 1x activations for all K=1..4: on CUDA, only checkpoint genuinely large
+        # batches (Stage 1A 32x1024); Stage 1B (<=12x1024) and Stage 2 (mb<=4) stay <=~10 GB without checkpointing.
+        if stream.is_cuda:
             needs_ckpt = (bsz * seq_len > 16384) if (percept.block_mask is not None) else (bsz * seq_len > 4096)
         else:
             needs_ckpt = k_cells > 1 or stream.shape[1] >= 512

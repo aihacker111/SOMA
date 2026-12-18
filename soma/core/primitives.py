@@ -390,6 +390,26 @@ def build_fox_block_mask(
     return create_block_mask(doc_causal_mod, B=bsz, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=device)
 
 
+def _in_fx_or_compile_trace() -> bool:
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return True
+    try:
+        from torch.fx._symbolic_trace import is_fx_tracing
+
+        if is_fx_tracing():
+            return True
+    except Exception:
+        pass
+    try:
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+        if get_proxy_mode() is not None:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def forgetting_causal_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -422,7 +442,7 @@ def forgetting_causal_attention(
         g_q_f = g_q.float().contiguous()
         # Separate g_k buffer satisfies FlexAttention's single-read-per-grad-buffer backward requirement
         g_k_f = g_q_f.clone() if (g_k is None or g_k is g_q) else g_key.float().contiguous()
-        if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        if _in_fx_or_compile_trace():
             return _flex_fox_eager(q, k, v, g_q_f, g_k_f, block_mask)
         return _get_compiled_flex_fox()(q, k, v, g_q_f, g_k_f, block_mask)
 
