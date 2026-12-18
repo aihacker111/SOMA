@@ -523,13 +523,18 @@ def test_static_kv_cache_and_masked_sparsemax_primitives():
         static_logits = torch.cat(chunks, dim=1)
     assert torch.allclose(static_logits, full.logits, atol=1e-4)
 
-    # Exact Sparsemax properties: simplex sum=1, exact 0 on low entries, finite 0 on all-false rows
+    # Exact Sparsemax properties: simplex sum=1, exact 0 on low entries, finite 0 on all-false rows, exact Jacobian
     logits = torch.tensor([[3.0, 0.0, -5.0, 2.5], [1.0, 2.0, 3.0, 4.0]])
     mask = torch.tensor([[True, True, True, False], [False, False, False, False]])
     probs = masked_sparsemax(logits, mask, dim=-1)
     assert probs[0, 3].item() == 0.0 and probs[0, 2].item() == 0.0
     assert probs[0].sum().item() == pytest.approx(1.0, abs=1e-6)
     assert torch.isfinite(probs).all() and probs[1].abs().max().item() == 0.0
+
+    # Verify custom analytic Martins & Astudillo (2016) Jacobian matches numerical finite differences
+    z_gc = torch.tensor([[0.8, 0.6, -1.2, 0.7, 0.2]], dtype=torch.float64, requires_grad=True)
+    m_gc = torch.tensor([[True, True, True, True, False]])
+    assert torch.autograd.gradcheck(lambda inp: masked_sparsemax(inp, m_gc, dim=-1), (z_gc,), eps=1e-4, atol=1e-3)
 
 
 def test_fast_bmm_kernels_match_reference_einsum():

@@ -466,7 +466,7 @@ class SOMAOrganism(nn.Module):
             enc_loops = self.cfg.ep_encode_loops if self.cfg.ep_encode_loops > 0 else self.cfg.default_loops
             out = self.forward(
                 input_ids, loops=enc_loops, mem_state=mem_state, use_doc_mask=use_doc_mask,
-                pad_id=pad_id, bos_id=bos_id, skip_decode=True,
+                pad_id=pad_id, bos_id=bos_id, skip_decode=True, force_phantom_1step=self.training,
             )
             return out.mem_state
         doc_starts = document_starts(input_ids, bos_id) if use_doc_mask else None
@@ -543,6 +543,7 @@ class SOMAOrganism(nn.Module):
         langevin_temp: Optional[Union[float, torch.Tensor]] = None,
         skip_decode: bool = False,
         return_latent: bool = False,
+        force_phantom_1step: bool = False,
     ) -> SOMAOutput:
         c = self.cfg
         k_cells = self.num_cells
@@ -696,7 +697,8 @@ class SOMAOrganism(nn.Module):
                     infi_state = infi_state.detach()
 
         is_compiled = any(hasattr(layer, "_orig_mod") for layer in self.core_layers)
-        eff_bptt = 1 if (c.eq_bptt_mode == "phantom_1step" and training and torch.is_grad_enabled()) else c.bptt_loops
+        use_1step = (c.eq_bptt_mode == "phantom_1step" or force_phantom_1step) and training and torch.is_grad_enabled()
+        eff_bptt = 1 if use_1step else c.bptt_loops
         truncate = training and torch.is_grad_enabled() and 0 < eff_bptt < total_loops
         grad_start = total_loops - eff_bptt if truncate else 0
 
@@ -718,7 +720,7 @@ class SOMAOrganism(nn.Module):
         )
 
         if stream.is_cuda:
-            needs_ckpt = (bsz * seq_len > 16384) if (can_share_kv and percept.block_mask is not None) else (bsz * seq_len > 8192)
+            needs_ckpt = bsz * seq_len >= 8192
         else:
             needs_ckpt = stream.shape[1] >= 512
         use_ckpt = (not caching) and torch.is_grad_enabled() and c.grad_checkpoint and needs_ckpt
@@ -990,7 +992,7 @@ class SOMAOrganism(nn.Module):
             else tok_valid.new_zeros(())
         )
 
-        # Denoising Score Matching (1-step local attractor sculpting reusing detached H-LPT shared KV)
+        # Denoising Score Matching (1-step local attractor sculpting reusing detached H-LPT shared KV, checkpointed!)
         if (
             training and torch.is_grad_enabled() and not caching and not skip_decode and not self._deterministic_mode
             and c.dsm_weight > 0.0 and c.dsm_noise_std > 0.0
@@ -1004,9 +1006,20 @@ class SOMAOrganism(nn.Module):
                     None if kv is None else (kv[0].detach(), kv[1].detach(), None if kv[2] is None else kv[2].detach())
                     for kv in shared_kvs
                 ]
-            z_denoise, _, _, _, _, _, _ = cortical_step(
-                z_noisy, ws_det, None, None, False, None, det_kvs, want_kv=False,
-            )
+            if use_ckpt:
+                flat_det: List[Optional[torch.Tensor]] = []
+                if det_kvs is not None:
+                    for kv_item in det_kvs:
+                        flat_det.extend([None, None, None] if kv_item is None else [kv_item[0], kv_item[1], kv_item[2]])
+                ws_in_d = z_noisy.new_zeros((1,)) if ws_det is None else ws_det
+                z_denoise, _, _, _, _ = checkpoint(
+                    _ckpt_shared_step, z_noisy, ws_in_d, None, None, False, *flat_det,
+                    use_reentrant=False,
+                )
+            else:
+                z_denoise, _, _, _, _, _, _ = cortical_step(
+                    z_noisy, ws_det, None, None, False, None, det_kvs, want_kv=False,
+                )
             dsm_l = denoising_score_loss(z_denoise, z_clean, tok_valid)
         else:
             dsm_l = tok_valid.new_zeros(())
