@@ -13,11 +13,21 @@ import torch
 import torch.nn.functional as F
 
 from .sources import synthetic_chat_sample, synthetic_conversation
-from .tasks import TRAIN_CATEGORIES, VerifiableTask, generate_recall_dialogue, generate_verifiable_task
-from .tokenizer import IGNORE_INDEX, SingleDigitBPETokenizer
+from .tasks import (
+    TRAIN_CATEGORIES,
+    VerifiableTask,
+    generate_casual_think_dialogue,
+    generate_casual_warmup,
+    generate_in_window_memory_switch,
+    generate_recall_dialogue,
+    generate_verifiable_task,
+)
+from .tokenizer import IGNORE_INDEX, _ROLES, SingleDigitBPETokenizer
 
 T = TypeVar("T")
 Encoded = Tuple[List[int], List[int]]  # (inputs, targets)
+_SODA_THINK_MARKER = "<THINK>Plan: understand the social context."
+_TOOL_CALL_MARKERS = ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", '"arguments":')
 
 
 class Batch(NamedTuple):
@@ -25,6 +35,7 @@ class Batch(NamedTuple):
     targets: torch.Tensor
     context: Optional[torch.Tensor] = None  # (B, Tc), precedes `inputs`
     domains: Optional[Tuple[str, ...]] = None  # per-sample domain tag for homeostatic balancing
+    token_niches: Optional[torch.Tensor] = None  # optional (B, T) per-turn niche IDs (-1 for pad/neutral)
 
 
 _SOURCE_TO_DOMAIN: Dict[str, str] = {
@@ -317,8 +328,60 @@ class PretrainLoader:
         return self._batch(starts, with_context)
 
 
+def _clean_soda_messages(messages: Sequence[Dict[str, str]], source: str) -> List[Dict[str, str]]:
+    """Strip fictional third-person SODA narrative `<THINK>` blocks at load time (zero re-download required)."""
+    is_soda = source in ("soda-social", "soda")
+    if not is_soda and not any(_SODA_THINK_MARKER in str(m.get("content", "")) for m in messages):
+        return list(messages)
+    cleaned: List[Dict[str, str]] = []
+    for m in messages:
+        content = str(m.get("content", ""))
+        if m.get("role") == "assistant" and _SODA_THINK_MARKER in content:
+            content = SingleDigitBPETokenizer.strip_think_tags(content) or content
+        cleaned.append({"role": str(m.get("role", "")), "content": content})
+    return cleaned
+
+
+def encode_conversation_with_niches(
+    tokenizer: SingleDigitBPETokenizer,
+    messages: Sequence[Dict[str, str]],
+    turn_niches: Sequence[int],
+    max_len: int = 512,
+    context: str = "",
+) -> Optional[Tuple[List[int], List[int], List[int]]]:
+    """Encode a multi-turn conversation with per-message niche IDs aligned 1-to-1 with `inputs` (`ids[:-1]`).
+
+    Matches `tokenizer.encode_conversation` exactly on `(inputs, targets)` while allowing cross-niche stitched
+    dialogues (`C0 chat -> C1 math -> C3 memory recall`) to supervise per-turn cell switching.
+    """
+    if len(messages) != len(turn_niches):
+        raise ValueError(f"messages ({len(messages)}) and turn_niches ({len(turn_niches)}) must match in length.")
+    roles = [_ROLES.get(str(m.get("role", "")).strip().lower()) for m in messages]
+    if "assistant" not in roles:
+        return None
+    last_reply = len(roles) - 1 - roles[::-1].index("assistant")
+
+    ids = tokenizer._prefix(context)
+    prefix_niche = 3 if context else (int(turn_niches[0]) if turn_niches else -1)
+    learn = [False] * len(ids)
+    niches = [prefix_niche] * len(ids)
+    for i, (msg, n_id) in enumerate(zip(messages, turn_niches)):
+        role, content = tokenizer._turn(msg, keep_think=i == last_reply)
+        if not content:
+            continue
+        ids += [tokenizer._tag(role), *content, tokenizer.END_ID]
+        learn += [False] + [role == "assistant"] * (len(content) + 1)
+        niches += [int(n_id)] * (len(content) + 2)
+    ids.append(tokenizer.EOS_ID)
+    learn.append(True)
+    niches.append(int(turn_niches[-1]) if turn_niches else -1)
+    if len(ids) > max_len + 1:
+        return None
+    return ids[:-1], [t if keep else IGNORE_INDEX for t, keep in zip(ids[1:], learn[1:])], niches[:-1]
+
+
 class ChatLoader:
-    """Homeostatically balanced chat & reasoning loader: stratified by domain with live loss-EMA balancing."""
+    """Homeostatically balanced chat & reasoning loader with SODA cleanup and cross-niche multi-turn stitching."""
 
     _BUCKETS = (64, 128, 192, 256, 384, 512, 768)
 
@@ -329,24 +392,59 @@ class ChatLoader:
         max_seq_len: int,
         task_mix: float = 0.15,
         recall_mix: float = 0.30,
+        stitch_mix: float = 0.28,
     ) -> None:
         self.tokenizer = tokenizer
         self.max_seq_len = max_seq_len
-        self.task_mix = task_mix      # share of generated tasks in ordinary batches
+        self.task_mix = task_mix      # share of generated single-domain tasks in ordinary batches
         self.recall_mix = recall_mix  # share of generated recall dialogues in memory batches
+        self.stitch_mix = stitch_mix  # share of cross-niche multi-turn stitched conversations
 
         all_encoded: List[Encoded] = []
         by_domain: Dict[str, List[Encoded]] = {}
+        msgs_by_domain: Dict[str, List[List[Dict[str, str]]]] = {}
         multi_convs: List[List[Dict[str, str]]] = []
+        soda_encoded: List[Encoded] = []
+        soda_msgs: List[List[Dict[str, str]]] = []
+        clean_dialogue_count = 0
+
         for r in records:
-            msgs = r["messages"]
+            src = str(r.get("source") or "general")
+            raw_msgs = r["messages"]
+            # Drop orphaned Qwen3/system-chat `<tool_call>` JSON examples whose tool definitions were stripped
+            if any(any(tok in str(m.get("content", "")) for tok in _TOOL_CALL_MARKERS) for m in raw_msgs):
+                continue
+            msgs = _clean_soda_messages(raw_msgs, src)
+            dom = map_source_to_domain(src)
+            is_soda = src in ("soda-social", "soda")
+            enc = tokenizer.encode_conversation(msgs, max_len=max_seq_len)
+            if enc is None:
+                continue
+            if is_soda:
+                soda_encoded.append(enc)
+                soda_msgs.append(msgs)
+                continue
+            all_encoded.append(enc)
+            by_domain.setdefault(dom, []).append(enc)
+            msgs_by_domain.setdefault(dom, []).append(msgs)
+            if dom == "dialogue":
+                clean_dialogue_count += 1
             if len(msgs) >= 4:
                 multi_convs.append(msgs)
-            enc = tokenizer.encode_conversation(msgs, max_len=max_seq_len)
-            if enc is not None:
-                all_encoded.append(enc)
-                dom = map_source_to_domain(str(r.get("source") or "general"))
-                by_domain.setdefault(dom, []).append(enc)
+
+        # Cap SODA roleplay share to <=15% of dialogue when clean assistant chat exists (prevents fictional name drift)
+        if soda_encoded:
+            if clean_dialogue_count > 0:
+                max_soda = max(1, int(clean_dialogue_count * 0.18))
+                step = max(1, len(soda_encoded) // max_soda)
+                kept_idx = list(range(0, len(soda_encoded), step))[:max_soda]
+            else:
+                kept_idx = list(range(len(soda_encoded)))
+            for idx in kept_idx:
+                all_encoded.append(soda_encoded[idx])
+                by_domain.setdefault("dialogue", []).append(soda_encoded[idx])
+                if len(soda_msgs[idx]) >= 4:
+                    multi_convs.append(soda_msgs[idx])
 
         if not all_encoded:
             raise ValueError("No conversation fits the context window.")
@@ -354,6 +452,9 @@ class ChatLoader:
         self.multi = EpochSampler(multi_convs)
         self._domain_samplers: Dict[str, EpochSampler[Encoded]] = {
             d: EpochSampler(items) for d, items in by_domain.items()
+        }
+        self._domain_msgs: Dict[str, EpochSampler[List[Dict[str, str]]]] = {
+            d: EpochSampler(items) for d, items in msgs_by_domain.items() if items
         }
         self.balancer = HomeostaticDomainBalancer({d: len(s) for d, s in self._domain_samplers.items()}, alpha=0.45)
 
@@ -364,21 +465,85 @@ class ChatLoader:
     def domain_weights(self) -> Dict[str, float]:
         return {d: round(p, 3) for d, p in self.balancer.probs.items()}
 
-    def _window_sample(self, rng: random.Random, domain: Optional[str] = None) -> Tuple[str, Encoded]:
+    def _draw_domain_turn(self, domain: str, rng: random.Random) -> Optional[List[Dict[str, str]]]:
+        """Draw a single (user, assistant) pair for `domain` suitable for cross-niche multi-turn stitching."""
+        if domain in self._domain_msgs and rng.random() < 0.70:
+            for _ in range(4):
+                msgs = self._domain_msgs[domain].draw(rng)
+                if len(msgs) <= 4 and sum(len(m.get("content", "")) for m in msgs) <= 1400:
+                    return list(msgs)
+        if domain == "dialogue":
+            return generate_casual_think_dialogue(rng)
+        if domain == "math":
+            task = generate_verifiable_task(rng, categories=("elementary", "arithmetic", "word_math", "var_track"), max_depth=3)
+            return [*task.messages, {"role": "assistant", "content": task.reference_reply}]
+        if domain == "qa_logic":
+            task = generate_verifiable_task(rng, category="logic", max_depth=3)
+            return [*task.messages, {"role": "assistant", "content": task.reference_reply}]
+        return None
+
+    def _stitched_sample(self, rng: random.Random) -> Optional[Tuple[str, Encoded, List[int]]]:
+        """Stitch a realistic multi-turn conversation that switches niches mid-window with per-turn niche labels."""
+        u = rng.random()
+        if u < 0.35:
+            # Pattern 1 (C0 -> C1): casual greeting/check-in followed by a math problem
+            prefix = generate_casual_warmup(rng, max_turns=2)
+            tail = self._draw_domain_turn("math", rng)
+            if not tail:
+                return None
+            msgs = [*prefix, *tail]
+            niches = [0] * len(prefix) + [1] * len(tail)
+            dom = "math"
+        elif u < 0.60:
+            # Pattern 2 (C0 -> C2): casual chat followed by logic/science QA
+            prefix = generate_casual_warmup(rng, max_turns=2)
+            tail = self._draw_domain_turn("qa_logic", rng)
+            if not tail:
+                return None
+            msgs = [*prefix, *tail]
+            niches = [0] * len(prefix) + [2] * len(tail)
+            dom = "qa_logic"
+        elif u < 0.80:
+            # Pattern 3 (C1/C2 -> C0): math or QA followed by natural casual chat/gratitude (prevents math bleed!)
+            first_dom = "math" if rng.random() < 0.65 else "qa_logic"
+            first = self._draw_domain_turn(first_dom, rng)
+            if not first:
+                return None
+            tail = generate_casual_think_dialogue(rng)
+            first_niche = domain_to_niche(first_dom)
+            msgs = [*first, *tail]
+            niches = [first_niche] * len(first) + [0] * len(tail)
+            dom = "dialogue"
+        else:
+            # Pattern 4 (C0 -> C1/C0 -> C3): share fact -> topic switch -> recall in the same window
+            msgs, niches = generate_in_window_memory_switch(rng)
+            dom = "memory"
+
+        encoded = encode_conversation_with_niches(self.tokenizer, msgs, niches, max_len=self.max_seq_len)
+        if encoded is None:
+            return None
+        x, y, tok_niches = encoded
+        return dom, (x, y), tok_niches
+
+    def _window_sample(self, rng: random.Random, domain: Optional[str] = None) -> Tuple[str, Encoded, Optional[List[int]]]:
         if domain is not None:
             if domain in self._domain_samplers:
-                return domain, self._domain_samplers[domain].draw(rng)
+                return domain, self._domain_samplers[domain].draw(rng), None
             for _ in range(12):
                 sample = synthetic_chat_sample(rng, self.tokenizer, self.max_seq_len, domain=domain)
                 if sample is not None:
-                    return sample
-            return domain, self.single.draw(rng)
+                    return sample[0], sample[1], None
+            return domain, self.single.draw(rng), None
+        if self.stitch_mix > 0.0 and rng.random() < self.stitch_mix:
+            stitched = self._stitched_sample(rng)
+            if stitched is not None:
+                return stitched
         if rng.random() < self.task_mix:
             sample = synthetic_chat_sample(rng, self.tokenizer, self.max_seq_len)
             if sample is not None:
-                return sample
+                return sample[0], sample[1], None
         dom = self.balancer.sample_domain(rng)
-        return dom, self._domain_samplers[dom].draw(rng)
+        return dom, self._domain_samplers[dom].draw(rng), None
 
     def _split_conversation(self, rng: random.Random) -> Optional[Tuple[List[int], Encoded]]:
         """Cut a real conversation before a user turn: the past goes to memory, the rest is the window."""
@@ -423,19 +588,27 @@ class ChatLoader:
         domain: Optional[str] = None,
     ) -> Batch:
         context = None
+        tok_niches_rows: Optional[List[List[int]]] = None
         use_memory = with_context or domain in ("memory", "recall")
         if use_memory:
             domains, pasts, samples = zip(*(self._memory_sample(rng) for _ in range(batch_size)))
             width = self._pad_width(max(map(len, pasts)))
             context = pad_rows(pasts, self.tokenizer.PAD_ID, device, width)
         else:
-            domains, samples = zip(*(self._window_sample(rng, domain=domain) for _ in range(batch_size)))
+            domains, samples, raw_niches = zip(*(self._window_sample(rng, domain=domain) for _ in range(batch_size)))
+            if any(rn is not None for rn in raw_niches):
+                tok_niches_rows = [
+                    rn if rn is not None else [domain_to_niche(dom)] * len(x)
+                    for dom, (x, _), rn in zip(domains, samples, raw_niches)
+                ]
         width = self._pad_width(max(len(x) for x, _ in samples))
+        token_niches = None if tok_niches_rows is None else pad_rows(tok_niches_rows, -1, device, width)
         return Batch(
             pad_rows([x for x, _ in samples], self.tokenizer.PAD_ID, device, width),
             pad_rows([y for _, y in samples], IGNORE_INDEX, device, width),
             context,
             tuple(domains),
+            token_niches,
         )
 
     @torch.no_grad()

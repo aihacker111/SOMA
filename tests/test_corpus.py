@@ -505,3 +505,71 @@ def test_chat_loader_updates_balancer_from_logits(tokenizer, rng):
                 logits[i, torch.arange(batch.inputs.shape[1]), tgt] = 10.0
         loader.observe_batch_output(batch, logits)
     assert loader.balancer.probs["math"] > loader.balancer.probs["dialogue"] + 0.15
+
+
+def test_cross_niche_multiturn_stitching_and_soda_cleanup(tokenizer, rng):
+    """ChatLoader strips fictional SODA `<THINK>` narratives, caps SODA share, and stitches cross-niche multi-turn rows."""
+    from soma.corpus.loaders import encode_conversation_with_niches
+
+    # 1. Exact parity between encode_conversation_with_niches and encode_conversation
+    msgs = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "Hey there!"},
+        {"role": "user", "content": "what is 2 + 3?"},
+        {"role": "assistant", "content": "<THINK>2 + 3 = 5.</THINK>That comes out to 5!"},
+    ]
+    ref_x, ref_y = tokenizer.encode_conversation(msgs, max_len=160)
+    st_x, st_y, st_n = encode_conversation_with_niches(tokenizer, msgs, [0, 0, 1, 1], max_len=160)
+    assert st_x == ref_x and st_y == ref_y and len(st_n) == len(st_x)
+    assert 0 in st_n and 1 in st_n and st_n[0] == 0 and st_n[-1] == 1
+
+    # 2. SODA third-person narrative `<THINK>` is stripped at load time AND SODA roleplay is capped vs clean dialogue
+    clean_chat = [
+        {"source": "smol-smoltalk", "messages": [{"role": "user", "content": "Hello!"}, {"role": "assistant", "content": "Hi there!"}]}
+        for _ in range(10)
+    ]
+    soda_rows = [
+        {
+            "source": "soda-social",
+            "messages": [
+                {"role": "user", "content": "How are you?"},
+                {"role": "assistant", "content": "<THINK>Plan: understand the social context. Rachelle met Bob. Goal: happy.</THINK>Doing great!"},
+            ],
+        }
+        for _ in range(40)
+    ]
+    tool_rows = [
+        {
+            "source": "smoltalk2-system-think",
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": '<THINK>Call tool.</THINK><tool_call>[{"name": "foo", "arguments": {}}]</tool_call>'},
+            ],
+        }
+        for _ in range(10)
+    ]
+    math_rows = [
+        {"source": "gsm8k", "messages": [{"role": "user", "content": "3 + 4?"}, {"role": "assistant", "content": "<THINK>3+4=7.</THINK>That gives 7!"}]}
+        for _ in range(10)
+    ]
+    loader = ChatLoader(clean_chat + soda_rows + tool_rows + math_rows, tokenizer, max_seq_len=256, task_mix=0.0, stitch_mix=0.60)
+    # 40 SODA rows capped to <= ~18% of clean dialogue (<= 2 rows) and all 10 `<tool_call>` rows dropped
+    assert len(loader._domain_samplers["dialogue"]) <= 12
+    for x, _ in loader._domain_samplers["dialogue"].items:
+        decoded = tokenizer.decode(x, skip_special=False)
+        assert "understand the social context" not in decoded and "Rachelle" not in decoded and "<tool_call>" not in decoded
+
+    # 3. Stitched batches carry 2D `(B, T)` token_niches with genuine mid-conversation niche switches
+    found_switch = False
+    for _ in range(10):
+        batch = loader.next_batch(8, torch.device("cpu"), rng)
+        if batch.token_niches is not None:
+            assert batch.token_niches.shape == batch.inputs.shape
+            for row in batch.token_niches:
+                vals = set(row[row >= 0].tolist())
+                if len(vals) >= 2:
+                    found_switch = True
+                    break
+        if found_switch:
+            break
+    assert found_switch, "Expected cross-niche multi-turn stitched rows containing >=2 niches in one conversation"

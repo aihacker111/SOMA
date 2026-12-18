@@ -73,12 +73,14 @@ def differentiation_loss(
 def math_think_niche_mask(
     input_ids: torch.Tensor, target_niche: torch.Tensor, end_think_id: int
 ) -> torch.Tensor:
-    """For math-niche rows (`target_niche == 1`) with `</THINK>`, focus niche pull on prompt + `<THINK>`
-    so `C1` drives calculation while tokens strictly after `</THINK>` remain free for `C0`/`C1` phrasing."""
+    """For math-niche tokens (`target_niche == 1`) with `</THINK>`, focus niche pull on prompt + `<THINK>`
+    so `C1` drives calculation while tokens strictly after `</THINK>` remain free for `C0`/`C1` phrasing.
+    Supports both 1D `(B,)` sample niches and 2D `(B, T)` per-turn token niches."""
     after_close = (input_ids == end_think_id).cumsum(dim=1) > 0
     strictly_after = torch.zeros_like(after_close)
     strictly_after[:, 1:] = after_close[:, :-1]
-    is_math = (target_niche.to(device=input_ids.device) == 1).unsqueeze(1)
+    niche = target_niche.to(device=input_ids.device)
+    is_math = (niche == 1) if niche.ndim == 2 else (niche == 1).unsqueeze(1)
     return (~(is_math & strictly_after)).float()
 
 
@@ -91,17 +93,41 @@ def morphogen_niche_loss(
 ) -> torch.Tensor:
     """Soft developmental niche attraction KL(q || p) on cortical consensus weights `(B, K, T)`.
 
-    Pulls each active sample's mean routing distribution toward a soft target (`niche_strength` on its
-    assigned specialist cell `c*` and `(1 - niche_strength) / (K - 1)` across the remaining cells),
-    vanishing smoothly at exact `p == q` so cross-cell synaptic cooperation is preserved.
+    Supports both:
+      - 1D `target_niche: (B,)` — pulls each active sample's mean routing distribution toward its niche cell.
+      - 2D `target_niche: (B, T)` — per-turn token-level niche routing so a single multi-turn conversation can
+        switch cleanly between `C0` (chat), `C1` (math), `C2` (logic), and `C3` (memory) from turn to turn!
     Normalizes by total batch size `B` so micro-batching stays bit-exact even when some niches are unborn.
     """
-    bsz, k_cells, _ = alive_weights.shape
+    bsz, k_cells, seq_len = alive_weights.shape
     if bsz == 0 or k_cells < 2 or target_niche.numel() == 0:
         return tok_valid.new_zeros(())
 
     niche = target_niche.to(device=alive_weights.device, dtype=torch.long)
-    mask = tok_valid.float() if token_mask is None else (tok_valid.float() * token_mask.to(device=tok_valid.device, dtype=torch.float32))
+    mask = (
+        tok_valid.float()
+        if token_mask is None
+        else (tok_valid.float() * token_mask.to(device=tok_valid.device, dtype=torch.float32))
+    )
+    s = max(1.0 / k_cells, min(0.95, float(niche_strength)))
+    off = (1.0 - s) / float(k_cells - 1)
+
+    if niche.ndim == 2:
+        if niche.shape != (bsz, seq_len):
+            raise ValueError(f"2D target_niche shape {tuple(niche.shape)} does not match {(bsz, seq_len)}.")
+        valid_tok = (niche >= 0) & (niche < k_cells) & (mask > 0.5)
+        if not bool(valid_tok.any()):
+            return tok_valid.new_zeros(())
+        w = alive_weights.float().clamp(min=1e-6)  # (B, K, T)
+        safe_idx = niche.clamp(min=0, max=k_cells - 1).unsqueeze(1)  # (B, 1, T)
+        q = torch.full_like(w, off)
+        q.scatter_(1, safe_idx, s)
+        kl_bt = (q * (q.clamp(min=1e-6).log() - w.log())).sum(dim=1)  # (B, T)
+        tok_m = valid_tok.float()
+        row_cnt = tok_m.sum(dim=-1)
+        row_kl = torch.where(row_cnt > 0.5, (kl_bt * tok_m).sum(dim=-1) / row_cnt.clamp(min=1.0), torch.zeros_like(row_cnt))
+        return row_kl.sum() / float(bsz)
+
     row_tok = mask.sum(dim=-1)
     active = (niche >= 0) & (niche < k_cells) & (row_tok > 0.5)
     if not bool(active.any()):
@@ -111,8 +137,6 @@ def morphogen_niche_loss(
     m = mask[active]
     p = ((w * m.unsqueeze(1)).sum(dim=-1) / m.sum(dim=-1, keepdim=True).clamp(min=1.0)).clamp(min=1e-6)
 
-    s = max(1.0 / k_cells, min(0.95, float(niche_strength)))
-    off = (1.0 - s) / float(k_cells - 1)
     q = torch.full_like(p, off)
     q.scatter_(1, niche[active].unsqueeze(1), s)
 
@@ -124,15 +148,16 @@ def column_partition_loss(
     cell_col_delta: torch.Tensor,
     max_cells: int,
     active_boost: float = 0.85,
-    suppress_val: float = -0.88,
+    suppress_val: float = -0.75,
 ) -> torch.Tensor:
-    """Soft epigenetic column ownership prior on `cell_col_delta: (K, L, G)` for SOMA v7 self-partitioning.
+    """Soft, zero-lobotomy epigenetic column ownership prior on `cell_col_delta: (K, L, G)`.
 
     Splits the `G` cortical columns into:
       - `n_shared = max(0, G - max_cells)` shared trunk columns (`target = 0.0`, always active at gate 1.0),
       - `min(max_cells, G)` specialist columns where born cell `c` amplifies its home column `n_shared + c`
-        (`tanh(delta) -> +active_boost`, gate ~1.81) and strongly suppresses other born cells' specialist
-        columns (`tanh(delta) -> suppress_val`, gate ~0.16), while unborn reserve columns remain neutral (`0.0`).
+        (`tanh(delta) -> +active_boost`, gate ~1.55) and gently attenuates other born cells' specialist
+        columns (`tanh(delta) -> suppress_val`, gate ~0.51 — ~3x gradient isolation while preserving >50%
+        of pretrained features at K=3..4 so language fluency never collapses).
     """
     k_cells, _, g_cols = cell_col_delta.shape
     if k_cells < 2 or g_cols < 2:

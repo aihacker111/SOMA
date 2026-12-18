@@ -217,8 +217,8 @@ class SOMAOrganism(nn.Module):
             h = h_base + self.cell_persona[0].to(dtype)
             alive = h_base.new_ones((bsz, 1, seq_len))
             col_prof0 = torch.tanh(self.cell_col_delta[0].float())  # (L, G)
-            attn_gates = (1.0 + 0.95 * gains[0, 0].float() * col_prof0).clamp(0.10, 2.0).to(dtype)[None, :, None, :]
-            ffn_gates = (1.0 + 0.95 * gains[0, 1].float() * col_prof0).clamp(0.10, 2.0).to(dtype)[None, :, None, :]
+            attn_gates = (1.0 + 0.65 * gains[0, 0].float() * col_prof0).clamp(0.35, 1.80).to(dtype)[None, :, None, :]
+            ffn_gates = (1.0 + 0.65 * gains[0, 1].float() * col_prof0).clamp(0.35, 1.80).to(dtype)[None, :, None, :]
             t_scale = gains[0, 3].view(1, 1, 1, 1)
             e_gain = gains[0, 4].view(1, 1, 1, 1)
             return h, alive, None, None, attn_gates, ffn_gates, t_scale, e_gain
@@ -252,8 +252,8 @@ class SOMAOrganism(nn.Module):
 
         col_prof = torch.tanh(self.cell_col_delta.float())                      # (K, L, G)
         delta_g = torch.einsum("bkt,klg->bltg", w_f, col_prof)                  # (B, L, T, G)
-        attn_gates = (1.0 + 0.95 * attn_col_gain[:, None, :, None] * delta_g).clamp(0.10, 2.0).to(dtype)
-        ffn_gates = (1.0 + 0.95 * ffn_col_gain[:, None, :, None] * delta_g).clamp(0.10, 2.0).to(dtype)
+        attn_gates = (1.0 + 0.65 * attn_col_gain[:, None, :, None] * delta_g).clamp(0.35, 1.80).to(dtype)
+        ffn_gates = (1.0 + 0.65 * ffn_col_gain[:, None, :, None] * delta_g).clamp(0.35, 1.80).to(dtype)
 
         # Causal lesion: physically silence ablated cells' dedicated specialist columns (`n_shared + c`)
         if live is not None and self.n_columns > 1:

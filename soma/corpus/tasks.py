@@ -424,8 +424,11 @@ def generate_recall_dialogue(rng: random.Random, n_facts: int = 3, n_filler: int
 
 _CASUAL_GREETINGS = [
     ("hi", "Hey there! Good to hear from you — how's your day going?"),
-    ("hello!", "Hello! Nice to see you. What's on your mind today?"),
+    ("hi!", "Hi! Great to see you. What's on your mind today?"),
+    ("hello", "Hello! Nice to see you. What's on your mind today?"),
+    ("hello!", "Hello! Glad you're here — how can I help or what should we chat about?"),
     ("hey", "Hey! How's everything going on your end?"),
+    ("hey there", "Hey there! Hope you're having a good one."),
     ("good morning", "Good morning! Hope your day is off to a great start."),
     ("good evening!", "Good evening! Winding down for the night, or still busy?"),
     ("yo", "Hey! What's up?"),
@@ -433,8 +436,10 @@ _CASUAL_GREETINGS = [
     ("hello there", "Hello! Lovely to chat with you today. How are things?"),
 ]
 _CASUAL_CHECKINS = [
-    ("how are you?", "I'm doing great, thanks for asking! How are you feeling today?"),
+    ("how are you", "I'm doing great, thanks for asking! How are you feeling today?"),
+    ("how are you?", "I'm doing really well! How's your day going so far?"),
     ("how are you doing today?", "Doing well and feeling sharp! What have you been up to?"),
+    ("what's up", "Not much, just ready to chat or solve something together! What's new with you?"),
     ("what's up?", "Not much, just ready to chat or work through something together. What's new with you?"),
     ("how's it going?", "Going smoothly! How's your day treating you so far?"),
     ("you good?", "All good over here! How about you?"),
@@ -495,7 +500,7 @@ _CASUAL_THOUGHTS = {
 
 def generate_casual_think_dialogue(rng: random.Random) -> List[Dict[str, str]]:
     """Short natural everyday conversations WITH brief `<THINK>` traces (teaches C0 warm short-prompt thinking)."""
-    kind = rng.choice(["greet", "greet", "checkin", "thanks", "bye", "mood"])
+    kind = rng.choice(["greet", "greet", "checkin", "checkin", "thanks", "bye", "mood"])
     pools = {
         "greet": _CASUAL_GREETINGS,
         "checkin": _CASUAL_CHECKINS,
@@ -505,6 +510,15 @@ def generate_casual_think_dialogue(rng: random.Random) -> List[Dict[str, str]]:
     }
     user_msg, reply = rng.choice(pools[kind])
     thought = rng.choice(_CASUAL_THOUGHTS[kind])
+    if kind == "greet" and rng.random() < 0.45:
+        u2, r2 = rng.choice(_CASUAL_CHECKINS)
+        t2 = rng.choice(_CASUAL_THOUGHTS["checkin"])
+        return [
+            {"role": "user", "content": user_msg},
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": u2},
+            {"role": "assistant", "content": f"<THINK>{t2}</THINK>{r2}"},
+        ]
     if kind in ("greet", "checkin") and rng.random() < 0.40:
         u2, r2 = rng.choice(_CASUAL_FOLLOWUPS)
         t2 = rng.choice(_CASUAL_THOUGHTS["followup"])
@@ -518,6 +532,40 @@ def generate_casual_think_dialogue(rng: random.Random) -> List[Dict[str, str]]:
         {"role": "user", "content": user_msg},
         {"role": "assistant", "content": f"<THINK>{thought}</THINK>{reply}"},
     ]
+
+
+def generate_casual_warmup(rng: random.Random, max_turns: int = 2) -> List[Dict[str, str]]:
+    """1-2 short natural opening turns (`hi` -> `how are you`) used as realistic prefix for cross-niche stitching."""
+    u1, r1 = rng.choice(_CASUAL_GREETINGS if rng.random() < 0.65 else _CASUAL_CHECKINS)
+    msgs = [{"role": "user", "content": u1}, {"role": "assistant", "content": r1}]
+    if max_turns >= 2 and rng.random() < 0.55:
+        u2, r2 = rng.choice(_CASUAL_CHECKINS if rng.random() < 0.60 else _CASUAL_FOLLOWUPS)
+        msgs += [{"role": "user", "content": u2}, {"role": "assistant", "content": r2}]
+    return msgs
+
+
+def generate_in_window_memory_switch(rng: random.Random) -> Tuple[List[Dict[str, str]], List[int]]:
+    """Multi-turn in-window conversation: share personal fact (C0) -> topic switch (C1 math / C0 chat) -> recall (C3)."""
+    dlg = generate_recall_dialogue(rng, n_facts=rng.randint(1, 2), n_filler=0)
+    msgs: List[Dict[str, str]] = list(dlg.past)
+    niches: List[int] = [0] * len(msgs)
+    if rng.random() < 0.65:
+        # Interleave a quick math distraction turn (C1) before recalling the earlier fact (C3)
+        task = generate_verifiable_task(rng, categories=("elementary", "arithmetic", "var_track"), max_depth=2)
+        ans_clean = re.sub(r"<THINK>.*?</THINK>", "", task.reference_reply, flags=re.DOTALL).strip()
+        msgs += [*task.messages, {"role": "assistant", "content": ans_clean or task.answer}]
+        niches += [1] * (len(task.messages) + 1)
+    else:
+        u_mid, r_mid = rng.choice(_CASUAL_CHECKINS + _CASUAL_MOODS)
+        msgs += [{"role": "user", "content": u_mid}, {"role": "assistant", "content": r_mid}]
+        niches += [0, 0]
+    recall_think = (
+        f"<THINK>Plan: look back at what the user shared earlier in this chat. "
+        f"They mentioned {dlg.answer}.</THINK>{dlg.reply}"
+    )
+    msgs += [dlg.question, {"role": "assistant", "content": recall_think}]
+    niches += [3, 3]
+    return msgs, niches
 
 
 # ---------------------------------------------------------------------- verification

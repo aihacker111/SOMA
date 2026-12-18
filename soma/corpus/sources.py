@@ -250,21 +250,15 @@ def soda_messages(row: Row) -> Optional[Messages]:
 
 
 def soda_social_messages(row: Row) -> Optional[Messages]:
-    """Upgraded SODA extractor: turns social `narrative`/`relation`/`tail` into Theory-of-Mind `<THINK>` on 50% of chats."""
-    messages = soda_messages(row)
-    if not messages:
-        return None
-    narrative = clean_text(row.get("narrative"))
-    # Deterministic 50% mix: half direct natural dialogue, half explicit social-intent reasoning
-    if narrative and len(narrative) <= 280 and (sum(ord(ch) for ch in narrative) % 2 == 0):
-        tail = clean_text(row.get("tail"))
-        hint = f" Goal: {tail}." if tail and len(tail) <= 90 else ""
-        reply = messages[-1]["content"]
-        messages[-1] = {
-            "role": "assistant",
-            "content": f"<THINK>Plan: understand the social context. {narrative}{hint}</THINK>{reply}",
-        }
-    return messages
+    """Clean SODA everyday dialogue extractor without third-person fictional narrative `<THINK>` injection."""
+    return soda_messages(row)
+
+
+_TOOL_CALL_MARKERS = ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", '"arguments":')
+
+
+def _has_tool_markup(messages: Sequence[Dict[str, str]]) -> bool:
+    return any(any(tok in str(m.get("content", "")) for tok in _TOOL_CALL_MARKERS) for m in messages)
 
 
 def chat_messages(row: Row) -> Optional[Messages]:
@@ -275,6 +269,8 @@ def chat_messages(row: Row) -> Optional[Messages]:
     # Drop system turns so SOMA sees pure user/assistant dialogue without ungrounded persona boilerplate
     messages = [m for m in raw if m["role"] in ("user", "assistant") and m["content"]]
     if len(messages) < 2 or messages[0]["role"] != "user" or messages[-1]["role"] != "assistant":
+        return None
+    if _has_tool_markup(messages):
         return None
     # Reject ultra-long single messages that crowd out 1024-token windows
     if any(len(m["content"]) > 1600 for m in messages):
@@ -319,6 +315,8 @@ def smoltalk_think_messages(row: Row) -> Optional[Messages]:
             continue
         out.append({"role": "user", "content": sub[-1][0]})
         out.append({"role": "assistant", "content": final_reply})
+        if _has_tool_markup(out):
+            continue
         if sum(len(m["content"]) for m in out) <= 2750:
             return out
     return None
@@ -576,15 +574,15 @@ SYNTHETIC_SHARE = 0.08  # structured planning tasks (arithmetic, word_math, var_
 CHAT_SOURCES: Tuple[Source, ...] = (
     # C0 Dialogue & C3 Multi-turn Memory pool (52% total; 40% with rich conversational `<THINK>`)
     Source("smoltalk2-everyday-think", "Apache-2.0", smoltalk_think_messages,
-           (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think"),), 0.08),
+           (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think"),), 0.12),
     Source("smoltalk2-system-think", "Apache-2.0", smoltalk_think_messages,
            (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_systemchats_Qwen3_32B_think"),), 0.10),
     Source("dolphin-r1-flash", "Apache-2.0", dolphin_think_messages,
            (HubDataset("cognitivecomputations/dolphin-r1", "reasoning-flash", split="train"),), 0.10),
     Source("smol-smoltalk", "Apache-2.0", chat_messages,
-           (HubDataset("HuggingFaceTB/smol-smoltalk"),), 0.12),
+           (HubDataset("HuggingFaceTB/smol-smoltalk"),), 0.16),
     Source("soda-social", "CC-BY-4.0", soda_social_messages,
-           (HubDataset("allenai/soda", skip_rows=400_000),), 0.12),
+           (HubDataset("allenai/soda", skip_rows=400_000),), 0.04),
     # C2 QA, commonsense & multi-hop logic with explicit planning (22%)
     Source("scienceqa-qa", "MIT", scienceqa_messages,
            (HubDataset("derek-thomas/ScienceQA", no_decode_columns=("image",)),), 0.06),

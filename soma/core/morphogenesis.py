@@ -125,8 +125,12 @@ def bud_cell(
 
     child = make_child(model, parent, mutation_std, seed=1337 + (k + 1) * 97 if seed is None else seed)
     if k > 1:
-        model.alive_bias[parent] -= math.log(2.0)
-        child.alive_bias = model.alive_bias[parent].detach().clone()
+        if parent == 0 and mutation_std > 0.0:
+            # Orthogonal niche budding from Mother: do NOT penalize C0's dialogue vote; start newborn gently.
+            child.alive_bias = model.alive_bias.detach().mean() - 0.25
+        else:
+            model.alive_bias[parent] -= math.log(2.0)
+            child.alive_bias = model.alive_bias[parent].detach().clone()
 
     remap: ParamRemap = []
     for f in fields(CellGenes):

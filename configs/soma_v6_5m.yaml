@@ -87,7 +87,7 @@ evolve_rl:
   mother_lr_scale: 0.55
   shell_lr_scale: 0.75
   memory_lr_scale: 0.85
-  growth_lr_scale: 6.0
+  growth_lr_scale: 3.0
   kl_beta: 0.08
   dpo_beta: 2.0
   dpo_batch_size: 8

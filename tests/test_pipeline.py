@@ -224,6 +224,25 @@ def test_developmental_niche_morphogenesis_labels_and_routes_four_specialists(cp
         assert int(shares[niche_idx].argmax()) == niche_idx, f"Niche {niche_idx} failed to dominate: {shares.tolist()}"
         assert float(shares[niche_idx].min()) > 0.04, f"Soft cooperation collapsed on niche {niche_idx}: {shares.tolist()}"
 
+    # 3. Per-turn 2D `(B, T)` morphogen_niche_loss trains mid-conversation cell switching (C0 -> C1 in ONE window!)
+    torch.manual_seed(1)
+    m2 = awake_organism(vocab_size=128, init_cells=4, default_loops=2, branch_loops=0).train()
+    opt2 = torch.optim.AdamW(m2.parameters(), lr=4e-3)
+    # One sequence whose first 12 tokens are dialogue-range (C0) and last 12 tokens are math-range (C1)
+    mixed_x = torch.cat([torch.randint(12, 32, (2, 12)), torch.randint(60, 80, (2, 12))], dim=1)
+    tok_niches = torch.cat([torch.zeros(2, 12, dtype=torch.long), torch.ones(2, 12, dtype=torch.long)], dim=1)
+    for _ in range(35):
+        opt2.zero_grad()
+        out2 = m2(mixed_x, loops=2, enable_knockout=False, target_niche=tok_niches, niche_strength=0.70)
+        out2.niche_loss.backward()
+        opt2.step()
+    with torch.no_grad():
+        ev2 = m2.eval()(mixed_x, loops=2, enable_knockout=False)
+    first_half = ev2.alive_weights[:, :, :12].float().mean(dim=(0, 2))
+    second_half = ev2.alive_weights[:, :, 12:].float().mean(dim=(0, 2))
+    assert int(first_half.argmax()) == 0, f"First half should route to C0, got {first_half.tolist()}"
+    assert int(second_half.argmax()) == 1, f"Second half should route to C1, got {second_half.tolist()}"
+
 
 def test_replay_resumes_from_a_stored_state(rng):
     model = awake_organism(init_cells=3).train()
