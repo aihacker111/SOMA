@@ -169,3 +169,58 @@ def test_mitosis_gradmax_uses_checkpointing_and_matches_chunked_fitness(cpu):
     assert model.num_cells == 4
     assert engine.fitness(model, batch) == pytest.approx(report.fitness_after, abs=1e-5)
     assert all(p.grad is None for p in model.parameters())
+
+
+def test_morphogen_niche_loss_phase_mask_and_context_mitosis(cpu):
+    """Verify soft KL niche loss (zero at 65/35, micro-batch exact with unborn niches), math `<THINK>` mask, and C3 context mitosis."""
+    from soma.core.losses import math_think_niche_mask, morphogen_niche_loss
+
+    k = 4
+    tok_valid = torch.ones(4, 10)
+    niches = torch.tensor([0, 1, 2, 3])
+    # Exact 65/35 soft target -> KL must be ~0.0
+    s, off = 0.65, 0.35 / 3.0
+    w_exact = torch.full((4, k, 10), off)
+    for i in range(4):
+        w_exact[i, i, :] = s
+    assert float(morphogen_niche_loss(w_exact, niches, tok_valid, niche_strength=s)) < 1e-6
+
+    # Wrong cell dominant -> strictly positive KL
+    w_wrong = w_exact.roll(shifts=1, dims=1)
+    assert float(morphogen_niche_loss(w_wrong, niches, tok_valid, niche_strength=s)) > 0.3
+
+    # Exact micro-batch equivalence even when some niches are unborn (K=2, niches=[0, 1, 2, 3])
+    w_k2 = torch.tensor([
+        [[0.8, 0.2]] * 10,
+        [[0.3, 0.7]] * 10,
+        [[0.5, 0.5]] * 10,
+        [[0.4, 0.6]] * 10,
+    ]).transpose(1, 2)  # (4, 2, 10)
+    full = morphogen_niche_loss(w_k2, niches, tok_valid, niche_strength=0.65)
+    mb_a = morphogen_niche_loss(w_k2[:2], niches[:2], tok_valid[:2], niche_strength=0.65) * 0.5
+    mb_b = morphogen_niche_loss(w_k2[2:], niches[2:], tok_valid[2:], niche_strength=0.65) * 0.5
+    assert float(mb_b) == 0.0
+    assert torch.allclose(full, mb_a + mb_b, atol=1e-6)
+
+    # Math `<THINK>` phase mask releases strictly post-`</THINK>` tokens only on math rows (`target_niche == 1`)
+    end_think = 9
+    ids = torch.tensor([
+        [1, 2, 8, 3, 9, 4, 5],  # C0 dialogue: stays all 1.0 even with </THINK>
+        [1, 2, 8, 3, 9, 4, 5],  # C1 math: 1.0 up through pos 4 (</THINK>), 0.0 at pos 5..6
+        [1, 2, 3, 4, 5, 6, 7],  # C1 math without </THINK>: stays all 1.0
+    ])
+    mask = math_think_niche_mask(ids, torch.tensor([0, 1, 1]), end_think)
+    assert mask[0].tolist() == [1.0] * 7
+    assert mask[1].tolist() == [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+    assert mask[2].tolist() == [1.0] * 7
+
+    # Memory-niche mitosis (`batch.context is not None`) uses context in GradMax & fitness and tags `memory_c3`
+    engine = CorticalEvolutionEngine(cpu)
+    model = awake_organism(init_cells=3)
+    x = random_ids(4, 18)
+    ctx = random_ids(4, 14)
+    batch = Batch(x, x, ctx, ("memory",) * 4)
+    report, _ = engine.tournament_mitosis(model, batch, candidates=2, parent=0, label="memory_c3")
+    assert model.num_cells == 4 and model.cell_labels[3] == "memory_c3"
+    assert engine.fitness(model, batch) == pytest.approx(report.fitness_after, abs=1e-5)
+    assert all(p.grad is None for p in model.parameters())

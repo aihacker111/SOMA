@@ -242,9 +242,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_overrides(p, steps=int, grpo_group=int, lr=float, growth_lr_scale=float, kl_beta=float, dpo_beta=float,
                    dpo_batch_size=int, dpo_micro_batch=int, grpo_micro_batch=int, sft_prob=float, sft_batch_size=int,
                    sft_micro_batch=int, sft_carry_prob=float, verifiable_prob=float, recall_prob=float,
-                   diff_weight=float, guided_fail_weight=float, target_cells=int, tournament_candidates=int,
-                   apoptosis_every=int, es_every=int, es_pop=int, loops=int, rollout_tokens=int,
-                   eval_every=int, save_every=int)
+                   diff_weight=float, niche_weight=float, niche_strength=float, guided_fail_weight=float,
+                   target_cells=int, tournament_candidates=int, apoptosis_every=int, es_every=int, es_pop=int,
+                   loops=int, rollout_tokens=int, eval_every=int, save_every=int)
 
     p = command("evolve", cmd_evolve, "stage 2 (classic optional SFT): growth to several cells and chat", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 1 run directory")

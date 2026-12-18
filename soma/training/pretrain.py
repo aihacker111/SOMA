@@ -152,7 +152,7 @@ def run_pretrain(
 
     imprint_lm = None
     if imprint_steps > 0 and (Path(data_dir) / SFT_TRAIN).exists():
-        chat = ChatLoader(read_jsonl(Path(data_dir) / SFT_TRAIN), tokenizer, model.cfg.max_seq_len, task_mix=0.25, recall_mix=0.30)
+        chat = ChatLoader(read_jsonl(Path(data_dir) / SFT_TRAIN), tokenizer, model.cfg.max_seq_len, task_mix=0.15, recall_mix=0.30)
         imp_opt = build_optimizer(model, lr=imprint_lr, weight_decay=0.02, muon_scale=0.5)
         imp_bs = min(batch_size, 16)
         imp_bar = LiveProgressBar("IMPRINT", total=imprint_steps)

@@ -173,6 +173,58 @@ def test_expression_fitness_prefers_clear_natural_replies(tokenizer):
     assert clear > rambling + 0.02
 
 
+def test_developmental_niche_morphogenesis_labels_and_routes_four_specialists(cpu, data_dir, tokenizer, tmp_path, monkeypatch):
+    """Stage 2 evolve-rl must grow 4 labeled niche specialists (C0..C3) and soft morphogen loss must route each domain to its cell."""
+    # 1. End-to-end K=1 -> K=4 mitosis labeling & niche telemetry in run_evolve_rl
+    cfg = tiny_config(vocab_size=tokenizer.vocab_size, default_loops=2, branch_loops=1)
+    model = SOMAOrganism(cfg)
+    task = generate_verifiable_task(random.Random(3), "elementary")
+    monkeypatch.setattr(evolve_rl.ReasoningTaskPool, "sample", lambda self, rng: task)
+    counter = {"n": 0}
+
+    def mixed_judge(text, _task):
+        counter["n"] += 1
+        ok = (counter["n"] % 2) == 0
+        return ok, float(ok)
+
+    monkeypatch.setattr(evolve_rl, "verify_reasoning_answer", mixed_judge)
+    result = evolve_rl.run_evolve_rl(
+        model, tokenizer, data_dir, tmp_path / "niche_erl", cpu,
+        steps=12, grpo_group=4, lr=5e-4, sft_prob=0.45, sft_batch_size=4, dpo_batch_size=4,
+        verifiable_prob=0.35, recall_prob=0.20, target_cells=4, tournament_candidates=2,
+        niche_weight=0.15, niche_strength=0.65, apoptosis_every=0, es_every=0,
+        loops=2, rollout_tokens=8, eval_every=6, save_every=6,
+    )
+    assert model.num_cells == 4 and result["num_cells"] == 4
+    assert model.cell_labels == ["stem_mother", "math_c1", "logic_c2", "memory_c3"]
+    metrics = [json.loads(line) for line in (tmp_path / "niche_erl" / "metrics_evolve_rl.jsonl").read_text().splitlines()]
+    assert set(metrics[-1]["niche_routing"]) == {"dialogue", "math", "qa_logic", "memory"}
+
+    # 2. Soft morphogen niche loss actively routes 4 distinct domain patterns to C0..C3 while keeping >=5% cooperation
+    torch.manual_seed(0)
+    m = awake_organism(vocab_size=128, init_cells=4, default_loops=2, branch_loops=1).train()
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+    # 4 disjoint token ranges representing the 4 niches
+    xs = torch.stack([
+        torch.randint(12, 32, (16,)),
+        torch.randint(36, 56, (16,)),
+        torch.randint(60, 80, (16,)),
+        torch.randint(84, 104, (16,)),
+    ])
+    niches = torch.tensor([0, 1, 2, 3])
+    for _ in range(35):
+        opt.zero_grad()
+        out = m(xs, loops=2, enable_knockout=False, target_niche=niches, niche_strength=0.65)
+        (out.niche_loss + 0.05 * out.diff_loss).backward()
+        opt.step()
+    with torch.no_grad():
+        eval_out = m.eval()(xs, loops=2, enable_knockout=False)
+    shares = eval_out.alive_weights.float().mean(dim=-1)  # (4, 4)
+    for niche_idx in range(4):
+        assert int(shares[niche_idx].argmax()) == niche_idx, f"Niche {niche_idx} failed to dominate: {shares.tolist()}"
+        assert float(shares[niche_idx].min()) > 0.04, f"Soft cooperation collapsed on niche {niche_idx}: {shares.tolist()}"
+
+
 def test_replay_resumes_from_a_stored_state(rng):
     model = awake_organism(init_cells=3).train()
     x = random_ids(4, 20)

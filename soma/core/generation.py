@@ -845,6 +845,7 @@ class ResponseScore(NamedTuple):
     mask: torch.Tensor                           # (B, T-1), 1 on response tokens
     alive_weights: Optional[torch.Tensor] = None # (B, K, T-1)
     diff_loss: Optional[torch.Tensor] = None
+    niche_loss: Optional[torch.Tensor] = None
 
 
 def score_responses(
@@ -855,10 +856,16 @@ def score_responses(
     loops: Optional[int] = None,
     mem_state: Optional[SOMAState] = None,
     compute_entropy: bool = True,
+    target_niche: Optional[torch.Tensor] = None,
+    niche_token_mask: Optional[torch.Tensor] = None,
+    niche_strength: float = 0.65,
 ) -> ResponseScore:
     """Log-probabilities of the response part of `prompt + response` sequences (used by GRPO, DPO, and evolve-rl)."""
     inputs, targets = full_ids[:, :-1], full_ids[:, 1:]
-    out = model(inputs, loops=loops, mem_state=mem_state, init_noise_std=0.0, enable_knockout=False, pad_id=pad_id)
+    out = model(
+        inputs, loops=loops, mem_state=mem_state, init_noise_std=0.0, enable_knockout=False, pad_id=pad_id,
+        target_niche=target_niche, niche_token_mask=niche_token_mask, niche_strength=niche_strength,
+    )
     position = torch.arange(targets.shape[1], device=targets.device).unsqueeze(0)
     mask = ((position >= prompt_lens.unsqueeze(1) - 1) & (targets != pad_id)).float()
     if compute_entropy:
@@ -870,5 +877,6 @@ def score_responses(
         entropy = token_lp.new_zeros(())
     sum_lp = (token_lp * mask).sum(dim=1)
     return ResponseScore(
-        sum_lp / mask.sum(dim=1).clamp(min=1.0), sum_lp, entropy, token_lp, mask, out.alive_weights, out.diff_loss
+        sum_lp / mask.sum(dim=1).clamp(min=1.0), sum_lp, entropy, token_lp, mask,
+        out.alive_weights, out.diff_loss, out.niche_loss,
     )

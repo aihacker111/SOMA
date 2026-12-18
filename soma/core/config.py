@@ -124,6 +124,7 @@ class SOMAOutput:
     mid_lm_loss: Optional[torch.Tensor] = None                 # CE at mid depth (evaluation only)
     eq_loss: Optional[torch.Tensor] = None
     diff_loss: Optional[torch.Tensor] = None
+    niche_loss: Optional[torch.Tensor] = None
     exit_ent_loss: Optional[torch.Tensor] = None
     fp_residual_per_sample: Optional[torch.Tensor] = None      # (B,)
     atp_cost_per_sample: Optional[torch.Tensor] = None         # (B,) normalized metabolic loop effort

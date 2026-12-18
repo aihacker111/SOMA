@@ -458,6 +458,33 @@ def test_homeostatic_rl_curriculum_peaks_at_zpd_and_throttles_mastered(tmp_path)
     assert p1["ext:openmath2_gsm"] >= 0.02
 
 
+def test_casual_think_dialogues_and_four_niche_chat_loader(data_dir, tokenizer, rng):
+    from soma.corpus.loaders import NICHE_SPECS, domain_to_niche
+    from soma.corpus.tasks import generate_casual_think_dialogue
+
+    assert sum(s.start for s in src.CHAT_SOURCES) == pytest.approx(1.0, abs=1e-6)
+    seen_replies = set()
+    for _ in range(60):
+        msgs = generate_casual_think_dialogue(rng)
+        assert not src.is_robotic(msgs)
+        last = msgs[-1]["content"]
+        assert "<THINK>" in last and "</THINK>" in last
+        assert "Plan: compute" not in last
+        seen_replies.add(SingleDigitBPETokenizer.strip_think_tags(last))
+    assert len(seen_replies) >= 8
+
+    for idx, dom, _ in NICHE_SPECS:
+        assert domain_to_niche(dom) == idx
+    assert domain_to_niche("gsm8k") == 1 and domain_to_niche("strategyqa") == 2 and domain_to_niche("grounded_ctx") == 3
+
+    records = read_jsonl(data_dir / SFT_TRAIN)
+    loader = ChatLoader(records, tokenizer, 160, recall_mix=0.5)
+    for _, dom, _ in NICHE_SPECS:
+        batch = loader.next_batch(4, torch.device("cpu"), rng, domain=dom)
+        assert batch.inputs.shape[0] == 4 and batch.domains == (dom,) * 4
+        assert (batch.context is not None) == (dom == "memory")
+
+
 def test_chat_loader_updates_balancer_from_logits(tokenizer, rng):
     records = [
         {"source": "smol-smoltalk", "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there!"}]}

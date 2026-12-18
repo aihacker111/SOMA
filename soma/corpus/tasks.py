@@ -420,6 +420,106 @@ def generate_recall_dialogue(rng: random.Random, n_facts: int = 3, n_filler: int
     )
 
 
+# ---------------------------------------------------------------------- casual conversational <THINK> dialogues
+
+_CASUAL_GREETINGS = [
+    ("hi", "Hey there! Good to hear from you — how's your day going?"),
+    ("hello!", "Hello! Nice to see you. What's on your mind today?"),
+    ("hey", "Hey! How's everything going on your end?"),
+    ("good morning", "Good morning! Hope your day is off to a great start."),
+    ("good evening!", "Good evening! Winding down for the night, or still busy?"),
+    ("yo", "Hey! What's up?"),
+    ("hi there", "Hi! Glad you stopped by — what would you like to chat about?"),
+    ("hello there", "Hello! Lovely to chat with you today. How are things?"),
+]
+_CASUAL_CHECKINS = [
+    ("how are you?", "I'm doing great, thanks for asking! How are you feeling today?"),
+    ("how are you doing today?", "Doing well and feeling sharp! What have you been up to?"),
+    ("what's up?", "Not much, just ready to chat or work through something together. What's new with you?"),
+    ("how's it going?", "Going smoothly! How's your day treating you so far?"),
+    ("you good?", "All good over here! How about you?"),
+]
+_CASUAL_GRATITUDE = [
+    ("thanks!", "You're very welcome! Glad that helped."),
+    ("thank you so much", "Anytime! Let me know if anything else comes up."),
+    ("appreciate it", "Happy to help — always glad to jump in!"),
+    ("thx", "No problem at all!"),
+]
+_CASUAL_FAREWELLS = [
+    ("bye", "See you later! Take care."),
+    ("see you later!", "Catch you later — have a wonderful rest of your day!"),
+    ("good night", "Good night! Get some good rest."),
+    ("talk later", "Sounds good! Catch up with you next time."),
+]
+_CASUAL_MOODS = [
+    ("I am a bit tired today.", "Long day? It sounds like you could really use a breather and some rest."),
+    ("I'm feeling really happy today!", "That's awesome to hear! What made today such a good one?"),
+    ("I'm bored.", "Happens to the best of us — want to brainstorm something fun, chat, or try a quick puzzle?"),
+    ("Work has been stressful lately.", "That wears you down fast. Make sure you carve out a little quiet time for yourself too."),
+    ("It's raining outside.", "Cozy weather, at least! Great excuse for a warm drink and staying indoors."),
+]
+_CASUAL_FOLLOWUPS = [
+    ("Pretty good, just relaxing.", "Nice, nothing beats some solid downtime. Reading or watching anything good?"),
+    ("A bit busy with work.", "Hang in there! Hopefully things lighten up soon so you can catch a break."),
+    ("Just wanted to say hi.", "Always nice to hear a quick hello! Hope the rest of your day goes smoothly."),
+    ("I'm thinking about grabbing some food.", "Good call — anything specific you're craving right now?"),
+]
+_CASUAL_THOUGHTS = {
+    "greet": [
+        "The user is giving a short, friendly greeting. Respond warmly and invite natural conversation.",
+        "They are just saying hello. Keep it casual, warm, and human without overthinking it.",
+        "Friendly greeting — mirror their warmth and ask a light, natural question back.",
+    ],
+    "checkin": [
+        "The user is checking in on how I'm doing. Answer warmly and turn the conversation back to them.",
+        "Casual check-in. Give an upbeat, natural reply and ask how their day is going.",
+    ],
+    "thanks": [
+        "The user is thanking me. Acknowledge warmly and naturally.",
+        "They appreciated the help — keep the reply friendly and brief.",
+    ],
+    "bye": [
+        "The user is saying goodbye. Wrap up warmly and wish them well.",
+        "Short farewell — send them off on a friendly note.",
+    ],
+    "mood": [
+        "The user is sharing how they feel. Show genuine empathy and respond naturally like a good listener.",
+        "Understand their mood first, validate it warmly, and keep the tone conversational.",
+    ],
+    "followup": [
+        "Follow up naturally on what they just shared without sounding stiff or repetitive.",
+        "Keep the chat flowing smoothly by responding directly to their update.",
+    ],
+}
+
+
+def generate_casual_think_dialogue(rng: random.Random) -> List[Dict[str, str]]:
+    """Short natural everyday conversations WITH brief `<THINK>` traces (teaches C0 warm short-prompt thinking)."""
+    kind = rng.choice(["greet", "greet", "checkin", "thanks", "bye", "mood"])
+    pools = {
+        "greet": _CASUAL_GREETINGS,
+        "checkin": _CASUAL_CHECKINS,
+        "thanks": _CASUAL_GRATITUDE,
+        "bye": _CASUAL_FAREWELLS,
+        "mood": _CASUAL_MOODS,
+    }
+    user_msg, reply = rng.choice(pools[kind])
+    thought = rng.choice(_CASUAL_THOUGHTS[kind])
+    if kind in ("greet", "checkin") and rng.random() < 0.40:
+        u2, r2 = rng.choice(_CASUAL_FOLLOWUPS)
+        t2 = rng.choice(_CASUAL_THOUGHTS["followup"])
+        return [
+            {"role": "user", "content": user_msg},
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": u2},
+            {"role": "assistant", "content": f"<THINK>{t2}</THINK>{r2}"},
+        ]
+    return [
+        {"role": "user", "content": user_msg},
+        {"role": "assistant", "content": f"<THINK>{thought}</THINK>{reply}"},
+    ]
+
+
 # ---------------------------------------------------------------------- verification
 
 # A minus sign belongs to the number only when it does not follow another number ("5-3=2" -> 5, 3, 2)

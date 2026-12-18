@@ -23,7 +23,13 @@ from .adapters import BaseModalityAdapter, LanguageAdapter
 from .config import LoopTraceStep, SOMACache, SOMAConfig, SOMAOutput
 from .cortex import DaughterWeights, LayerCache, MotorBlock, UnifiedAssociativeLayer
 from .graph import CorticalEngine, build_cortical_graph, make_orthogonal_dna
-from .losses import contraction_loss, differentiation_loss, exit_entropy_loss, token_cross_entropy
+from .losses import (
+    contraction_loss,
+    differentiation_loss,
+    exit_entropy_loss,
+    morphogen_niche_loss,
+    token_cross_entropy,
+)
 from .memory import DeltaCache, EpisodicCache, MemoryResult, PlasticWorkingMemory, SOMAState
 from .primitives import RMSNorm, build_rope_cache, document_causal_mask, document_starts
 
@@ -230,6 +236,16 @@ class SOMAOrganism(nn.Module):
         self.alive_bias.sub_(self.alive_bias.mean())
         self.alive_bias.clamp_(-max_bias, max_bias)
 
+    @torch.no_grad()
+    def balance_alive_bias_ema(self, step_size: float = 0.015, max_bias: float = 0.75) -> None:
+        """Globally balance `alive_bias` from cross-domain `cell_alive_ema` without fighting single-domain niches."""
+        if self.num_cells < 2:
+            return
+        shares = self.cell_alive_ema.to(self.alive_bias)
+        self.alive_bias.add_(step_size * (1.0 / self.num_cells - shares).clamp(-0.25, 0.25))
+        self.alive_bias.sub_(self.alive_bias.mean())
+        self.alive_bias.clamp_(-max_bias, max_bias)
+
     @staticmethod
     def alive_shares(alive_weights: torch.Tensor, input_ids: torch.Tensor, pad_id: int = 0) -> torch.Tensor:
         valid = (input_ids != pad_id).float()
@@ -386,6 +402,9 @@ class SOMAOrganism(nn.Module):
         max_cache_len: Optional[int] = None,
         pad_id: int = 0,
         bos_id: int = 1,
+        target_niche: Optional[torch.Tensor] = None,
+        niche_token_mask: Optional[torch.Tensor] = None,
+        niche_strength: float = 0.65,
     ) -> SOMAOutput:
         c = self.cfg
         k_cells = self.num_cells
@@ -675,9 +694,14 @@ class SOMAOrganism(nn.Module):
         fp_per_sample = (((alive.detach().float() * residual.detach()).sum(dim=1)) * tok_valid).sum(dim=-1) / n_tok
         if caching:
             zero_t = tok_valid.new_zeros(())
-            diff_loss, mutual_info = zero_t, zero_t
+            diff_loss, mutual_info, niche_loss = zero_t, zero_t, zero_t
         else:
             diff_loss, mutual_info = differentiation_loss(alive, s.z, tok_valid)
+            niche_loss = (
+                morphogen_niche_loss(alive, target_niche, tok_valid, niche_strength, niche_token_mask)
+                if target_niche is not None
+                else tok_valid.new_zeros(())
+            )
 
         if use_ouro:
             eff_loops_t = (exp_depth.detach() * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
@@ -712,6 +736,7 @@ class SOMAOrganism(nn.Module):
             mem_state=percept.memory.state,
             eq_loss=eq_loss,
             diff_loss=diff_loss,
+            niche_loss=niche_loss,
             exit_ent_loss=exit_ent,
             fp_residual_per_sample=fp_per_sample,
             atp_cost_per_sample=atp_accum / float(step + 1),

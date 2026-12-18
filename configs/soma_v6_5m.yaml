@@ -80,12 +80,12 @@ pretrain:
   eval_every: 500
   save_every: 2000
 
-# Stage 2 (Unified): Balanced 3-Pillar (40% Multi-turn Chat/Think SFT + 35% GRPO + 25% DPO-Positive) + Evolution (K=1->K=4)
+# Stage 2 (Unified): Balanced 3-Pillar (40% Multi-turn Chat/Think SFT + 35% GRPO + 25% DPO-Positive) + Developmental Niche Evolution (K=1->K=4)
 evolve_rl:
   steps: 3000
   grpo_group: 6
   lr: 1.2e-4
-  mother_lr_scale: 0.65
+  mother_lr_scale: 0.55
   shell_lr_scale: 0.75
   memory_lr_scale: 0.85
   growth_lr_scale: 6.0
@@ -101,6 +101,8 @@ evolve_rl:
   verifiable_prob: 0.35
   recall_prob: 0.20
   diff_weight: 0.10
+  niche_weight: 0.10
+  niche_strength: 0.65
   guided_fail_weight: 0.05
   target_cells: 4
   tournament_candidates: 4

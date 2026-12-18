@@ -19,6 +19,7 @@ from .tasks import (
     format_natural_math_reply,
     format_natural_qa_reply,
     format_natural_yesno_reply,
+    generate_casual_think_dialogue,
     generate_verifiable_task,
 )
 from .tokenizer import SingleDigitBPETokenizer
@@ -573,9 +574,9 @@ PRETRAIN_SOURCES: Tuple[Source, ...] = (
 SYNTHETIC_SHARE = 0.08  # structured planning tasks (arithmetic, word_math, var_track, logic, grounded_ctx)
 
 CHAT_SOURCES: Tuple[Source, ...] = (
-    # Conversational reasoning & understanding (50% total; 38% with rich conversational `<THINK>`)
+    # C0 Dialogue & C3 Multi-turn Memory pool (52% total; 40% with rich conversational `<THINK>`)
     Source("smoltalk2-everyday-think", "Apache-2.0", smoltalk_think_messages,
-           (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think"),), 0.06),
+           (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think"),), 0.08),
     Source("smoltalk2-system-think", "Apache-2.0", smoltalk_think_messages,
            (HubDataset("HuggingFaceTB/smoltalk2", "SFT", split="smoltalk_systemchats_Qwen3_32B_think"),), 0.10),
     Source("dolphin-r1-flash", "Apache-2.0", dolphin_think_messages,
@@ -584,17 +585,17 @@ CHAT_SOURCES: Tuple[Source, ...] = (
            (HubDataset("HuggingFaceTB/smol-smoltalk"),), 0.12),
     Source("soda-social", "CC-BY-4.0", soda_social_messages,
            (HubDataset("allenai/soda", skip_rows=400_000),), 0.12),
-    # QA, commonsense & multi-hop logic with explicit planning (22%)
+    # C2 QA, commonsense & multi-hop logic with explicit planning (22%)
     Source("scienceqa-qa", "MIT", scienceqa_messages,
            (HubDataset("derek-thomas/ScienceQA", no_decode_columns=("image",)),), 0.06),
     Source("ecqa", "MIT", ecqa_messages, (HubDataset("tasksource/ecqa"),), 0.06),
     Source("strategyqa", "MIT", strategyqa_messages, (HubDataset("ChilleD/StrategyQA"),), 0.04),
     Source("slimorca", "MIT", slimorca_messages, (HubDataset("Open-Orca/SlimOrca-Dedup"),), 0.06),
-    # Multi-step word math & generalization with planning (28%)
+    # C1 Multi-step word math & quantitative planning (26%; supplemented by GRPO)
     Source("gsm8k", "MIT", math_messages, (HubDataset("openai/gsm8k", "main"),), 0.06),
-    Source("metamath-gsm", "MIT", metamath_messages, (HubDataset("meta-math/MetaMathQA"),), 0.08),
+    Source("metamath-gsm", "MIT", metamath_messages, (HubDataset("meta-math/MetaMathQA"),), 0.07),
     Source("openmath2-gsm", "CC-BY-4.0", openmath2_messages,
-           (HubDataset("nvidia/OpenMathInstruct-2", split="train_1M"),), 0.08),
+           (HubDataset("nvidia/OpenMathInstruct-2", split="train_1M"),), 0.07),
     Source("orca-math", "MIT", math_messages, (HubDataset("microsoft/orca-math-word-problems-200k"),), 0.04),
     Source("svamp", "MIT", svamp_messages, (HubDataset("ChilleD/SVAMP"),), 0.02),
 )
@@ -677,3 +678,34 @@ def synthetic_conversation(rng: random.Random, tokenizer: SingleDigitBPETokenize
     task = generate_verifiable_task(rng, categories=TRAIN_CATEGORIES)
     messages = [*task.messages, {"role": "assistant", "content": task.reference_reply}]
     return tokenizer.encode_conversation(messages, max_len=max_len, context=task.context)
+
+
+_MATH_SYN_CATEGORIES = ("elementary", "arithmetic", "word_math", "var_track")
+
+
+def synthetic_chat_sample(
+    rng: random.Random,
+    tokenizer: SingleDigitBPETokenizer,
+    max_len: int,
+    domain: Optional[str] = None,
+) -> Optional[Tuple[str, Tuple[List[int], List[int]]]]:
+    """Domain-tagged synthetic chat sample across all 4 niches (`dialogue`, `math`, `qa_logic`, `memory`)."""
+    if domain is None:
+        u = rng.random()
+        domain = "dialogue" if u < 0.30 else ("math" if u < 0.72 else ("qa_logic" if u < 0.86 else "memory"))
+    if domain == "dialogue":
+        enc = tokenizer.encode_conversation(generate_casual_think_dialogue(rng), max_len=max_len)
+        return ("dialogue", enc) if enc is not None else None
+    max_d = 3 if max_len < 256 else 4
+    if domain == "math":
+        task = generate_verifiable_task(rng, categories=_MATH_SYN_CATEGORIES, max_depth=max_d)
+    elif domain == "qa_logic":
+        task = generate_verifiable_task(rng, category="logic", max_depth=max_d)
+    elif domain == "memory":
+        task = generate_verifiable_task(rng, category="grounded_ctx", max_depth=max_d)
+    else:
+        task = generate_verifiable_task(rng, categories=TRAIN_CATEGORIES, max_depth=max_d)
+        domain = "qa_logic" if task.category == "logic" else ("memory" if task.category == "grounded_ctx" else "math")
+    messages = [*task.messages, {"role": "assistant", "content": task.reference_reply}]
+    enc = tokenizer.encode_conversation(messages, max_len=max_len, context=task.context)
+    return (domain, enc) if enc is not None else None

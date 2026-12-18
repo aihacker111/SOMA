@@ -74,7 +74,8 @@ class CorticalEvolutionEngine:
                 w = (e - s) / float(bsz)
                 sub = self._slice_batch(batch, s, e)
                 with autocast_context(self.runtime):
-                    out = model(sub.inputs, target_ids=sub.targets, enable_knockout=False)
+                    state = None if sub.context is None else model.encode_memory(sub.context)
+                    out = model(sub.inputs, target_ids=sub.targets, mem_state=state, enable_knockout=False)
                 lm_acc += w * float(out.final_lm_loss)
                 fp_acc += w * out.fp_residual
                 mi_acc += w * out.mi_xc
@@ -104,7 +105,8 @@ class CorticalEvolutionEngine:
                 w = (e - s) / float(bsz)
                 sub = self._slice_batch(batch, s, e)
                 with torch.enable_grad(), autocast_context(self.runtime):
-                    out = model(sub.inputs, target_ids=sub.targets, enable_knockout=False)
+                    state = None if sub.context is None else model.encode_memory(sub.context)
+                    out = model(sub.inputs, target_ids=sub.targets, mem_state=state, enable_knockout=False)
                     grads = torch.autograd.grad(out.final_lm_loss, targets, allow_unused=True)
                 lm_acc += w * float(out.final_lm_loss.detach())
                 fp_acc += w * out.fp_residual
@@ -123,7 +125,7 @@ class CorticalEvolutionEngine:
     @torch.no_grad()
     def tournament_mitosis(
         self, model: SOMAOrganism, batch: Batch, candidates: int = 4, mutation_std: float = 0.025,
-        parent: Optional[int] = None,
+        parent: Optional[int] = None, label: Optional[str] = None,
     ) -> Tuple[EvolutionReport, ParamRemap]:
         """Grow one cell and keep the fittest of several mutated newborns."""
         if parent is None:
@@ -131,7 +133,7 @@ class CorticalEvolutionEngine:
         before = self.fitness(model, batch)
         existing_dna = model.morphogen_dna.detach().clone()
         seed = self.rng.randrange(1 << 30)
-        cell, remap = bud_cell(model, parent, mutation_std=mutation_std, seed=seed)
+        cell, remap = bud_cell(model, parent, label=label, mutation_std=mutation_std, seed=seed)
 
         def score_candidate() -> Tuple[float, float]:
             if parent == 0 and mutation_std > 0.0:
@@ -150,7 +152,8 @@ class CorticalEvolutionEngine:
             if rank > best_rank:
                 best, best_rank, best_fitness = child, rank, fit
         write_cell(model, cell, best)
-        details = f"C{parent} -> C{cell} | candidates: {', '.join(f'{s:.4f}' for s in scores)}"
+        tag = f"({label})" if label else ""
+        details = f"C{parent} -> C{cell}{tag} | candidates: {', '.join(f'{s:.4f}' for s in scores)}"
         return EvolutionReport(details, before, best_fitness, cell=cell), remap
 
     @torch.no_grad()

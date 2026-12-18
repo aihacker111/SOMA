@@ -68,3 +68,53 @@ def differentiation_loss(
     notch = F.relu(cosine - 0.80).pow(2)[:, off_diag].mean()
 
     return 0.50 * log_barrier + 0.30 * mi_loss + 0.20 * notch, mutual_info.detach()
+
+
+def math_think_niche_mask(
+    input_ids: torch.Tensor, target_niche: torch.Tensor, end_think_id: int
+) -> torch.Tensor:
+    """For math-niche rows (`target_niche == 1`) with `</THINK>`, focus niche pull on prompt + `<THINK>`
+    so `C1` drives calculation while tokens strictly after `</THINK>` remain free for `C0`/`C1` phrasing."""
+    after_close = (input_ids == end_think_id).cumsum(dim=1) > 0
+    strictly_after = torch.zeros_like(after_close)
+    strictly_after[:, 1:] = after_close[:, :-1]
+    is_math = (target_niche.to(device=input_ids.device) == 1).unsqueeze(1)
+    return (~(is_math & strictly_after)).float()
+
+
+def morphogen_niche_loss(
+    alive_weights: torch.Tensor,
+    target_niche: torch.Tensor,
+    tok_valid: torch.Tensor,
+    niche_strength: float = 0.65,
+    token_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Soft developmental niche attraction KL(q || p) on cortical consensus weights `(B, K, T)`.
+
+    Pulls each active sample's mean routing distribution toward a soft target (`niche_strength` on its
+    assigned specialist cell `c*` and `(1 - niche_strength) / (K - 1)` across the remaining cells),
+    vanishing smoothly at exact `p == q` so cross-cell synaptic cooperation is preserved.
+    Normalizes by total batch size `B` so micro-batching stays bit-exact even when some niches are unborn.
+    """
+    bsz, k_cells, _ = alive_weights.shape
+    if bsz == 0 or k_cells < 2 or target_niche.numel() == 0:
+        return tok_valid.new_zeros(())
+
+    niche = target_niche.to(device=alive_weights.device, dtype=torch.long)
+    mask = tok_valid.float() if token_mask is None else (tok_valid.float() * token_mask.to(device=tok_valid.device, dtype=torch.float32))
+    row_tok = mask.sum(dim=-1)
+    active = (niche >= 0) & (niche < k_cells) & (row_tok > 0.5)
+    if not bool(active.any()):
+        return tok_valid.new_zeros(())
+
+    w = alive_weights.float()[active]
+    m = mask[active]
+    p = ((w * m.unsqueeze(1)).sum(dim=-1) / m.sum(dim=-1, keepdim=True).clamp(min=1.0)).clamp(min=1e-6)
+
+    s = max(1.0 / k_cells, min(0.95, float(niche_strength)))
+    off = (1.0 - s) / float(k_cells - 1)
+    q = torch.full_like(p, off)
+    q.scatter_(1, niche[active].unsqueeze(1), s)
+
+    kl = (q * (q.clamp(min=1e-6).log() - p.log())).sum(dim=-1)
+    return kl.sum() / float(bsz)

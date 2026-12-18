@@ -25,9 +25,19 @@ import torch.nn.functional as F
 
 from ..core import SOMAOrganism, save_checkpoint
 from ..core.generation import clear_decode_graphs, generate_batch, score_responses
-from ..corpus.loaders import Batch, ChatLoader, PreferenceLoader, ReasoningTaskPool, pad_rows, read_jsonl
+from ..core.losses import math_think_niche_mask
+from ..corpus.loaders import (
+    NICHE_SPECS,
+    Batch,
+    ChatLoader,
+    PreferenceLoader,
+    ReasoningTaskPool,
+    domain_to_niche,
+    pad_rows,
+    read_jsonl,
+)
 from ..corpus.prepare import DPO_PAIRS, GSM8K_TASKS, SFT_TRAIN, SFT_VAL
-from ..corpus.sources import synthetic_conversation
+from ..corpus.sources import synthetic_chat_sample, synthetic_conversation
 from ..corpus.tasks import VerifiableTask, generate_recall_dialogue, verify_reasoning_answer
 from ..corpus.tokenizer import IGNORE_INDEX, SingleDigitBPETokenizer
 from ..utils import LiveProgressBar, RuntimeDevice, autocast_context
@@ -143,6 +153,28 @@ def _trim_pad(ids: torch.Tensor, pad_id: int) -> torch.Tensor:
     return ids[:, : _trim_pad_len(ids, pad_id)]
 
 
+def _niche_weight_at(step: int, total_steps: int, base_weight: float) -> float:
+    """Keep full developmental niche guidance through cell maturation (0..60%), then cosine-anneal to 15%."""
+    if base_weight <= 0.0:
+        return 0.0
+    progress = min(1.0, max(0.0, step / float(max(1, total_steps))))
+    if progress <= 0.60:
+        return base_weight
+    frac = (progress - 0.60) / 0.40
+    return base_weight * (0.15 + 0.425 * (1.0 + math.cos(math.pi * frac)))
+
+
+def _niche_tensors(
+    input_ids: torch.Tensor,
+    niche_ids: List[int],
+    end_think_id: int,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    if not niche_ids or all(n < 0 for n in niche_ids):
+        return None, None
+    target = torch.tensor(niche_ids, dtype=torch.long, device=input_ids.device)
+    return target, math_think_niche_mask(input_ids, target, end_think_id)
+
+
 def _synthetic_selection_batch(
     tokenizer: SingleDigitBPETokenizer,
     max_seq_len: int,
@@ -150,14 +182,17 @@ def _synthetic_selection_batch(
     device: torch.device,
     rng: random.Random,
     with_context: bool = False,
+    domain: Optional[str] = None,
 ) -> Batch:
     """Programmatic selection/eval batch requiring zero external SFT files."""
     samples: List[Tuple[List[int], List[int]]] = []
     pasts: List[List[int]] = []
+    domains: List[str] = []
+    use_ctx = with_context or domain in ("memory", "recall")
     attempts = 0
     while len(samples) < batch_size and attempts < batch_size * 12:
         attempts += 1
-        if with_context:
+        if use_ctx:
             dlg = generate_recall_dialogue(rng, n_facts=rng.randint(1, 3), n_filler=rng.randint(0, 2))
             past = tokenizer.encode_history(dlg.past)
             win = tokenizer.encode_conversation(
@@ -166,16 +201,23 @@ def _synthetic_selection_batch(
             if win is not None and len(past) <= max_seq_len:
                 pasts.append(past)
                 samples.append(win)
+                domains.append("memory")
+        elif domain is not None:
+            pair = synthetic_chat_sample(rng, tokenizer, max_seq_len, domain=domain)
+            if pair is not None:
+                domains.append(pair[0])
+                samples.append(pair[1])
         else:
             sample = synthetic_conversation(rng, tokenizer, max_seq_len)
             if sample is not None:
                 samples.append(sample)
+                domains.append("math")
     if not samples:
         raise RuntimeError("Could not build a programmatic selection batch within max_seq_len.")
     x = pad_rows([s[0] for s in samples], tokenizer.PAD_ID, device)
     y = pad_rows([s[1] for s in samples], IGNORE_INDEX, device)
-    ctx = pad_rows(pasts, tokenizer.PAD_ID, device) if with_context else None
-    return Batch(x, y, ctx)
+    ctx = pad_rows(pasts, tokenizer.PAD_ID, device) if use_ctx else None
+    return Batch(x, y, ctx, tuple(domains))
 
 
 def _rollout_reasoning(
@@ -301,6 +343,42 @@ def _evaluate_selection(
     return {"val_lm": mean(lm_vals), "fp_residual": mean(fp_vals), "mi_xc": mean(mi_vals)}
 
 
+@torch.no_grad()
+def _evaluate_niche_routing(
+    model: SOMAOrganism,
+    niche_batches: Dict[str, Batch],
+    pad_id: int,
+    runtime: RuntimeDevice,
+    loops: int,
+) -> Dict[str, List[float]]:
+    """Measure live per-niche cell routing shares on held-out probes (dialogue, math, qa_logic, memory)."""
+    if model.num_cells < 2:
+        return {}
+    was_training = model.training
+    model.eval()
+    routing: Dict[str, List[float]] = {}
+    try:
+        for name, batch in niche_batches.items():
+            bsz = batch.inputs.shape[0]
+            mb = min(bsz, 2)
+            acc = torch.zeros(model.num_cells, device=runtime.device, dtype=torch.float32)
+            for s in range(0, bsz, mb):
+                e = min(bsz, s + mb)
+                sub = Batch(
+                    batch.inputs[s:e],
+                    batch.targets[s:e],
+                    None if batch.context is None else batch.context[s:e],
+                )
+                with autocast_context(runtime):
+                    out = run_batch(model, sub, loops=loops)
+                if out.alive_weights is not None:
+                    acc = acc + model.alive_shares(out.alive_weights, sub.inputs, pad_id).float() * ((e - s) / float(bsz))
+            routing[name] = [round(v, 3) for v in acc.tolist()]
+    finally:
+        model.train(was_training)
+    return routing
+
+
 def _grpo_step(
     model: SOMAOrganism,
     reference: SOMAOrganism,
@@ -319,6 +397,10 @@ def _grpo_step(
     grpo_micro_batch: int,
     in_nursery: bool,
     runtime: RuntimeDevice,
+    target_niche_id: int = -1,
+    niche_weight: float = 0.0,
+    niche_strength: float = 0.65,
+    end_think_id: int = SingleDigitBPETokenizer.END_THINK_ID,
 ) -> Optional[float]:
     """Exact micro-batched GRPO update (identical gradient to full group while keeping K=4 VRAM <= ~4 GiB)."""
     group = ids.shape[0]
@@ -330,6 +412,8 @@ def _grpo_step(
     targets_all = ids[:, 1:]
     pos_all = torch.arange(targets_all.shape[1], device=ids.device).unsqueeze(0)
     total_mask = float(((pos_all >= prompt_lens.unsqueeze(1) - 1) & (targets_all != pad_id)).float().sum().clamp(min=1.0).item())
+    niche_active = niche_weight > 0.0 and 0 <= target_niche_id < model.num_cells
+    eff_diff_w = (0.25 * diff_weight) if niche_active else diff_weight
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -344,13 +428,21 @@ def _grpo_step(
         mb_pl = prompt_lens[s:e]
         mb_adv = advantage[s:e]
         mb_n = e - s
+        niche_t, niche_m = (
+            _niche_tensors(mb_ids[:, :-1], [target_niche_id] * mb_n, end_think_id)
+            if niche_active
+            else (None, None)
+        )
         with autocast_context(runtime):
             past_mb = None if past_ids is None else past_ids.expand(mb_n, -1)
             with torch.no_grad():
                 ref_mem = None if past_mb is None else reference.encode_memory(past_mb, pad_id=pad_id, bos_id=bos_id)
                 ref = score_responses(reference, mb_ids, mb_pl, pad_id, n_loops, mem_state=ref_mem, compute_entropy=False)
             cur_mem = None if past_mb is None else model.encode_memory(past_mb, pad_id=pad_id, bos_id=bos_id)
-            cur = score_responses(model, mb_ids, mb_pl, pad_id, n_loops, mem_state=cur_mem, compute_entropy=True)
+            cur = score_responses(
+                model, mb_ids, mb_pl, pad_id, n_loops, mem_state=cur_mem, compute_entropy=True,
+                target_niche=niche_t, niche_token_mask=niche_m, niche_strength=niche_strength,
+            )
             log_ratio = (ref.token_logprob - cur.token_logprob).clamp(-4.0, 4.0)
             kl_tok_sum = ((log_ratio.exp() - log_ratio - 1.0) * cur.mask).sum()
             ent_tok_sum = cur.entropy * cur.mask.sum()
@@ -359,8 +451,10 @@ def _grpo_step(
                 + kl_beta * (kl_tok_sum / total_mask)
                 - 0.005 * (ent_tok_sum / total_mask)
             )
-            if cur.diff_loss is not None and diff_weight > 0.0:
-                mb_loss = mb_loss + diff_weight * (mb_n / float(group)) * cur.diff_loss
+            if cur.diff_loss is not None and eff_diff_w > 0.0:
+                mb_loss = mb_loss + eff_diff_w * (mb_n / float(group)) * cur.diff_loss
+            if niche_active and cur.niche_loss is not None:
+                mb_loss = mb_loss + niche_weight * (mb_n / float(group)) * cur.niche_loss
 
         mb_loss_val = float(mb_loss.detach().item())
         mb_kl_sum = float(kl_tok_sum.detach().item())
@@ -386,9 +480,12 @@ def _grpo_step(
     if model.num_cells > 1 and alive_chunks:
         alive_all = torch.cat(alive_chunks, dim=0)
         mask_all = torch.cat(mask_chunks, dim=0)
-        if in_nursery:
-            model.update_alive_bias_balance(alive_all, ids[:, :-1], pad_id)
         engine.metabolize_rl(model, alive_all, advantage, mask_all)
+        if in_nursery:
+            if niche_weight > 0.0:
+                model.balance_alive_bias_ema()
+            else:
+                model.update_alive_bias_balance(alive_all, ids[:, :-1], pad_id)
     return kl_val
 
 
@@ -407,6 +504,9 @@ def _guided_fail_step(
     guided_weight: float,
     in_nursery: bool,
     runtime: RuntimeDevice,
+    target_niche_id: int = -1,
+    niche_weight: float = 0.0,
+    niche_strength: float = 0.65,
 ) -> bool:
     """Lightweight KL-safe imitation nudge on 0/G math failures so a 5M model escapes cold-start zero reward."""
     if not task.reference_trace or guided_weight <= 0.0:
@@ -417,17 +517,27 @@ def _guided_fail_step(
     pad_id = tokenizer.PAD_ID
     ids = torch.tensor([gold_ids], dtype=torch.long, device=runtime.device)
     pl = torch.tensor([len(prompt)], dtype=torch.long, device=runtime.device)
+    niche_active = niche_weight > 0.0 and 0 <= target_niche_id < model.num_cells
+    eff_diff_w = (0.25 * diff_weight) if niche_active else diff_weight
+    niche_t, niche_m = (
+        _niche_tensors(ids[:, :-1], [target_niche_id], tokenizer.END_THINK_ID) if niche_active else (None, None)
+    )
 
     model.train()
     with autocast_context(runtime):
         with torch.no_grad():
             ref = score_responses(reference, ids, pl, pad_id, n_loops, compute_entropy=False)
-        cur = score_responses(model, ids, pl, pad_id, n_loops, compute_entropy=False)
+        cur = score_responses(
+            model, ids, pl, pad_id, n_loops, compute_entropy=False,
+            target_niche=niche_t, niche_token_mask=niche_m, niche_strength=niche_strength,
+        )
         log_ratio = (ref.token_logprob - cur.token_logprob).clamp(-4.0, 4.0)
         kl = ((log_ratio.exp() - log_ratio - 1.0) * cur.mask).sum() / cur.mask.sum().clamp(min=1.0)
         loss = guided_weight * (-cur.mean_logprob.mean()) + kl_beta * kl
-        if cur.diff_loss is not None and diff_weight > 0.0:
-            loss = loss + diff_weight * cur.diff_loss
+        if cur.diff_loss is not None and eff_diff_w > 0.0:
+            loss = loss + eff_diff_w * cur.diff_loss
+        if niche_active and cur.niche_loss is not None:
+            loss = loss + niche_weight * cur.niche_loss
 
     kl_val = float(kl.detach().item())
     loss_val = float(loss.detach().item())
@@ -440,9 +550,12 @@ def _guided_fail_step(
     scaler.step(optimizer)
     scaler.update()
     if model.num_cells > 1 and cur.alive_weights is not None:
-        if in_nursery:
-            model.update_alive_bias_balance(cur.alive_weights, ids[:, :-1], pad_id)
         engine.metabolize(model, model.alive_shares(cur.alive_weights, ids[:, :-1], pad_id))
+        if in_nursery:
+            if niche_weight > 0.0:
+                model.balance_alive_bias_ema()
+            else:
+                model.update_alive_bias_balance(cur.alive_weights, ids[:, :-1], pad_id)
     return True
 
 
@@ -461,6 +574,9 @@ def _dpo_step(
     in_nursery: bool,
     step: int,
     runtime: RuntimeDevice,
+    niche_weight: float = 0.0,
+    niche_strength: float = 0.65,
+    end_think_id: int = SingleDigitBPETokenizer.END_THINK_ID,
 ) -> float:
     """Exact micro-batched Length-Normalized DPO-Positive update (zero OOM + prevents val_lm likelihood displacement)."""
     n_total = batch.chosen.shape[0]
@@ -470,6 +586,8 @@ def _dpo_step(
         mb = min(n_total, max(mb, 4))
     elif model.num_cells >= 3 and max_seq > 640:
         mb = 1
+    niche_active = niche_weight > 0.0 and model.num_cells >= 2
+    eff_diff_w = (0.25 * diff_weight) if niche_active else diff_weight
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -482,18 +600,25 @@ def _dpo_step(
         c_mb = _trim_pad(batch.chosen[s:e], pad_id)
         r_mb = _trim_pad(batch.rejected[s:e], pad_id)
         pl_mb = batch.prompt_lens[s:e]
+        # Conversational DPO guides C0 (dialogue) on `chosen` only — never reinforce routing on `rejected`
+        niche_t, niche_m = _niche_tensors(c_mb[:, :-1], [0] * mb_n, end_think_id) if niche_active else (None, None)
         with autocast_context(runtime):
             with torch.no_grad():
                 ref_c = score_responses(reference, c_mb, pl_mb, pad_id, n_loops, compute_entropy=False).mean_logprob
                 ref_r = score_responses(reference, r_mb, pl_mb, pad_id, n_loops, compute_entropy=False).mean_logprob
-            chosen = score_responses(model, c_mb, pl_mb, pad_id, n_loops, compute_entropy=False)
+            chosen = score_responses(
+                model, c_mb, pl_mb, pad_id, n_loops, compute_entropy=False,
+                target_niche=niche_t, niche_token_mask=niche_m, niche_strength=niche_strength,
+            )
             rejected = score_responses(model, r_mb, pl_mb, pad_id, n_loops, compute_entropy=False)
             margin = dpo_beta * ((chosen.mean_logprob - ref_c) - (rejected.mean_logprob - ref_r))
             # DPO-Positive penalty + SFT anchor stops DPO from dragging down chosen likelihood (`val_lm` stability)
             dpo_pos = 0.50 * F.relu(ref_c - chosen.mean_logprob - 0.02).mean()
             mb_loss = -F.logsigmoid(margin).mean() + dpo_pos - 0.25 * chosen.mean_logprob.mean()
-            if chosen.diff_loss is not None and diff_weight > 0.0:
-                mb_loss = mb_loss + diff_weight * chosen.diff_loss
+            if chosen.diff_loss is not None and eff_diff_w > 0.0:
+                mb_loss = mb_loss + eff_diff_w * chosen.diff_loss
+            if niche_active and chosen.niche_loss is not None:
+                mb_loss = mb_loss + niche_weight * chosen.niche_loss
             scaled_loss = mb_loss * (mb_n / float(n_total))
 
         require_finite(float(mb_loss.detach().item()), step)
@@ -502,7 +627,7 @@ def _dpo_step(
         if model.num_cells > 1 and chosen.alive_weights is not None:
             mb_shares = model.alive_shares(chosen.alive_weights, c_mb[:, :-1], pad_id) * (mb_n / float(n_total))
             share_accum = mb_shares if share_accum is None else (share_accum + mb_shares)
-            if in_nursery:
+            if in_nursery and niche_weight <= 0.0:
                 model.update_alive_bias_balance(
                     chosen.alive_weights, c_mb[:, :-1], pad_id, step_size=0.015 * (mb_n / float(n_total))
                 )
@@ -514,6 +639,8 @@ def _dpo_step(
 
     if model.num_cells > 1 and share_accum is not None:
         engine.metabolize(model, share_accum)
+        if in_nursery and niche_weight > 0.0:
+            model.balance_alive_bias_ema()
     return hits / max(n_total, 1)
 
 
@@ -531,6 +658,9 @@ def _sft_step(
     in_nursery: bool,
     step: int,
     runtime: RuntimeDevice,
+    niche_weight: float = 0.0,
+    niche_strength: float = 0.65,
+    end_think_id: int = SingleDigitBPETokenizer.END_THINK_ID,
 ) -> float:
     """Exact micro-batched multi-turn chat/reasoning SFT anchor (balances dialogue, QA & math + memory carry)."""
     n_total = batch.inputs.shape[0]
@@ -540,6 +670,13 @@ def _sft_step(
         mb = min(n_total, max(mb, 4))
     elif model.num_cells >= 3 and max_seq > 640:
         mb = 1
+
+    batch_niches: Optional[List[int]] = None
+    if niche_weight > 0.0 and model.num_cells >= 2:
+        if batch.context is not None:
+            batch_niches = [3] * n_total  # cross-window memory carry -> C3 (memory_c3)
+        elif batch.domains is not None:
+            batch_niches = [domain_to_niche(d) for d in batch.domains]
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -555,11 +692,26 @@ def _sft_step(
         ctx_mb = None if batch.context is None else _trim_pad(batch.context[s:e], pad_id)
         dom_mb = None if batch.domains is None else batch.domains[s:e]
         sub = Batch(inp_mb[:, :cut], batch.targets[s:e, :cut], ctx_mb, dom_mb)
+        sub_niches = None if batch_niches is None else batch_niches[s:e]
+        niche_t, niche_m = (
+            _niche_tensors(sub.inputs, sub_niches, end_think_id) if sub_niches is not None else (None, None)
+        )
+        single_active_niche = (
+            sub_niches is not None
+            and len(set(sub_niches)) == 1
+            and 0 <= sub_niches[0] < model.num_cells
+        )
+        eff_diff_w = (0.25 * diff_weight) if single_active_niche else diff_weight
         with autocast_context(runtime):
-            out = run_batch(model, sub, loops=n_loops)
+            out = run_batch(
+                model, sub, loops=n_loops,
+                target_niche=niche_t, niche_token_mask=niche_m, niche_strength=niche_strength,
+            )
             mb_loss = out.lm_loss
-            if out.diff_loss is not None and diff_weight > 0.0:
-                mb_loss = mb_loss + diff_weight * out.diff_loss
+            if out.diff_loss is not None and eff_diff_w > 0.0:
+                mb_loss = mb_loss + eff_diff_w * out.diff_loss
+            if niche_weight > 0.0 and out.niche_loss is not None:
+                mb_loss = mb_loss + niche_weight * out.niche_loss
             scaled_loss = mb_loss * w
 
         require_finite(float(mb_loss.detach().item()), step)
@@ -569,7 +721,7 @@ def _sft_step(
         if model.num_cells > 1 and out.alive_weights is not None:
             mb_shares = model.alive_shares(out.alive_weights, sub.inputs, pad_id) * w
             share_accum = mb_shares if share_accum is None else (share_accum + mb_shares)
-            if in_nursery:
+            if in_nursery and niche_weight <= 0.0:
                 model.update_alive_bias_balance(out.alive_weights, sub.inputs, pad_id, step_size=0.015 * w)
 
     scaler.unscale_(optimizer)
@@ -579,6 +731,8 @@ def _sft_step(
 
     if model.num_cells > 1 and share_accum is not None:
         engine.metabolize(model, share_accum)
+        if in_nursery and niche_weight > 0.0:
+            model.balance_alive_bias_ema()
     return lm_acc
 
 
@@ -591,7 +745,7 @@ def run_evolve_rl(
     steps: int = 3000,
     grpo_group: int = 6,
     lr: float = 1.2e-4,
-    mother_lr_scale: float = 0.65,
+    mother_lr_scale: float = 0.55,
     shell_lr_scale: float = 0.75,
     memory_lr_scale: float = 0.85,
     growth_lr_scale: float = 6.0,
@@ -607,6 +761,8 @@ def run_evolve_rl(
     verifiable_prob: float = 0.35,
     recall_prob: float = 0.20,
     diff_weight: float = 0.10,
+    niche_weight: float = 0.10,
+    niche_strength: float = 0.65,
     guided_fail_weight: float = 0.05,
     target_cells: int = 4,
     tournament_candidates: int = 4,
@@ -639,7 +795,7 @@ def run_evolve_rl(
         train_records = read_jsonl(sft_train_path)
         if train_records:
             try:
-                train_chat = ChatLoader(train_records, tokenizer, max_len, task_mix=0.06, recall_mix=0.25)
+                train_chat = ChatLoader(train_records, tokenizer, max_len, task_mix=0.08, recall_mix=0.25)
             except ValueError:
                 train_chat = None
 
@@ -664,18 +820,30 @@ def run_evolve_rl(
             except ValueError:
                 val_chat = None
 
-    def make_selection_batch(step: int, with_context: bool = False) -> Batch:
+    def make_selection_batch(step: int, with_context: bool = False, domain: Optional[str] = None, batch_size: int = _SELECTION_BATCH) -> Batch:
         batch_rng = random.Random(EVAL_SEED + step)
+        if domain is not None:
+            if val_chat is not None:
+                return val_chat.next_batch(
+                    batch_size, runtime.device, batch_rng, with_context=with_context, domain=domain
+                )
+            return _synthetic_selection_batch(
+                tokenizer, max_len, batch_size, runtime.device, batch_rng, with_context=with_context, domain=domain
+            )
         if val_chat is not None and (step % 2 == 0):
-            return val_chat.next_batch(_SELECTION_BATCH, runtime.device, batch_rng, with_context=with_context)
+            return val_chat.next_batch(batch_size, runtime.device, batch_rng, with_context=with_context)
         return _synthetic_selection_batch(
-            tokenizer, max_len, _SELECTION_BATCH, runtime.device, batch_rng, with_context=with_context
+            tokenizer, max_len, batch_size, runtime.device, batch_rng, with_context=with_context
         )
 
     fixed_val_batches = [
         make_selection_batch(0, with_context=False),
         make_selection_batch(1, with_context=True),
     ]
+    fixed_niche_batches: Dict[str, Batch] = {
+        dom: make_selection_batch(10 + idx, with_context=(dom == "memory"), domain=dom, batch_size=4)
+        for idx, dom, _ in NICHE_SPECS
+    }
 
     goal = min(max(target_cells, model.num_cells), model.cfg.max_cells)
     births = _rl_mitosis_steps(goal - model.num_cells, steps)
@@ -704,7 +872,8 @@ def run_evolve_rl(
         f"GRPO={eff_verifiable_prob:.0%} (group={group}/mb={grpo_micro_batch}, tok<={rollout_tokens}, "
         f"recall={recall_prob:.0%}, gsm8k={len(tasks):,}) | "
         f"DPO={eff_dpo_prob:.0%} ({len(pairs):,} pairs, bs={dpo_batch_size}/mb={dpo_micro_batch}, beta={dpo_beta})\n"
-        f"  lr={lr:.1e} (growth={growth_lr_scale:.1f}x) | guided_fail={guided_fail_weight} | loops={n_loops}",
+        f"  lr={lr:.1e} (mother={mother_lr_scale:.2f}x, growth={growth_lr_scale:.1f}x) | "
+        f"niche={niche_weight:.2f}@{niche_strength:.0%} | guided_fail={guided_fail_weight} | loops={n_loops}",
         flush=True,
     )
     bar = LiveProgressBar("EVOLVE-RL", total=steps)
@@ -735,6 +904,7 @@ def run_evolve_rl(
             optimizer.set_lr(step_lr)
             in_nursery = step <= 0.50 * steps
             in_apoptosis_window = apoptosis_every > 0 and 0.50 * steps < step <= 0.85 * steps
+            live_niche_w = _niche_weight_at(step, steps, niche_weight)
 
             # Three-pillar routing: anchored SFT prevents chat collapse, while RL budget shifts between GRPO & DPO
             u = rng.random()
@@ -745,6 +915,7 @@ def run_evolve_rl(
                 sft_lm = _sft_step(
                     model, optimizer, scaler, engine, train_chat, sft_batch, pad_id, n_loops,
                     diff_weight, sft_micro_batch, in_nursery, step, runtime,
+                    niche_weight=live_niche_w, niche_strength=niche_strength, end_think_id=tokenizer.END_THINK_ID,
                 )
                 sft_updates += 1
                 sft_lms.append(sft_lm)
@@ -765,10 +936,12 @@ def run_evolve_rl(
                     task_domain = ""
                     task: Optional[VerifiableTask] = None
                     if is_recall:
+                        grpo_niche = domain_to_niche("recall")
                         rollout = _rollout_recall(model, tokenizer, runtime, rng, group, n_loops, rollout_tokens)
                     else:
                         task = tasks.sample(rng)
                         task_domain = tasks.last_domain
+                        grpo_niche = domain_to_niche(task.category)
                         rollout = _rollout_reasoning(model, tokenizer, runtime, task, group, n_loops, rollout_tokens)
 
                     if rollout is not None:
@@ -796,6 +969,8 @@ def run_evolve_rl(
                                 model, reference, optimizer, scaler, engine, ids, prompt_lens, advantage, past_ids,
                                 pad_id, tokenizer.BOS_ID, n_loops, kl_beta, diff_weight, grpo_micro_batch, in_nursery,
                                 runtime,
+                                target_niche_id=grpo_niche, niche_weight=live_niche_w, niche_strength=niche_strength,
+                                end_think_id=tokenizer.END_THINK_ID,
                             )
                             if kl_val is not None:
                                 grpo_updates += 1
@@ -804,6 +979,7 @@ def run_evolve_rl(
                             if _guided_fail_step(
                                 model, reference, optimizer, scaler, engine, tokenizer, prompt, task, n_loops,
                                 kl_beta, diff_weight, guided_fail_weight, in_nursery, runtime,
+                                target_niche_id=grpo_niche, niche_weight=live_niche_w, niche_strength=niche_strength,
                             ):
                                 guided_updates += 1
                 else:
@@ -811,24 +987,37 @@ def run_evolve_rl(
                     batch_dpo_acc = _dpo_step(
                         model, reference, optimizer, scaler, engine, batch, pad_id, n_loops, dpo_beta,
                         diff_weight, dpo_micro_batch, in_nursery, step, runtime,
+                        niche_weight=live_niche_w, niche_strength=niche_strength, end_think_id=tokenizer.END_THINK_ID,
                     )
                     dpo_updates += 1
                     dpo_accs.append(batch_dpo_acc)
                     dpo_acc_ema = 0.90 * dpo_acc_ema + 0.10 * batch_dpo_acc
 
-            # Morphogenesis: GradMax Tournament Mitosis (K=1 -> target_cells)
+            # Morphogenesis: Niche-Seeded GradMax Tournament Mitosis (K=1 -> target_cells)
             while births and step >= births[0]:
                 births.pop(0)
                 clear_decode_graphs(model)
                 if runtime.device.type == "cuda":
                     torch.cuda.empty_cache()
-                report, remap = engine.tournament_mitosis(model, make_selection_batch(step), tournament_candidates)
+                next_cell = model.num_cells
+                if niche_weight > 0.0 and next_cell < len(NICHE_SPECS):
+                    _, niche_domain, niche_label = NICHE_SPECS[next_cell]
+                    sel_batch = make_selection_batch(
+                        step, with_context=(niche_domain == "memory"), domain=niche_domain
+                    )
+                    mitosis_parent: Optional[int] = 0
+                else:
+                    niche_domain, niche_label, mitosis_parent = "general", None, None
+                    sel_batch = make_selection_batch(step)
+                report, remap = engine.tournament_mitosis(
+                    model, sel_batch, tournament_candidates, parent=mitosis_parent, label=niche_label
+                )
                 rebuild_after_mitosis(optimizer, model, remap, lr=step_lr, **optim_args)
                 if runtime.device.type == "cuda":
                     torch.cuda.empty_cache()
                 recorder.save_last(step, num_cells=model.num_cells)
                 recorder.say(
-                    f">>> [MITOSIS {model.num_cells}/{goal}] {report.details} | "
+                    f">>> [MITOSIS {model.num_cells}/{goal} | niche={niche_domain}] {report.details} | "
                     f"fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
                 )
 
@@ -850,6 +1039,7 @@ def run_evolve_rl(
 
             if step == 1 or step == steps or step % max(1, eval_every) == 0:
                 scores = _evaluate_selection(model, fixed_val_batches, runtime, n_loops)
+                niche_routing = _evaluate_niche_routing(model, fixed_niche_batches, pad_id, runtime, n_loops)
                 shares = [round(v, 3) for v in model.cell_alive_ema.tolist()]
                 atp = [round(v, 2) for v in model.cell_atp.tolist()]
                 pass_cum = grpo_passed / max(grpo_rolled, 1)
@@ -876,6 +1066,8 @@ def run_evolve_rl(
                         **scores,
                         "alive_shares": shares,
                         "atp": atp,
+                        "niche_weight": live_niche_w,
+                        "niche_routing": niche_routing,
                         "apoptosis_count": apoptosis_count,
                         "genome_commits": genome_commits,
                         "domain_pass_ema": domain_pass,
@@ -884,11 +1076,20 @@ def run_evolve_rl(
                     }
                 )
                 sft_str = f"sft={sft_updates}({mean(sft_lms[-50:]):.2f}) | " if sft_updates else ""
+                niche_diag = ""
+                if niche_routing:
+                    diag = " ".join(
+                        f"C{idx}:{niche_routing[dom][idx]:.0%}"
+                        for idx, dom, _ in NICHE_SPECS
+                        if idx < model.num_cells and dom in niche_routing
+                    )
+                    if diag:
+                        niche_diag = f" | niche=[{diag}]"
                 recorder.say(
                     f"step {step:5d}/{steps} | K={model.num_cells} | {sft_str}grpo={grpo_updates}(+{guided_updates}g) "
                     f"pass={pass_roll:.1%}[cum {pass_cum:.1%}] (rec={rec_roll:.1%}) kl={mean(kls[-50:]):.3f} | "
                     f"dpo={dpo_updates} acc={dpo_acc:.1%} | val={scores['val_lm']:.4f} "
-                    f"I(X;C)={scores['mi_xc']:.3f} | atp={atp}"
+                    f"I(X;C)={scores['mi_xc']:.3f} | atp={atp}{niche_diag}"
                 )
                 if model.num_cells == goal:
                     # Composite Stage-2 selection score (lower is better): rewards fluency + RL pass + DPO + niche MI

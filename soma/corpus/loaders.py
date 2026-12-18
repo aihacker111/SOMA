@@ -12,7 +12,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .sources import synthetic_conversation
+from .sources import synthetic_chat_sample, synthetic_conversation
 from .tasks import TRAIN_CATEGORIES, VerifiableTask, generate_recall_dialogue, generate_verifiable_task
 from .tokenizer import IGNORE_INDEX, SingleDigitBPETokenizer
 
@@ -50,8 +50,44 @@ _SOURCE_TO_DOMAIN: Dict[str, str] = {
 }
 
 
+# Canonical 4-cell Developmental Niche Morphogenesis layout:
+#   C0 (stem_mother): everyday dialogue, warm conversational `<THINK>` & natural phrasing
+#   C1 (math_c1):     quantitative math, arithmetic, algebra & step-by-step calculation
+#   C2 (logic_c2):    multi-hop logic, science reasoning & commonsense QA
+#   C3 (memory_c3):   cross-window multi-turn context, episodic recall & grounded chain tracing
+NICHE_SPECS: Tuple[Tuple[int, str, str], ...] = (
+    (0, "dialogue", "stem_mother"),
+    (1, "math", "math_c1"),
+    (2, "qa_logic", "logic_c2"),
+    (3, "memory", "memory_c3"),
+)
+DOMAIN_TO_NICHE: Dict[str, int] = {
+    "dialogue": 0,
+    "casual_chat": 0,
+    "math": 1,
+    "elementary": 1,
+    "arithmetic": 1,
+    "word_math": 1,
+    "var_track": 1,
+    "gsm8k": 1,
+    "openmath2_gsm": 1,
+    "svamp": 1,
+    "qa_logic": 2,
+    "logic": 2,
+    "strategyqa": 2,
+    "memory": 3,
+    "recall": 3,
+    "grounded_ctx": 3,
+}
+
+
 def map_source_to_domain(source: str) -> str:
     return _SOURCE_TO_DOMAIN.get(source, source or "general")
+
+
+def domain_to_niche(domain: str) -> int:
+    """Map a dataset domain or verifiable task category to its canonical developmental niche cell index (`0..3`, or `-1`)."""
+    return DOMAIN_TO_NICHE.get(domain, -1)
 
 
 class HomeostaticDomainBalancer:
@@ -316,7 +352,7 @@ class ChatLoader:
         self._domain_samplers: Dict[str, EpochSampler[Encoded]] = {
             d: EpochSampler(items) for d, items in by_domain.items()
         }
-        self.balancer = HomeostaticDomainBalancer({d: len(s) for d, s in self._domain_samplers.items()}, alpha=0.30)
+        self.balancer = HomeostaticDomainBalancer({d: len(s) for d, s in self._domain_samplers.items()}, alpha=0.45)
 
     def __len__(self) -> int:
         return len(self.single)
@@ -325,11 +361,19 @@ class ChatLoader:
     def domain_weights(self) -> Dict[str, float]:
         return {d: round(p, 3) for d, p in self.balancer.probs.items()}
 
-    def _window_sample(self, rng: random.Random) -> Tuple[str, Encoded]:
+    def _window_sample(self, rng: random.Random, domain: Optional[str] = None) -> Tuple[str, Encoded]:
+        if domain is not None:
+            if domain in self._domain_samplers:
+                return domain, self._domain_samplers[domain].draw(rng)
+            for _ in range(12):
+                sample = synthetic_chat_sample(rng, self.tokenizer, self.max_seq_len, domain=domain)
+                if sample is not None:
+                    return sample
+            return domain, self.single.draw(rng)
         if rng.random() < self.task_mix:
-            task = synthetic_conversation(rng, self.tokenizer, self.max_seq_len)
-            if task is not None:
-                return "synthetic", task
+            sample = synthetic_chat_sample(rng, self.tokenizer, self.max_seq_len)
+            if sample is not None:
+                return sample
         dom = self.balancer.sample_domain(rng)
         return dom, self._domain_samplers[dom].draw(rng)
 
@@ -359,22 +403,30 @@ class ChatLoader:
         if len(self.multi) and rng.random() >= self.recall_mix:
             sample = self._split_conversation(rng)
             if sample is not None:
-                return "dialogue", sample[0], sample[1]
+                return "memory", sample[0], sample[1]
         past, win = self._recall_sample(rng)
-        return "recall", past, win
+        return "memory", past, win
 
     def _pad_width(self, longest: int) -> int:
         """Round up to a few fixed widths, which keeps the CUDA allocator from fragmenting."""
         return next((b for b in self._BUCKETS if longest <= b <= self.max_seq_len), self.max_seq_len)
 
-    def next_batch(self, batch_size: int, device: torch.device, rng: random.Random, with_context: bool = False) -> Batch:
+    def next_batch(
+        self,
+        batch_size: int,
+        device: torch.device,
+        rng: random.Random,
+        with_context: bool = False,
+        domain: Optional[str] = None,
+    ) -> Batch:
         context = None
-        if with_context:
+        use_memory = with_context or domain in ("memory", "recall")
+        if use_memory:
             domains, pasts, samples = zip(*(self._memory_sample(rng) for _ in range(batch_size)))
             width = self._pad_width(max(map(len, pasts)))
             context = pad_rows(pasts, self.tokenizer.PAD_ID, device, width)
         else:
-            domains, samples = zip(*(self._window_sample(rng) for _ in range(batch_size)))
+            domains, samples = zip(*(self._window_sample(rng, domain=domain) for _ in range(batch_size)))
         width = self._pad_width(max(len(x) for x, _ in samples))
         return Batch(
             pad_rows([x for x, _ in samples], self.tokenizer.PAD_ID, device, width),
