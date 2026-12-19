@@ -3,15 +3,17 @@
 The memory and the cortex work on continuous streams `(B, T, D)`. To add vision or voice, implement
 `BaseModalityAdapter` and pass it to `SOMAOrganism`; nothing inside the core has to change.
 
-In Columnar SOMA v6 (`d_model=512`, `thalamus_dim=192..224`), `LanguageAdapter` acts as the biological
-Thalamus: compact sensory embedding radiated upward across all cortical columns (`thalamus_up`) and
-converged back from the cortex (`thalamus_down`) before weight-tied readout.
+In Columnar SOMA v8.2 (`d_model=512`, `thalamus_dim=256`), `LanguageAdapter` acts as the biological
+Thalamus: compact sensory embedding radiated upward across all cortical columns (`thalamus_up`),
+converged back from the cortex (`thalamus_down`), and optionally calibrated by a learned per-token
+inverse-temperature head (`temp_head`, 257 params) so logit sharpness is learned end-to-end.
 """
 
 from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -31,10 +33,15 @@ class BaseModalityAdapter(nn.Module, ABC):
 
 
 class LanguageAdapter(BaseModalityAdapter):
-    """Weight-tied token embedding with optional Thalamus projection (`thalamus_dim -> d_model -> thalamus_dim`)."""
+    """Weight-tied token embedding with Thalamus projection and optional learned per-token temperature."""
 
     def __init__(
-        self, vocab_size: int = 3072, d_model: int = 512, pad_id: int = 0, thalamus_dim: int = 0
+        self,
+        vocab_size: int = 3072,
+        d_model: int = 512,
+        pad_id: int = 0,
+        thalamus_dim: int = 0,
+        use_temp_head: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -56,11 +63,24 @@ class LanguageAdapter(BaseModalityAdapter):
 
         self.final_norm = RMSNorm(self.emb_dim)
 
+        if use_temp_head:
+            # Zero-init => beta_t = exp(1.2 * tanh(0)) = 1.0000 exact identity at birth!
+            self.temp_head: Optional[nn.Linear] = nn.Linear(self.emb_dim, 1)
+            nn.init.zeros_(self.temp_head.weight)
+            nn.init.zeros_(self.temp_head.bias)
+        else:
+            self.temp_head = None
+
     def encode(self, raw_input: torch.Tensor) -> torch.Tensor:
         x = self.tok_emb(raw_input)
         return x if self.thalamus_up is None else self.thalamus_up(x)
 
     def decode(self, hidden: torch.Tensor) -> torch.Tensor:
-        h = hidden if self.thalamus_down is None else self.thalamus_down(hidden)
-        h = self.final_norm(h)
-        return F.linear(h, self.tok_emb.weight.to(h.dtype))
+        h_raw = hidden if self.thalamus_down is None else self.thalamus_down(hidden)
+        h = self.final_norm(h_raw)
+        logits = F.linear(h, self.tok_emb.weight.to(h.dtype))
+        if self.temp_head is not None:
+            # Learned bounded inverse temperature beta_t in [exp(-1.2), exp(+1.2)] ~= [0.30, 3.32]
+            beta = torch.exp(1.2 * torch.tanh(self.temp_head(h_raw).float())).to(logits.dtype)
+            logits = logits * beta
+        return logits

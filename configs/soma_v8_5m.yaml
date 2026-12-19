@@ -1,13 +1,14 @@
-# SOMA v8.1: Stochastic Equilibrium Reasoner + Temporal Asymmetric Latent DAM (STRICT total <= 5,000,000 at K=6!).
-#   Organ 1 (Sensory Reflex)   : Thalamus (256 <-> 512) + O(d) Conv-DeltaNet + DeepSeek Engram (4 x 3329 x 32d)
-#                                + Temporal Asymmetric Zero-Bleed Sparsemax Episodic DAM (Post-Cortex Latent Write,
-#                                  Decoupled Episode-RoPE, Multi-head Recency Bias, Causal v_{m-1}<->v_m<->v_{m+1} Chain)
-#   Organ 2 (Stochastic Cortex): 4L H-LPT Shared-KV FoX + Monarch SwiGLU (1536) + Kafraj 2026 Distributed Exponential DAM
-#                                (N_h=256, Local Symmetric Centered EqProp) + Langevin Stationary Distribution pi(z|x)
-#                                + Denoising Score Matching (DSM) + InfiLoop Online Attention Residuals + FPRM Scaling
-#   Organ 3 (Global Workspace) : Tight 4-slot RMC-gated persistent Global Workspace (64d) + Strict-Dormancy RIM
-#                                (top-2 active + null-slot abstention) + Fritzke GNG error-driven Mitosis & Apoptosis
-#   Organ 4 (Motor Coda & RL)  : Untied Coda + Deep Supervision / 1-Step Equilibrium + Stage 3 Forward-Only SGES RL
+# SOMA v8.2 PA2: Self-Calibrated Stochastic Equilibrium Reasoner + 12 Orbiting Cortical Plasmids + HGT (STRICT <= 5M).
+#   Parameter budget (verified by SOMAOrganism.projected_capped_parameters_at):
+#     K=1 (Stage 1): 4,911,465 | K=4 (Stage 2): 4,962,747 | K=6 (Stage 3): 4,996,935  (3,065 under 5,000,000)
+#   Organ 1 (Sensory Reflex)   : Thalamus (256 <-> 512) + O(d) Conv-DeltaNet + DeepSeek Engram (4 x 3137 x 32d)
+#                                + Temporal Asymmetric Zero-Bleed Sparsemax Episodic DAM (Post-Cortex Latent Write)
+#   Organ 2 (Stochastic Cortex): 4L H-LPT Shared-KV FoX + Monarch SwiGLU (1536) + Kafraj Distributed Exponential DAM
+#                                + Langevin pi(z|x) + DSM + Local Symmetric EqProp + InfiLoop + FPRM
+#   Organ 3 (Global Workspace) : 4-slot Global Workspace (64d) + Strict-Dormancy RIM (top-2, cell_rank=8)
+#                                + 2 Orbiting Cortical Plasmids / cell (rank-4 LoRA into L1, L2-DAM, L3 every loop)
+#                                + GNG Mitosis/Apoptosis + Horizontal Gene Transfer of plasmids along GNG edges
+#   Organ 4 (Motor Coda & RL)  : Untied Coda + v8.2 Self-Calibration (temp/meta/value heads) + SGES / GRPO RL
 model:
   vocab_size: 3072
   d_model: 512
@@ -22,7 +23,7 @@ model:
 
   # Organ 1A: DeepSeek Engram Static Conditional Memory (counted inside 5M hard cap)
   use_engram: true
-  engram_table_size: 3329
+  engram_table_size: 3137            # prime; -192 buckets vs v8.1 to fit K=6 + 12 plasmids + self-cal
   engram_heads: 4
   engram_dim_per_head: 32
   engram_dropout: 0.15
@@ -62,10 +63,18 @@ model:
   ws_slots: 4
   ws_dim: 64
   rim_top_k: 2
-  cell_rank: 12
+  cell_rank: 8
   max_cells: 6
   init_cells: 1
   gng_max_age: 50
+  plasmids_per_cell: 2                # PA2: 2 orbiting plasmids per RIM cell (12 at K=6)
+  plasmid_rank: 4                     # rank-4 cortical LoRA per plasmid (4,161 params each incl. orbit key + bias)
+  plasmid_div_weight: 0.02            # gentle intra-cell orbit-key repulsion
+
+  # SOMA v8.2 learned self-calibration (temp_head + meta_head + value_head = 2,838 params)
+  use_self_calibration: true
+  meta_loss_weight: 0.15
+  value_loss_weight: 0.10
 
   # Recurrence, Stochastic Stationary Distribution pi(z|x), Score Matching (DSM), Local Symmetric EqProp & Halting
   max_seq_len: 1024
@@ -102,7 +111,7 @@ model:
 
 # Stage 1: K=1 Stem Embryo Pretraining (unified core crosses Capability Threshold before any mitosis)
 pretrain:
-  epochs: 2.0
+  epochs: 1.0                         # 2B UNIQUE tokens / (16 x 8 x 1024) = ~15,250 steps
   batch_size: 16
   grad_accum: 8
   seq_len: 1024
@@ -140,6 +149,10 @@ evolve:
   es_pop: 6
   es_sigma: 0.04
   apoptosis_every: 800
+  hgt_every: 400                      # PA2 plasmid Horizontal Gene Transfer (Taylor loss-reduction ATP)
+  hgt_candidates: 2
+  hgt_mutation: 0.02
+  hgt_anti_clone: 0.80
   replay_every: 5
   eval_every: 400
   save_every: 400
@@ -160,6 +173,10 @@ evolve_rl:
   target_cells: 6
   tournament_candidates: 4
   apoptosis_every: 200
+  hgt_every: 100                      # PA2 RL-HGT (SGES: exact knock-out ATP; GRPO: Counterfactual RL ATP)
+  hgt_candidates: 2
+  hgt_mutation: 0.02
+  hgt_anti_clone: 0.80
   loops: 4
   rollout_tokens: 192
   eval_every: 50

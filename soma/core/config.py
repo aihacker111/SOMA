@@ -1,4 +1,4 @@
-"""Model configuration and forward-pass result types (SOMA v8.1: Stochastic Equilibrium Reasoner + Temporal Latent DAM)."""
+"""Model configuration and forward-pass result types (SOMA v8.2 PA2: Orbiting Cortical Plasmids + Self-Calibration)."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ class SOMAConfig:
 
     # 2. Engram Static Conditional Memory (DeepSeek-AI, Jul 2026) — O(1) multi-head hashed 2/3-gram lookup
     use_engram: bool = True
-    engram_table_size: int = 3329     # prime bucket count per hash head (v8.1 K=6 strictly <= 5,000,000)
+    engram_table_size: int = 3137     # prime bucket count per hash head (PA2 K=6 + 12 plasmids + self-cal <= 5,000,000)
     engram_heads: int = 4             # half 2-gram heads, half 3-gram heads
     engram_dim_per_head: int = 32     # total engram_dim = engram_heads * engram_dim_per_head
     engram_dropout: float = 0.15      # training-time branch dropout so recurrent core never gets lazy
@@ -46,7 +46,7 @@ class SOMAConfig:
     mem_max_halflife: float = 1024.0
     ep_chunk_size: int = 16
     ep_capacity: int = 256
-    ep_mode: str = "sparsemax"        # "sparsemax" (v8.1 zero-bleed + null-slot) | "lsr2" (Epanechnikov ablation)
+    ep_mode: str = "sparsemax"        # "sparsemax" (zero-bleed + null-slot) | "lsr2" (Epanechnikov ablation)
     ep_temporal: bool = True          # Decoupled Episode-RoPE + Multi-head Recency Bias + Asymmetric Chaining
     ep_heads: int = 4                 # Multi-scale temporal episodic heads (permanent -> recency overwrite)
     ep_write_source: str = "post_cortex"  # "post_cortex" (fixed-point latent DAM write) | "sensory" (raw ablation)
@@ -69,15 +69,18 @@ class SOMAConfig:
     use_infiloop: bool = True         # InfiLoop: O(1)-memory online attention residual across loops (513 params!)
     fprm_res_scale: float = 0.70      # FPRM pre-norm residual scaling for deep test-time loop stability
 
-    # 5. Endogenous Modularity: Strict-Dormancy RIM + Tight Shared Global Workspace (4-6 slots) + GNG Mitosis
+    # 5. Endogenous Modularity: Strict-Dormancy RIM + Global Workspace + Orbiting Cortical Plasmids + GNG/HGT
     use_workspace: bool = True
     ws_slots: int = 4                 # Goyal et al. ICLR 2022: tight 4..6 slot bottleneck drives emergent specialization
     ws_dim: int = 64
     rim_top_k: int = 2                # Strict dormancy: only Top-k_A cells execute per token; others get exact 0.0
-    cell_rank: int = 12               # Per-cell low-rank RIM specialist adapter (cell_down/cell_up/ws_proj)
+    cell_rank: int = 8                # Per-cell RIM workspace adapter rank (PA2: 8 + 2x rank-4 cortical plasmids!)
     max_cells: int = 6
     init_cells: int = 1
     gng_max_age: int = 50             # GNG CHL edge aging threshold for natural apoptosis
+    plasmids_per_cell: int = 0        # 0 = off; 2 = two orbiting mobile plasmids per RIM cell inside core_layers
+    plasmid_rank: int = 4             # Low-rank cortical LoRA per orbiting plasmid
+    plasmid_div_weight: float = 0.02  # Gentle intra-cell orbit-key repulsion so M plasmids specialize cleanly
 
     # 6. Stochastic Equilibrium Recurrence (Stationary Distribution), Score Matching, Local EqProp & Halting
     max_seq_len: int = 1024
@@ -92,7 +95,7 @@ class SOMAConfig:
     langevin_rank: int = 8            # Bottleneck rank for learned per-token diffusion scale sigma_theta(z)
     langevin_max_sigma: float = 0.08  # Upper bound on Langevin diffusion scale per loop
     langevin_eval_temp: float = 0.0   # 0.0 = deterministic MAP on breadth=1; breadth>1 samples from pi(z|x)
-    stochastic_kl_weight: float = 0.01  # Variance regularizer (sigma -> 0 when confident, >0 when multimodal)
+    stochastic_kl_weight: float = 0.01  # Heteroscedastic entropy-matching regularizer (v8.2) / variance KL (v8.1)
     dsm_weight: float = 0.05          # Denoising Score Matching on settled latent z* (1-step local attractor sculpting)
     dsm_noise_std: float = 0.15       # Perturbation scale for Denoising Score Matching
     eqprop_weight: float = 0.05       # Local Symmetric Centered EqProp (+beta/-beta) on Distributed Exponential DAM
@@ -106,6 +109,11 @@ class SOMAConfig:
     entropy_exit_tol: float = 0.0     # GNCA escalation score tau = H/log|V| + beta * ||dh|| exit tolerance
     halt_residual_beta: float = 0.50  # beta weight in GNCA escalation score tau
     grad_checkpoint: bool = True
+
+    # 7. SOMA v8.2 Learned Self-Calibration Heads (replaces external hardcoded temp/breadth/verifier heuristics!)
+    use_self_calibration: bool = False  # True enables temp_head (257) + meta_head (2,068) + value_head (513) = 2,838 params
+    meta_loss_weight: float = 0.15      # BCE(think_gate) + CE(breadth_tier) at <ASST> boundary
+    value_loss_weight: float = 0.10     # Self-supervised exp(-ce) in Stage 2; outcome/DPO verifier in Stage 3
 
     # Auxiliary loop loss weights
     ouro_weight: float = 0.0
@@ -171,16 +179,22 @@ class SOMAOutput:
     mid_lm_loss: Optional[torch.Tensor] = None                 # CE at mid depth (evaluation only)
     eq_loss: Optional[torch.Tensor] = None
     diff_loss: Optional[torch.Tensor] = None                   # endogenous RIM load-balance + MI + key repulsion
+    plasmid_div_loss: Optional[torch.Tensor] = None            # intra-cell orbiting plasmid diversity loss
     dam_sparsity_loss: Optional[torch.Tensor] = None           # Distributed DAM sparsity regularizer
     dsm_loss: Optional[torch.Tensor] = None                    # Denoising Score Matching loss on settled latent z*
     eqprop_loss: Optional[torch.Tensor] = None                 # Local Symmetric EqProp (+beta/-beta) energy loss on DAM
-    stochastic_kl_loss: Optional[torch.Tensor] = None          # Langevin stationary variance regularizer
+    stochastic_kl_loss: Optional[torch.Tensor] = None          # Heteroscedastic Langevin calibration / KL loss
+    meta_loss: Optional[torch.Tensor] = None                   # Learned think-gate & compute-tier calibration loss
+    value_loss: Optional[torch.Tensor] = None                  # Learned internal self-verifier value loss
     exit_ent_loss: Optional[torch.Tensor] = None
-    per_token_ce: Optional[torch.Tensor] = None                # (B, T) detached CE for GNG local error updates
+    per_token_ce: Optional[torch.Tensor] = None                # (B, T) detached CE for GNG & Plasmid ATP updates
     fp_residual_per_sample: Optional[torch.Tensor] = None      # (B,)
     atp_cost_per_sample: Optional[torch.Tensor] = None         # (B,) normalized metabolic loop effort
     alive_weights: Optional[torch.Tensor] = None               # (B, K, T) strict-dormancy RIM routing weights
+    plasmid_weights: Optional[torch.Tensor] = None             # (B, K, M, T) orbiting plasmid routing weights
     null_weight: Optional[torch.Tensor] = None                 # (B, T) RIM abstention weight
+    meta_logits: Optional[torch.Tensor] = None                 # (B, T, 4): [think_logit, b1_logit, b2_logit, b4_logit]
+    value_pred: Optional[torch.Tensor] = None                  # (B, T) internal quality/correctness score
     streams_out: Optional[torch.Tensor] = None                 # (B, 1, T, D) latent z for replay / FPF
     latent_out: Optional[torch.Tensor] = None                  # (B, T, D) detached settled post-cortex latent
     cache: Optional[SOMACache] = None                          # exact incremental cache (when use_cache=True)

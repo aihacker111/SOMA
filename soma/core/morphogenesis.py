@@ -1,4 +1,4 @@
-"""SOMA v8 Structural Growth: GNG Error-Driven Mitosis (K -> K+1) and Age/ATP-Based Apoptosis/Rebirth.
+"""SOMA v8.2 PA2 Structural Growth: GNG Mitosis, Apoptosis/Rebirth & Horizontal Gene Transfer of Orbiting Plasmids.
 
 Implements Fritzke (NIPS 1994) Growing Neural Gas node insertion + CHL topology rewiring on top of
 Strict-Dormancy RIM specialist cells:
@@ -9,6 +9,14 @@ Strict-Dormancy RIM specialist cells:
     routing (`K + 1 > rim_top_k`), preserves parent bias and initializes child bias at the population mean so
     newborn specialists remain competitive for Top-k_A entry instead of starving at exact 0.0 weight.
   - Redistributes local GNG error `error[q] *= 0.5`, `error[r] = error[q]` and rewires edges `(q,r)` and `(r,f)`.
+
+PA2 Orbiting Cortical Plasmids (`plasmids_per_cell = M > 0`):
+  - Mitosis clones the parent's M plasmids into the child (keys, biases, rank-r LoRA `down/up`, ATP, usage).
+    Plasmid routing inside a cell depends only on that cell's plasmid keys, so an exact clone
+    (`mutation_std = 0`) keeps `sum_c alive_c * sum_p pi_cp * Delta_cp` bit-for-bit invariant.
+  - Rebirth gives the reborn cell zero-output plasmids (`plasmid_up = 0`) seeded from the donor's plasmids.
+  - `transfer_plasmid` implements Horizontal Gene Transfer: copies plasmid `(c_src, p_src)` with a light
+    relative mutation into slot `(c_dst, p_dst)` and returns the overwritten genes for tournament rollback.
 """
 
 from __future__ import annotations
@@ -28,6 +36,9 @@ ParamRemap = List[Tuple[nn.Parameter, nn.Parameter]]
 
 GENOME_TENSORS = ("cell_key", "cell_bias", "epigenetic_genes")
 DAUGHTER_TENSORS = ("cell_down", "cell_up", "cell_ws_proj")
+# Per-cell plasmid tensors, all indexed `[cell, plasmid, ...]`
+PLASMID_TENSORS = ("plasmid_key", "plasmid_bias", "plasmid_down", "plasmid_up")
+PLASMID_BUFFERS = ("plasmid_atp", "plasmid_usage_ema")
 
 
 @dataclass
@@ -38,21 +49,83 @@ class CellGenes:
     cell_down: torch.Tensor
     cell_up: torch.Tensor
     cell_ws_proj: torch.Tensor
+    # Orbiting plasmids of this cell (`None` when `plasmids_per_cell == 0`)
+    plasmid_key: Optional[torch.Tensor] = None       # (M, ws_dim)
+    plasmid_bias: Optional[torch.Tensor] = None      # (M,)
+    plasmid_down: Optional[torch.Tensor] = None      # (M, r_p, d)
+    plasmid_up: Optional[torch.Tensor] = None        # (M, d, r_p)
+
+
+@dataclass
+class PlasmidGenes:
+    """One orbiting plasmid `(cell, p)`: what Horizontal Gene Transfer moves and what a rollback restores."""
+
+    key: torch.Tensor
+    bias: torch.Tensor
+    down: torch.Tensor
+    up: torch.Tensor
+    atp: torch.Tensor
+    usage: torch.Tensor
+
+
+def has_plasmids(model: SOMAOrganism) -> bool:
+    return model.plasmids_per_cell > 0 and model.plasmid_down is not None
 
 
 @torch.no_grad()
 def read_cell(model: SOMAOrganism, cell: int) -> CellGenes:
-    return CellGenes(**{f.name: getattr(model, f.name)[cell].detach().clone() for f in fields(CellGenes)})
+    values = {}
+    for f in fields(CellGenes):
+        t = getattr(model, f.name, None)
+        values[f.name] = None if t is None else t[cell].detach().clone()
+    return CellGenes(**values)
 
 
 @torch.no_grad()
 def write_cell(model: SOMAOrganism, cell: int, genes: CellGenes) -> None:
     for f in fields(CellGenes):
-        getattr(model, f.name)[cell] = getattr(genes, f.name)
+        value = getattr(genes, f.name)
+        target = getattr(model, f.name, None)
+        if value is None or target is None:
+            continue
+        target[cell] = value
+
+
+@torch.no_grad()
+def read_plasmid(model: SOMAOrganism, cell: int, plasmid: int) -> PlasmidGenes:
+    assert has_plasmids(model)
+    return PlasmidGenes(
+        key=model.plasmid_key[cell, plasmid].detach().clone(),
+        bias=model.plasmid_bias[cell, plasmid].detach().clone(),
+        down=model.plasmid_down[cell, plasmid].detach().clone(),
+        up=model.plasmid_up[cell, plasmid].detach().clone(),
+        atp=model.plasmid_atp[cell, plasmid].detach().clone(),
+        usage=model.plasmid_usage_ema[cell, plasmid].detach().clone(),
+    )
+
+
+@torch.no_grad()
+def write_plasmid(model: SOMAOrganism, cell: int, plasmid: int, genes: PlasmidGenes) -> None:
+    assert has_plasmids(model)
+    model.plasmid_key[cell, plasmid] = genes.key
+    model.plasmid_bias[cell, plasmid] = genes.bias
+    model.plasmid_down[cell, plasmid] = genes.down
+    model.plasmid_up[cell, plasmid] = genes.up
+    model.plasmid_atp[cell, plasmid] = genes.atp
+    model.plasmid_usage_ema[cell, plasmid] = genes.usage
 
 
 def _noise(gen: torch.Generator, like: torch.Tensor, std: float) -> torch.Tensor:
     return torch.randn(like.shape, generator=gen).to(like) * std
+
+
+def _relative_mutation(gen: torch.Generator, value: torch.Tensor, std: float, floor: float = 0.0) -> torch.Tensor:
+    """`x + std * rms(x) * eps`: scale-aware point mutation (an all-zero tensor stays zero unless `floor > 0`)."""
+    rms = float(value.detach().float().pow(2).mean().sqrt().item())
+    scale = max(rms, floor)
+    if std <= 0.0 or scale <= 0.0:
+        return value.clone()
+    return value + _noise(gen, value, std * scale)
 
 
 def _orthogonal_candidate_key(existing: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
@@ -68,6 +141,31 @@ def _orthogonal_candidate_key(existing: torch.Tensor, gen: torch.Generator) -> t
 
 
 @torch.no_grad()
+def _child_plasmids(
+    model: SOMAOrganism,
+    parent: int,
+    mutation_std: float,
+    gen: torch.Generator,
+    zero_output: bool,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Clone the parent's orbiting plasmids into a newborn (or reborn) cell."""
+    if not has_plasmids(model):
+        return None, None, None, None
+    p_key = model.plasmid_key[parent].detach().clone()
+    p_bias = model.plasmid_bias[parent].detach().clone()
+    p_down = model.plasmid_down[parent].detach().clone()
+    p_up = torch.zeros_like(model.plasmid_up[parent]) if zero_output else model.plasmid_up[parent].detach().clone()
+    if mutation_std > 0.0:
+        # Orbit keys are routed through `unit_rms`, so a small absolute jitter is a small angular mutation
+        p_key = p_key + _noise(gen, p_key, mutation_std)
+        # Symmetry breaking only where a plasmid is still silent (`up == 0` keeps the newborn output exact)
+        silent = p_up.flatten(1).abs().amax(dim=1) == 0.0
+        if bool(silent.any()):
+            p_down[silent] = p_down[silent] + _noise(gen, p_down[silent], mutation_std)
+    return p_key, p_bias, p_down, p_up
+
+
+@torch.no_grad()
 def make_child(
     model: SOMAOrganism,
     parent: int,
@@ -77,7 +175,7 @@ def make_child(
     existing_keys: Optional[torch.Tensor] = None,
     zero_output: bool = False,
 ) -> CellGenes:
-    """Construct newborn cell genes preserving smooth transition at birth."""
+    """Construct newborn cell genes (with cloned orbiting plasmids) preserving smooth transition at birth."""
     gen = torch.Generator().manual_seed(seed)
     key = model.cell_key[parent].detach().clone()
     bias = model.cell_bias[parent].detach().clone()
@@ -99,6 +197,7 @@ def make_child(
         if float(up.abs().max().item()) == 0.0:
             down = down + _noise(gen, down, mutation_std)
 
+    p_key, p_bias, p_down, p_up = _child_plasmids(model, parent, mutation_std, gen, zero_output)
     return CellGenes(
         cell_key=key,
         cell_bias=bias,
@@ -106,6 +205,10 @@ def make_child(
         cell_down=down,
         cell_up=up,
         cell_ws_proj=ws_proj,
+        plasmid_key=p_key,
+        plasmid_bias=p_bias,
+        plasmid_down=p_down,
+        plasmid_up=p_up,
     )
 
 
@@ -117,7 +220,11 @@ def bud_cell(
     mutation_std: float = 0.02,
     seed: Optional[int] = None,
 ) -> Tuple[int, ParamRemap]:
-    """Perform GNG Error-Driven Mitosis (`K -> K + 1`). Returns `(new_cell_index, optimizer_param_remap)`."""
+    """Perform GNG Error-Driven Mitosis (`K -> K + 1`). Returns `(new_cell_index, optimizer_param_remap)`.
+
+    With orbiting plasmids, the child inherits the parent's M plasmids; the remap covers every grown tensor
+    (`cell_*` and `plasmid_*`), so `rebuild_after_mitosis` keeps all existing moments and starts the newborn at zero.
+    """
     k = model.num_cells
     if k >= model.cfg.max_cells:
         raise RuntimeError(f"The organism already has max_cells={model.cfg.max_cells} cells.")
@@ -138,8 +245,11 @@ def bud_cell(
 
     remap: ParamRemap = []
     for f in fields(CellGenes):
-        old = getattr(model, f.name)
-        new = nn.Parameter(torch.cat([old.detach(), getattr(child, f.name).unsqueeze(0)], dim=0))
+        value = getattr(child, f.name)
+        old = getattr(model, f.name, None)
+        if value is None or old is None:
+            continue
+        new = nn.Parameter(torch.cat([old.detach(), value.unsqueeze(0)], dim=0))
         setattr(model, f.name, new)
         remap.append((old, new))
 
@@ -174,6 +284,13 @@ def bud_cell(
     ema[q] *= 0.5
     model.cell_alive_ema = torch.cat([ema, ema[q : q + 1]])
     model.cell_atp = torch.cat([model.cell_atp, model.cell_atp.new_ones(1)])
+
+    if has_plasmids(model):
+        # Child plasmids inherit the parent's reputation (same weights at birth) and half of its usage
+        p_use = model.plasmid_usage_ema.clone()
+        p_use[q] *= 0.5
+        model.plasmid_usage_ema = torch.cat([p_use, p_use[q : q + 1]], dim=0)
+        model.plasmid_atp = torch.cat([model.plasmid_atp, model.plasmid_atp[q : q + 1].clone()], dim=0)
     return k, remap
 
 
@@ -181,7 +298,10 @@ def bud_cell(
 def rebirth_cell(
     model: SOMAOrganism, victim: int, donor: int = 0, mutation_std: float = 0.04, seed: Optional[int] = None
 ) -> None:
-    """Apoptosis + RSOM-style local rewiring rebirth of a starved or topologically isolated daughter cell."""
+    """Apoptosis + RSOM-style local rewiring rebirth of a starved or topologically isolated daughter cell.
+
+    The reborn cell's plasmids are seeded from the donor's plasmids with `plasmid_up = 0` (zero disruption).
+    """
     if not 1 <= victim < model.num_cells:
         raise ValueError(f"Only daughters 1..{model.num_cells - 1} can be reborn, got {victim}.")
     if donor == victim:
@@ -193,6 +313,8 @@ def rebirth_cell(
     )
     child.cell_key = _orthogonal_candidate_key(existing, torch.Generator().manual_seed(rseed))
     child.cell_bias = model.cell_bias.detach().mean() - 0.05
+    if child.plasmid_bias is not None:
+        child.plasmid_bias = torch.zeros_like(child.plasmid_bias)
     write_cell(model, victim, child)
 
     model.gng_edges[victim, :] = False
@@ -203,3 +325,60 @@ def rebirth_cell(
     model.gng_error[victim] = 0.5 * model.gng_error[donor]
     model.cell_atp[victim] = 1.0
     model.cell_alive_ema[victim] = 1.0 / model.num_cells
+    if has_plasmids(model):
+        model.plasmid_atp[victim] = 1.0
+        model.plasmid_usage_ema[victim] = model.plasmid_usage_ema.mean()
+
+
+@torch.no_grad()
+def transfer_plasmid(
+    model: SOMAOrganism,
+    src_cell: int,
+    src_plasmid: int,
+    dst_cell: int,
+    dst_plasmid: int,
+    mutation_std: float = 0.02,
+    seed: int = 0,
+) -> PlasmidGenes:
+    """Horizontal Gene Transfer: copy plasmid `(src_cell, src_plasmid)` into slot `(dst_cell, dst_plasmid)`.
+
+    - Key, LoRA `down` and `up` are copied with a relative point mutation (`x + std * rms(x) * eps`).
+    - The incoming plasmid's routing bias is set to the destination cell's mean plasmid bias, so it competes
+      fairly with the resident plasmid instead of importing the donor cell's local offset.
+    - ATP / usage are set to the population mean (a grace period: the newcomer is not re-selected as the
+      weakest before it had time to adapt).
+    Returns the overwritten genes so a tournament can roll the transfer back.
+    """
+    if not has_plasmids(model):
+        raise RuntimeError("transfer_plasmid needs plasmids_per_cell > 0.")
+    if src_cell == dst_cell:
+        raise ValueError("Horizontal gene transfer needs two different cells.")
+    m = model.plasmids_per_cell
+    if not (0 <= src_plasmid < m and 0 <= dst_plasmid < m):
+        raise ValueError(f"plasmid index out of range (M={m}).")
+
+    backup = read_plasmid(model, dst_cell, dst_plasmid)
+    gen = torch.Generator().manual_seed(int(seed))
+    src = read_plasmid(model, src_cell, src_plasmid)
+    d = model.d_model
+    new_key = _relative_mutation(gen, src.key, mutation_std)
+    new_down = _relative_mutation(gen, src.down, mutation_std, floor=1.0 / math.sqrt(d))
+    new_up = _relative_mutation(gen, src.up, mutation_std)
+    others = [p for p in range(m) if p != dst_plasmid]
+    new_bias = (
+        model.plasmid_bias[dst_cell, others].detach().mean()
+        if others
+        else model.plasmid_bias[dst_cell, dst_plasmid].detach().clone()
+    )
+    write_plasmid(
+        model, dst_cell, dst_plasmid,
+        PlasmidGenes(
+            key=new_key,
+            bias=new_bias.to(backup.bias),
+            down=new_down,
+            up=new_up,
+            atp=model.plasmid_atp.detach().mean().to(backup.atp),
+            usage=model.plasmid_usage_ema.detach().mean().to(backup.usage),
+        ),
+    )
+    return backup

@@ -1,14 +1,15 @@
-"""SOMA v8.1 Organism: Stochastic Equilibrium Reasoner + Temporal Asymmetric Latent DAM (<= 5M params).
+"""SOMA v8.2 PA2 Organism: Self-Calibrated Stochastic Equilibrium Reasoner + Orbiting Cortical Plasmids (<= 5M).
 
 Four non-overlapping biological/mathematical organs in one strictly causal single-stream pipeline:
-  1. Sensory Reflex (Prelude):  Thalamus LanguageAdapter + O(d) Conv-DeltaNet + O(1) Engram Conditional Memory
-                                + Low-VRAM Temporal Asymmetric Zero-Bleed Sparsemax Episodic DAM.
+  1. Sensory Reflex (Prelude):  Thalamus LanguageAdapter (+ learned per-token temp_head) + O(d) Conv-DeltaNet
+                                + O(1) Engram Conditional Memory + Temporal Asymmetric Zero-Bleed Sparsemax DAM.
   2. Stochastic Cortex:         4-Layer Monarch H-LPT Shared-KV FoX + Kafraj 2026 Distributed Exponential DAM
-                                + Langevin Stationary Distribution pi(z|x) + DSM + Local EqProp + InfiLoop + FPRM.
+                                + Orbiting Cortical Plasmids (Per-Layer LoRA micro-experts routed via RIM cells)
+                                + Heteroscedastic Langevin pi(z|x) + DSM + Local EqProp + InfiLoop + FPRM.
   3. Conscious Workspace (RIM): Tight 4-slot persistent Shared Global Workspace + Strict-Dormancy Top-k_A RIM
-                                specialists + Fritzke (1994) GNG error-driven mitosis & edge-aging apoptosis.
-  4. Motor Readout (Coda):      Untied MotorBlock + weight-tied LM head with Mid+Final Deep Supervision / 1-Step
-                                Equilibrium, Post-Cortex Latent Episodic Commit, and GNCA/FPRM escalation halting.
+                                specialists + Fritzke (1994) GNG mitosis, apoptosis & Horizontal Gene Transfer (HGT).
+  4. Motor Coda & Metacog:      Untied MotorBlock + weight-tied LM head + Learned Metacognitive Controller
+                                (`meta_head` for <THINK> & compute tier) + Internal Self-Verifier (`value_head`).
 """
 
 from __future__ import annotations
@@ -39,8 +40,10 @@ from .losses import (
     denoising_score_loss,
     differentiation_loss,
     exit_entropy_loss,
+    metacog_calibration_loss,
     stochastic_kl_loss,
     token_cross_entropy,
+    value_calibration_loss,
 )
 from .memory import (
     DeltaCache,
@@ -90,7 +93,7 @@ class _InfiLoopState:
 
 
 class SOMAOrganism(nn.Module):
-    """Unified SOMA v8 living organism growing endogenously from K=1 stem embryo to K=max_cells RIM specialists."""
+    """Unified SOMA v8.2 organism growing endogenously from K=1 embryo to K=max_cells RIM specialists + plasmids."""
 
     def __init__(self, cfg: Optional[SOMAConfig] = None, adapter: Optional[BaseModalityAdapter] = None) -> None:
         super().__init__()
@@ -98,8 +101,12 @@ class SOMAOrganism(nn.Module):
         d = self.d_model = c.d_model
         self.head_dim = d // c.n_heads
         self.kv_dim = c.n_kv_heads * self.head_dim
+        self.plasmids_per_cell = max(0, int(c.plasmids_per_cell))
+        self.plasmid_rank = max(1, int(c.plasmid_rank))
 
-        self.adapter = adapter or LanguageAdapter(c.vocab_size, d, thalamus_dim=c.thalamus_dim)
+        self.adapter = adapter or LanguageAdapter(
+            c.vocab_size, d, thalamus_dim=c.thalamus_dim, use_temp_head=c.use_self_calibration
+        )
         self.memory = PlasticWorkingMemory(
             d, c.mem_heads, c.mem_slots, c.mem_slot_dim, c.mem_chunk_size,
             c.use_fast_weights, c.use_slots, c.mem_min_halflife, c.mem_max_halflife,
@@ -174,6 +181,9 @@ class SOMAOrganism(nn.Module):
         self.anchor_gate = nn.Parameter(torch.full((d,), -0.8))
         self.ep_loop_gate = nn.Parameter(torch.full((d,), 0.15)) if c.use_episodic else None
         self.out_gate = nn.Parameter(torch.ones(d))
+        self.plasmid_layer_gate: Optional[nn.Parameter] = (
+            nn.Parameter(torch.full((c.core_layers,), 0.25)) if self.plasmids_per_cell > 0 else None
+        )
 
         if c.use_stochastic_loops and c.langevin_rank > 0:
             self.sigma_down: Optional[nn.Linear] = nn.Linear(d, c.langevin_rank, bias=False)
@@ -199,6 +209,20 @@ class SOMAOrganism(nn.Module):
         else:
             self.exit_head = None
 
+        # SOMA v8.2 Self-Calibration Heads (2,068 + 513 = 2,581 params; zero-init for smooth v8.1 -> v8.2 upgrade)
+        if c.use_self_calibration:
+            self.meta_head: Optional[nn.Linear] = nn.Linear(d + 4, 4)
+            nn.init.zeros_(self.meta_head.weight)
+            nn.init.zeros_(self.meta_head.bias)
+            self.value_head: Optional[nn.Linear] = nn.Linear(d, 1)
+            nn.init.zeros_(self.value_head.weight)
+            nn.init.zeros_(self.value_head.bias)
+            self.register_buffer("turn_ce_ema", torch.tensor(1.5, dtype=torch.float32))
+        else:
+            self.meta_head = None
+            self.value_head = None
+            self.register_buffer("turn_ce_ema", torch.tensor(1.5, dtype=torch.float32), persistent=False)
+
         self.workspace: Optional[SharedGlobalWorkspace] = (
             SharedGlobalWorkspace(d, ws_dim=c.ws_dim, n_slots=c.ws_slots, rim_top_k=c.rim_top_k)
             if c.use_workspace
@@ -213,7 +237,7 @@ class SOMAOrganism(nn.Module):
             raise ValueError(
                 f"{self.projected_capped_parameters_at(c.max_cells):,} capped parameters at K={c.max_cells} exceed "
                 f"param_cap={c.param_cap:,}. Check vocab_size ({c.vocab_size}), core_mlp ({c.core_mlp}), "
-                f"or engram_table_size ({c.engram_table_size})."
+                f"engram_table_size ({c.engram_table_size}), or plasmids_per_cell ({c.plasmids_per_cell})."
             )
 
     def _init_population(self, k: int) -> None:
@@ -227,6 +251,20 @@ class SOMAOrganism(nn.Module):
         self.cell_down = nn.Parameter(torch.randn(k, c.cell_rank, d) / math.sqrt(d))
         self.cell_up = nn.Parameter(torch.zeros(k, d, c.cell_rank))
         self.cell_ws_proj = nn.Parameter(torch.zeros(k, c.ws_dim, c.cell_rank))
+
+        if self.plasmids_per_cell > 0:
+            m, r_p = self.plasmids_per_cell, self.plasmid_rank
+            p_keys = torch.stack([make_orthogonal_keys(m, c.ws_dim, seed=2027 + i * 37) for i in range(k)], dim=0)
+            self.plasmid_key: Optional[nn.Parameter] = nn.Parameter(p_keys)
+            self.plasmid_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(k, m))
+            self.plasmid_down: Optional[nn.Parameter] = nn.Parameter(torch.randn(k, m, r_p, d) / math.sqrt(d))
+            self.plasmid_up: Optional[nn.Parameter] = nn.Parameter(torch.zeros(k, m, d, r_p))
+            self.register_buffer("plasmid_atp", torch.ones((k, m), dtype=torch.float32))
+            self.register_buffer("plasmid_usage_ema", torch.full((k, m), 1.0 / (k * m), dtype=torch.float32))
+        else:
+            self.plasmid_key = self.plasmid_bias = self.plasmid_down = self.plasmid_up = None
+            self.register_buffer("plasmid_atp", torch.zeros((0, 0), dtype=torch.float32), persistent=False)
+            self.register_buffer("plasmid_usage_ema", torch.zeros((0, 0), dtype=torch.float32), persistent=False)
 
         self.register_buffer("gng_error", torch.zeros(k, dtype=torch.float32))
         edges = torch.zeros((k, k), dtype=torch.bool)
@@ -291,6 +329,8 @@ class SOMAOrganism(nn.Module):
     def projected_parameters_at(self, target_cells: int) -> int:
         c, d = self.cfg, self.d_model
         per_cell = c.ws_dim + 1 + NUM_GENES + c.cell_rank * d + d * c.cell_rank + c.ws_dim * c.cell_rank
+        if self.plasmids_per_cell > 0:
+            per_cell += self.plasmids_per_cell * (c.ws_dim + 1 + 2 * self.plasmid_rank * d)
         return self.count_parameters() + max(0, target_cells - self.num_cells) * per_cell
 
     def projected_capped_parameters_at(self, target_cells: int) -> int:
@@ -306,7 +346,8 @@ class SOMAOrganism(nn.Module):
             "sensory_memory": ("memory.",),
             "motor_readout": ("motor.",),
             "global_workspace": ("workspace.",),
-            "rim_cells": ("cell_key", "cell_bias", "epigenetic_genes", "cell_down", "cell_up", "cell_ws_proj"),
+            "self_calibration": ("meta_head.", "value_head."),
+            "rim_cells": ("cell_key", "cell_bias", "epigenetic_genes", "cell_down", "cell_up", "cell_ws_proj", "plasmid_"),
         }
         counts = {
             name: sum(p.numel() for n, p in self.named_parameters() if n.startswith(prefixes))
@@ -316,12 +357,59 @@ class SOMAOrganism(nn.Module):
         counts["recurrent_cortex"] = total - sum(counts.values())
         return {
             **counts,
+            "orbiting_plasmids": sum(p.numel() for n, p in self.named_parameters() if n.startswith("plasmid_")),
             "num_cells": self.num_cells,
             "max_cells": self.cfg.max_cells,
             "total_params": total,
             "projected_max_cells_params": self.projected_parameters_at(self.cfg.max_cells),
             "projected_capped_params": self.projected_capped_parameters_at(self.cfg.max_cells),
         }
+
+    def _route_plasmids(self, h_base_tok: torch.Tensor, alive: torch.Tensor) -> Optional[torch.Tensor]:
+        """Hierarchical micro-routing: orbiting plasmids compete softly inside each active RIM cell `(B, K, M, T)`."""
+        if self.plasmid_key is None or self.plasmid_bias is None or self.plasmids_per_cell <= 0:
+            return None
+        bsz, seq_len, _ = h_base_tok.shape
+        k_cells, m_pl, ws_d = self.plasmid_key.shape
+        q_ws = (
+            self.workspace.tok_to_ws(self.workspace.in_norm(h_base_tok))
+            if self.workspace is not None
+            else h_base_tok[..., :ws_d]
+        )
+        q_u = unit_rms(q_ws.float())
+        k_u = unit_rms(self.plasmid_key.float()).reshape(k_cells * m_pl, ws_d)
+        logits = F.linear(q_u, k_u).view(bsz, seq_len, k_cells, m_pl)
+        logits = logits * (2.0 / float(ws_d)) + self.plasmid_bias.float()[None, None, :, :]
+        pi = F.softmax(logits, dim=-1)
+        w = pi.permute(0, 2, 3, 1) * alive.float().unsqueeze(2)
+        return w.to(h_base_tok.dtype)
+
+    def _apply_plasmids(self, h: torch.Tensor, plasmid_w: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        """Inject active orbiting cortical plasmids directly into `core_layers[1..L-1]` via one fused GEMM."""
+        assert self.plasmid_down is not None and self.plasmid_up is not None and self.plasmid_layer_gate is not None
+        if layer_idx == 0 and len(self.core_layers) > 1:
+            return h
+        bsz, _, seq_len, dim = h.shape
+        k_cells, m_pl, r_p, _ = self.plasmid_down.shape
+        dtype = h.dtype
+        h_in = self.loop_norm(h[:, 0])
+        u = F.silu(F.linear(h_in, self.plasmid_down.to(dtype).reshape(k_cells * m_pl * r_p, dim)))
+        u = u.view(bsz, seq_len, k_cells * m_pl, r_p)
+        w_flat = plasmid_w.permute(0, 3, 1, 2).reshape(bsz, seq_len, k_cells * m_pl, 1).to(dtype)
+        wu = (u * w_flat).reshape(bsz, seq_len, k_cells * m_pl * r_p)
+        p_up = self.plasmid_up.to(dtype).permute(2, 0, 1, 3).reshape(dim, k_cells * m_pl * r_p)
+        delta = F.linear(wu, p_up).unsqueeze(1)
+        gate = torch.tanh(self.plasmid_layer_gate[layer_idx]).to(dtype)
+        return h + gate * delta
+
+    def _plasmid_diversity_loss(self) -> torch.Tensor:
+        """Gentle intra-cell orbit-key repulsion so M plasmids around the SAME cell carve distinct micro-skills."""
+        if self.plasmid_key is None or self.plasmids_per_cell < 2:
+            return self.cell_key.new_zeros(())
+        k_norm = F.normalize(self.plasmid_key.float(), dim=-1)
+        cos = torch.matmul(k_norm, k_norm.transpose(-1, -2))
+        off = ~torch.eye(self.plasmids_per_cell, dtype=torch.bool, device=cos.device)
+        return F.relu(cos[:, off] - 0.35).pow(2).mean()
 
     def _infiloop_init(self, z0: torch.Tensor) -> Optional[_InfiLoopState]:
         if self.infiloop_q is None:
@@ -536,6 +624,10 @@ class SOMAOrganism(nn.Module):
         max_cache_len: Optional[int] = None,
         pad_id: int = 0,
         bos_id: int = 1,
+        asst_id: int = 6,
+        end_id: int = 7,
+        think_id: int = 8,
+        eos_id: int = 2,
         fpf_free_loops: int = 0,
         fpf_noise_std: float = 0.0,
         langevin_temp: Optional[Union[float, torch.Tensor]] = None,
@@ -592,6 +684,7 @@ class SOMAOrganism(nn.Module):
             getattr(layer, "_orig_mod", layer).mixer_type in ("fox", "standard", "deltanet")
             for layer in self.core_layers
         )
+        has_plasmids = self.plasmids_per_cell > 0 and self.plasmid_down is not None
 
         def cortical_step(
             z_in: torch.Tensor,
@@ -608,6 +701,7 @@ class SOMAOrganism(nn.Module):
             Optional[torch.Tensor],
             torch.Tensor,
             torch.Tensor,
+            Optional[torch.Tensor],
             Optional[torch.Tensor],
             Optional[List[Optional[LayerCache]]],
             Optional[List[Optional[SharedKV]]],
@@ -628,6 +722,7 @@ class SOMAOrganism(nn.Module):
                 alive_s = h_base.new_ones((bsz, k_cells, seq_len)) / float(k_cells)
                 null_s = h_base.new_zeros((bsz, seq_len))
 
+            plasmid_w = self._route_plasmids(h_base[:, 0], alive_s) if has_plasmids else None
             t_scale, e_gain = self._route_epigenetic_gains(alive_s, gains)
             next_caches: Optional[List[Optional[LayerCache]]] = [] if (caching and donor_kvs is None) else None
             out_kvs: Optional[List[Optional[SharedKV]]] = [] if want_kv else None
@@ -651,6 +746,8 @@ class SOMAOrganism(nn.Module):
                     layer_cache=l_cache, use_cache=(caching and l_donor is None), max_cache_len=max_cache_len,
                     block_mask=b_mask, donor_kv=l_donor, return_kv=want_kv,
                 )
+                if plasmid_w is not None:
+                    h = self._apply_plasmids(h, plasmid_w, idx)
                 if next_caches is not None:
                     next_caches.append(next_l_cache)
                 if out_kvs is not None:
@@ -669,7 +766,7 @@ class SOMAOrganism(nn.Module):
 
             z_cand = self.loop_norm(h)
             mean_firing = None if firing_sum is None else (firing_sum / float(firing_cnt))
-            return z_cand, next_ws, alive_s, null_s, mean_firing, next_caches, out_kvs
+            return z_cand, next_ws, alive_s, null_s, plasmid_w, mean_firing, next_caches, out_kvs
 
         if training and fpf_free_loops > 0 and not caching:
             with torch.no_grad():
@@ -678,7 +775,7 @@ class SOMAOrganism(nn.Module):
                     if fpf_noise_std > 0.0:
                         z = self.loop_norm(z + torch.randn_like(z) * float(fpf_noise_std))
                     step_cue_f = None if self.step_emb is None else self.step_emb[min(f_step, step_cap)].to(dtype)
-                    z_cand_f, ws_slots, _, _, _, _, out_kvs_f = cortical_step(
+                    z_cand_f, ws_slots, _, _, _, _, _, out_kvs_f = cortical_step(
                         z, ws_slots, step_cue_f, None, False, None,
                         fpf_kvs if (can_share_kv and f_step > 0) else None,
                         want_kv=(can_share_kv and f_step == 0),
@@ -718,7 +815,6 @@ class SOMAOrganism(nn.Module):
             and (isinstance(eff_l_temp, torch.Tensor) or float(eff_l_temp) > 0.0)
         )
 
-        # Smart adaptive checkpointing: skips short/medium batches for speed, checkpoints heavy long-loop passes
         if stream.is_cuda:
             needs_ckpt = (bsz * seq_len * max(1, total_loops - grad_start)) >= 36864
         else:
@@ -760,8 +856,10 @@ class SOMAOrganism(nn.Module):
         cached_logits: Optional[torch.Tensor] = None
         alive = stream.new_ones((bsz, k_cells, seq_len)) / float(k_cells)
         null_w = stream.new_zeros((bsz, seq_len))
+        last_plasmid_w: Optional[torch.Tensor] = None
         dam_firing_list: List[torch.Tensor] = []
         stoch_kl_list: List[torch.Tensor] = []
+        last_sigma: Optional[torch.Tensor] = None
         sigma_diag = tok_valid.new_zeros(())
 
         def _ckpt_shared_step(
@@ -771,7 +869,7 @@ class SOMAOrganism(nn.Module):
             live_arg: Optional[torch.Tensor],
             ko_arg: bool,
             *flat_kv: Optional[torch.Tensor],
-        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             rebuilt_kvs: Optional[List[Optional[SharedKV]]] = None
             if flat_kv:
                 rebuilt_kvs = []
@@ -783,18 +881,19 @@ class SOMAOrganism(nn.Module):
                 with torch.amp.autocast(
                     device_type=z_arg.device.type, dtype=torch.get_autocast_dtype(z_arg.device.type), cache_enabled=False
                 ):
-                    zc, nws, al, nl, mf, _, _ = cortical_step(
+                    zc, nws, al, nl, pw, mf, _, _ = cortical_step(
                         z_arg, ws_arg if self.workspace is not None else None,
                         step_cue_arg, live_arg, ko_arg, None, rebuilt_kvs, False, allow_flex=flex_ok,
                     )
             else:
-                zc, nws, al, nl, mf, _, _ = cortical_step(
+                zc, nws, al, nl, pw, mf, _, _ = cortical_step(
                     z_arg, ws_arg if self.workspace is not None else None,
                     step_cue_arg, live_arg, ko_arg, None, rebuilt_kvs, False, allow_flex=flex_ok,
                 )
             ws_ret = z_arg.new_zeros((1,)) if nws is None else nws
+            pw_ret = z_arg.new_zeros((1,)) if pw is None else pw
             mf_ret = z_arg.new_zeros(()) if mf is None else mf
-            return zc, ws_ret, al, nl, mf_ret
+            return zc, ws_ret, al, nl, pw_ret, mf_ret
 
         for step in range(total_loops):
             if step == grad_start and truncate:
@@ -833,16 +932,17 @@ class SOMAOrganism(nn.Module):
                             else:
                                 flat_kv_args.extend([kv_item[0], kv_item[1], kv_item[2]])
                     ws_in_t = z_step_in.new_zeros((1,)) if ws_slots is None else ws_slots
-                    z_cand, ws_ret, alive_s, null_s, mf_ret = checkpoint(
+                    z_cand, ws_ret, alive_s, null_s, pw_ret, mf_ret = checkpoint(
                         _ckpt_shared_step, z_step_in, ws_in_t, step_cue, live, do_ko, *flat_kv_args,
                         use_reentrant=False,
                     )
                     next_ws = ws_ret if self.workspace is not None else None
+                    plasmid_w = pw_ret if has_plasmids else None
                     mean_firing = mf_ret if self._has_shared_dam else None
                     step_caches = None
                     out_kvs = None
                 else:
-                    z_cand, next_ws, alive_s, null_s, mean_firing, step_caches, out_kvs = cortical_step(
+                    z_cand, next_ws, alive_s, null_s, plasmid_w, mean_firing, step_caches, out_kvs = cortical_step(
                         z_step_in, ws_slots, step_cue, live, do_ko, prev_lc,
                         shared_kvs if use_donor else None, want_kv=want_kv,
                     )
@@ -855,13 +955,17 @@ class SOMAOrganism(nn.Module):
                     dam_firing_list.append(mean_firing)
                 alive = alive_s
                 null_w = null_s
+                last_plasmid_w = plasmid_w
                 ws_slots = next_ws
 
                 sigma_t = self._langevin_sigma(z_cand)
                 if sigma_t is not None:
                     sigma_diag = (sigma_t.detach().float().mean(dim=-1)[:, 0] * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
                     if step >= grad_start and not caching:
-                        stoch_kl_list.append(stochastic_kl_loss(sigma_t, c.langevin_max_sigma, tok_valid))
+                        if c.use_self_calibration:
+                            last_sigma = sigma_t
+                        else:
+                            stoch_kl_list.append(stochastic_kl_loss(sigma_t, c.langevin_max_sigma, tok_valid))
                     if apply_langevin:
                         l_scale = (
                             eff_l_temp.to(z_cand).view(-1, 1, 1, 1)
@@ -936,6 +1040,39 @@ class SOMAOrganism(nn.Module):
         )
         fp_per_sample = (residual.detach()[:, 0] * tok_valid).sum(dim=-1) / n_tok
 
+        # SOMA v8.2 Self-Calibration Heads (detached z_final -> zero interference with core LM representations!)
+        meta_logits: Optional[torch.Tensor] = None
+        value_pred: Optional[torch.Tensor] = None
+        h_norm_det: Optional[torch.Tensor] = None
+        if not skip_decode and (
+            self.meta_head is not None
+            or self.value_head is not None
+            or (c.use_self_calibration and last_sigma is not None)
+        ):
+            with torch.no_grad():
+                lp_d = F.log_softmax(logits.detach().float(), dim=-1)
+                p_d = lp_d.exp()
+                ent_d = -(p_d * lp_d).sum(dim=-1, keepdim=True)
+                h_norm_det = (ent_d.squeeze(-1) / log_vocab).clamp(0.0, 1.0)
+                if self.meta_head is not None:
+                    ve_d = (p_d * (-lp_d - ent_d).pow(2)).sum(dim=-1)
+                    p_th_d = p_d[..., think_id] if think_id < logits.shape[-1] else torch.zeros_like(h_norm_det)
+                    fp_d = residual.detach()[:, 0].float()
+                    meta_feat = torch.cat(
+                        [
+                            z_final.detach().float(),
+                            fp_d.unsqueeze(-1),
+                            h_norm_det.unsqueeze(-1),
+                            (ve_d / 4.0).clamp(0.0, 2.0).unsqueeze(-1),
+                            p_th_d.unsqueeze(-1),
+                        ],
+                        dim=-1,
+                    )
+            if self.meta_head is not None:
+                meta_logits = self.meta_head(meta_feat.to(self.meta_head.weight.dtype))
+            if self.value_head is not None:
+                value_pred = self.value_head(z_final.detach().to(self.value_head.weight.dtype)).squeeze(-1)
+
         need_mem_write = (caching or skip_decode or (not training)) if update_mem_state is None else bool(update_mem_state)
         next_post_ep: Optional[EpisodicCache] = None
         if need_mem_write and c.ep_write_source == "post_cortex" and self.memory.episodic is not None:
@@ -977,19 +1114,22 @@ class SOMAOrganism(nn.Module):
         if caching or skip_decode:
             zero_t = tok_valid.new_zeros(())
             diff_loss, mutual_info = zero_t, zero_t
+            p_div_loss = zero_t
         else:
             diff_loss, mutual_info = differentiation_loss(alive, self.cell_key, tok_valid)
+            p_div_loss = self._plasmid_diversity_loss() if (has_plasmids and c.plasmid_div_weight > 0.0) else tok_valid.new_zeros(())
 
         dam_sp = (
             dam_sparsity_loss(torch.stack(dam_firing_list).mean(), c.dam_target_sparsity)
             if (dam_firing_list and c.dam_sparsity_weight > 0.0 and not skip_decode)
             else tok_valid.new_zeros(())
         )
-        stoch_kl = (
-            torch.stack(stoch_kl_list).mean()
-            if (stoch_kl_list and c.stochastic_kl_weight > 0.0 and not skip_decode)
-            else tok_valid.new_zeros(())
-        )
+        if c.use_self_calibration and last_sigma is not None and c.stochastic_kl_weight > 0.0 and not skip_decode and not caching:
+            stoch_kl = stochastic_kl_loss(last_sigma, c.langevin_max_sigma, tok_valid, target_entropy=h_norm_det)
+        elif stoch_kl_list and c.stochastic_kl_weight > 0.0 and not skip_decode:
+            stoch_kl = torch.stack(stoch_kl_list).mean()
+        else:
+            stoch_kl = tok_valid.new_zeros(())
 
         if (
             run_dsm and training and torch.is_grad_enabled() and not caching and not skip_decode
@@ -1010,12 +1150,12 @@ class SOMAOrganism(nn.Module):
                     for kv_item in det_kvs:
                         flat_det.extend([None, None, None] if kv_item is None else [kv_item[0], kv_item[1], kv_item[2]])
                 ws_in_d = z_noisy.new_zeros((1,)) if ws_det is None else ws_det
-                z_denoise, _, _, _, _ = checkpoint(
+                z_denoise, _, _, _, _, _ = checkpoint(
                     _ckpt_shared_step, z_noisy, ws_in_d, None, None, False, *flat_det,
                     use_reentrant=False,
                 )
             else:
-                z_denoise, _, _, _, _, _, _ = cortical_step(
+                z_denoise, _, _, _, _, _, _, _ = cortical_step(
                     z_noisy, ws_det, None, None, False, None, det_kvs, want_kv=False,
                 )
             dsm_l = denoising_score_loss(z_denoise, z_clean, tok_valid)
@@ -1080,15 +1220,21 @@ class SOMAOrganism(nn.Module):
             mem_state=out_mem_state,
             eq_loss=eq_loss,
             diff_loss=diff_loss,
+            plasmid_div_loss=p_div_loss,
             dam_sparsity_loss=dam_sp,
             dsm_loss=dsm_l,
             eqprop_loss=eqprop_l,
             stochastic_kl_loss=stoch_kl,
+            meta_loss=tok_valid.new_zeros(()),
+            value_loss=tok_valid.new_zeros(()),
             exit_ent_loss=exit_ent,
             fp_residual_per_sample=fp_per_sample,
             atp_cost_per_sample=atp_accum / float(step + 1),
             alive_weights=alive.detach(),
+            plasmid_weights=None if last_plasmid_w is None else last_plasmid_w.detach(),
             null_weight=null_w.detach(),
+            meta_logits=meta_logits,
+            value_pred=value_pred,
             streams_out=z.detach() if return_streams else None,
             latent_out=z_final.detach() if return_latent else None,
             cache=next_cache,
@@ -1106,6 +1252,14 @@ class SOMAOrganism(nn.Module):
             self._attach_lm_losses(
                 out, target_ids, percept, exit_probs, readouts, mid_readout, use_ckpt, use_ouro, use_deep_sup, pad_id
             )
+            if training and torch.is_grad_enabled() and out.per_token_ce is not None:
+                if meta_logits is not None and c.meta_loss_weight > 0.0:
+                    out.meta_loss = metacog_calibration_loss(
+                        meta_logits, input_ids, target_ids, out.per_token_ce, self.turn_ce_ema,
+                        asst_id=asst_id, think_id=think_id, end_id=end_id, eos_id=eos_id, pad_id=pad_id,
+                    )
+                if value_pred is not None and c.value_loss_weight > 0.0:
+                    out.value_loss = value_calibration_loss(value_pred, target_ids, out.per_token_ce, pad_id=pad_id)
 
         if raw_trace:
             values = torch.stack([torch.stack([r, e, a]) for _, r, e, a in raw_trace]).tolist()

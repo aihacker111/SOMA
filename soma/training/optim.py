@@ -1,4 +1,4 @@
-"""Hybrid optimizer: Muon for 2D hidden & 3D cortical column matrices, AdamW for embeddings/Engram/RIM/vectors."""
+"""Hybrid optimizer: Muon for 2D hidden & 3D cortical column matrices, AdamW for embeddings/Engram/RIM/plasmids/vectors."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from ..core.morphogenesis import DAUGHTER_TENSORS, GENOME_TENSORS, ParamRemap
+from ..core.morphogenesis import DAUGHTER_TENSORS, GENOME_TENSORS, PLASMID_TENSORS, ParamRemap
 from ..core.organism import SOMAOrganism
 
 _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -24,11 +24,12 @@ _FAMILIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         ),
     ),
 )
-# Token/Engram embeddings, step_emb, InfiLoop/Langevin vectors, RIM low-rank cells & genome use AdamW;
+# Token/Engram embeddings, step_emb, InfiLoop/Langevin vectors, RIM low-rank cells, genome & orbiting plasmids
+# use AdamW (plasmids are per-(cell, plasmid) rank-4 LoRA stacks: Muon would orthogonalize ACROSS plasmids);
 # 2D core/tract/DAM/Workspace matrices and 3D cortical column tensors (G, out, in) use Muon
 _NEVER_MUON = (
     "tok_emb", "engram.table", "step_emb", "infiloop_", "sigma_down", "sigma_up",
-    *GENOME_TENSORS, *DAUGHTER_TENSORS,
+    *GENOME_TENSORS, *DAUGHTER_TENSORS, *PLASMID_TENSORS, "plasmid_layer_gate",
 )
 _NO_DECAY = (
     "init_slots", "step_emb", "engram.table", "engram.conv_kernel", "engram.gate_bias", "engram.out_gate",
@@ -36,12 +37,13 @@ _NO_DECAY = (
     "null_logit", "infiloop_", "sigma_up.bias",
     ".ffn.xi", ".xi_in", "raw_beta", "raw_alpha", "raw_eta", "raw_gamma", "raw_inhib", "raw_attn_scale",
     "raw_ffn_scale", "raw_route_temp", ".theta",
+    "plasmid_key", "plasmid_bias", "plasmid_layer_gate",
     *GENOME_TENSORS,
 )
 
 
 def parameter_family(name: str) -> str:
-    """`shell`, `engram`, `memory`, `mother`, or `growth` for RIM cells and the Global Workspace."""
+    """`shell`, `engram`, `memory`, `mother`, or `growth` for RIM cells, orbiting plasmids and the Global Workspace."""
     return next((family for family, prefixes in _FAMILIES if name.startswith(prefixes)), "growth")
 
 
@@ -211,10 +213,29 @@ def rebuild_after_mitosis(
     optimizer.set_lr(lr)
 
 
+def _clear_moments(optimizer: HybridMuonAdamW, param: Optional[nn.Parameter], index: Tuple[int, ...]) -> None:
+    if param is None:
+        return
+    for value in optimizer.state.get(param, {}).values():
+        # Only per-element moments (exp_avg, exp_avg_sq, Muon momentum); the scalar AdamW `step` is shared
+        if isinstance(value, torch.Tensor) and value.shape == param.shape:
+            value[index] = 0.0
+
+
 @torch.no_grad()
 def forget_cell(optimizer: HybridMuonAdamW, model: SOMAOrganism, cell: int) -> None:
-    """Clear the moments of a reborn daughter, so it does not inherit the momentum of the dead one."""
-    for name in (*GENOME_TENSORS, *DAUGHTER_TENSORS):
-        for value in optimizer.state.get(getattr(model, name), {}).values():
-            if isinstance(value, torch.Tensor):
-                value[cell] = 0.0
+    """Clear the moments of a reborn daughter (and its plasmids), so it does not inherit the dead one's momentum."""
+    for name in (*GENOME_TENSORS, *DAUGHTER_TENSORS, *PLASMID_TENSORS):
+        _clear_moments(optimizer, getattr(model, name, None), (cell,))
+
+
+@torch.no_grad()
+def forget_plasmid(optimizer: HybridMuonAdamW, model: SOMAOrganism, cell: int, plasmid: int) -> None:
+    """Clear the AdamW moments of ONE plasmid slot `(cell, plasmid)` after Horizontal Gene Transfer.
+
+    The newly received plasmid then adapts to its host cell from a clean slate instead of being pushed by the
+    momentum of the evicted plasmid. Because the shared AdamW `step` counter keeps running, the first updates
+    of the cleared slice are ~0.45x a normal step (built-in warm-up for the newcomer).
+    """
+    for name in PLASMID_TENSORS:
+        _clear_moments(optimizer, getattr(model, name, None), (cell, plasmid))

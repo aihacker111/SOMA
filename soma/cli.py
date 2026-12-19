@@ -1,4 +1,4 @@
-"""Command line interface (SOMA v8). Settings come from the YAML config; a CLI flag always wins."""
+"""Command line interface (SOMA v8.2). Settings come from the YAML config; a CLI flag always wins."""
 
 from __future__ import annotations
 
@@ -41,6 +41,13 @@ def model_config(config: Dict[str, Any], vocab_size: Optional[int] = None) -> SO
     return SOMAConfig.from_dict(values)
 
 
+def _calibration_upgrades(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract safe v8.2 self-calibration fields from YAML so v8.1 Stage 1 checkpoints upgrade cleanly."""
+    model_cfg = config.get("model", {})
+    keys = ("use_self_calibration", "meta_loss_weight", "value_loss_weight", "stochastic_kl_weight")
+    return {k: model_cfg[k] for k in keys if k in model_cfg}
+
+
 def _parse_breadth(raw: Union[int, str]) -> Union[int, str]:
     if isinstance(raw, int):
         return max(1, min(8, raw))
@@ -78,13 +85,14 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     with torch.no_grad():
         out = model(ids, record_trace=True)
 
-    print(f"\nSOMA v8.1 | {args.config} | {runtime.description}")
+    print(f"\nSOMA v8.2 | {args.config} | {runtime.description}")
     cols = f"{cfg.n_columns}x{cfg.d_model // max(1, cfg.n_columns)}" if cfg.n_columns > 1 else "dense"
     thal = f" thalamus={cfg.thalamus_dim}" if 0 < cfg.thalamus_dim < cfg.d_model else ""
     flags = (
         f"engram={'ON' if cfg.use_engram else 'OFF'} "
         f"h_lpt={'ON' if cfg.use_shared_kv else 'OFF'} "
         f"stoch={'ON' if cfg.use_stochastic_loops else 'OFF'} "
+        f"cal={'ON' if cfg.use_self_calibration else 'OFF'} "
         f"eq={cfg.eq_bptt_mode} "
         f"ws={cfg.ws_slots}x{cfg.ws_dim} rim={cfg.rim_top_k} "
         f"ep={cfg.ep_mode}/{'temp' if cfg.ep_temporal else 'bag'}/{cfg.ep_write_source}"
@@ -93,7 +101,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     print(f"  arch={cfg.core_arch}/{cfg.ffn_type} | {flags}")
     for name in (
         "language_adapter", "engram_memory", "sensory_memory", "recurrent_cortex",
-        "global_workspace", "rim_cells", "motor_readout",
+        "global_workspace", "self_calibration", "rim_cells", "motor_readout",
     ):
         print(f"  {name:24s}{parts[name]:>12,}")
     total, grown, capped = parts["total_params"], parts["projected_max_cells_params"], parts["projected_capped_params"]
@@ -132,7 +140,9 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
     runtime = resolve_device(args.device, use_amp=args.amp)
     set_seed(args.seed)
     if args.init_from:
-        model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+        model, _ = load_checkpoint(
+            Path(args.init_from), runtime.device, upgrade_config=_calibration_upgrades(config)
+        )
         tokenizer = load_tokenizer(Path(args.init_from))
     else:
         tokenizer = load_tokenizer(Path(args.data_dir))
@@ -153,7 +163,9 @@ def cmd_evolve(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     runtime = resolve_device(args.device, use_amp=args.amp)
     set_seed(args.seed)
-    model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+    model, _ = load_checkpoint(
+        Path(args.init_from), runtime.device, upgrade_config=_calibration_upgrades(config)
+    )
     if args.no_grad_checkpoint:
         model.cfg.grad_checkpoint = False
     tokenizer = load_tokenizer(Path(args.init_from))
@@ -161,7 +173,7 @@ def cmd_evolve(args: argparse.Namespace) -> None:
         model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
         use_compile=args.compile, **stage_settings(config, "evolve", args),
     )
-    print(f"\nStage 2 (Attractor + GNG Mitosis) done: {result}\nBest checkpoint: {args.run_dir}")
+    print(f"\nStage 2 (Attractor + GNG Mitosis + Self-Calibration) done: {result}\nBest checkpoint: {args.run_dir}")
 
 
 def cmd_evolve_rl(args: argparse.Namespace) -> None:
@@ -170,7 +182,9 @@ def cmd_evolve_rl(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     runtime = resolve_device(args.device, use_amp=args.amp)
     set_seed(args.seed)
-    model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+    model, _ = load_checkpoint(
+        Path(args.init_from), runtime.device, upgrade_config=_calibration_upgrades(config)
+    )
     if args.no_grad_checkpoint:
         model.cfg.grad_checkpoint = False
     tokenizer = load_tokenizer(Path(args.init_from))
@@ -250,7 +264,7 @@ def _add_overrides(parser: argparse.ArgumentParser, **types: type) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="main.py", description="SOMA v8: train, evolve, align, evaluate and chat.")
+    parser = argparse.ArgumentParser(prog="main.py", description="SOMA v8.2: train, evolve, align, evaluate and chat.")
     commands = parser.add_subparsers(dest="command", required=True)
 
     def command(name: str, func, help_text: str, config: bool = False, data: bool = False, amp: bool = True):
@@ -266,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--data-dir", default=DEFAULT_DATA)
         return p
 
-    command("inspect", cmd_inspect, "show the SOMA v8 parameter budget and test a forward pass", config=True)
+    command("inspect", cmd_inspect, "show the SOMA v8.2 parameter budget and test a forward pass", config=True)
 
     p = command("prepare-data", cmd_prepare_data, "download and pack the training data", config=True, data=True, amp=False)
     p.add_argument("--pretrain-tokens", type=int, default=300_000_000)
@@ -281,24 +295,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--imprint-only", action="store_true", help="skip Stage 1A pretraining and run Stage 1B imprinting only")
     p.add_argument("--run-dir", default="runs/v8_stage1")
     p.add_argument("--compile", action="store_true", help="torch.compile the fixed-shape blocks (CUDA)")
-    p.add_argument("--no-grad-checkpoint", action="store_true", help="disable activation checkpointing for ~30% faster steps (needs >=12GB VRAM)")
+    p.add_argument("--no-grad-checkpoint", action="store_true", help="disable activation checkpointing for ~30%% faster steps (needs >=12GB VRAM)")
     p.add_argument("--preload-gpu", action="store_true", help="keep the token file in GPU memory")
     _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, seq_len=int, lr=float,
                    engram_lr_scale=float, warmup_steps=int, carry_prob=float, imprint_steps=int, imprint_lr=float,
                    eval_every=int, save_every=int)
 
-    p = command("evolve", cmd_evolve, "stage 2: attractor shaping (FPF+Replay), multi-turn chat/think SFT & GNG mitosis", config=True, data=True)
+    p = command("evolve", cmd_evolve, "stage 2: attractor shaping (FPF+Replay), self-calibration, multi-turn chat/think SFT & GNG mitosis", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 1 run directory")
     p.add_argument("--run-dir", default="runs/v8_stage2_evolve")
     p.add_argument("--compile", action="store_true", help="torch.compile cortical blocks with dynamic shapes (CUDA)")
-    p.add_argument("--no-grad-checkpoint", action="store_true", help="disable activation checkpointing for ~30% faster steps (needs >=12GB VRAM)")
+    p.add_argument("--no-grad-checkpoint", action="store_true", help="disable activation checkpointing for ~30%% faster steps (needs >=12GB VRAM)")
     _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, lr=float, growth_lr_scale=float,
                    fpf_prob=float, fpf_free_loops=int, fpf_noise_std=float, diff_weight=float, dsm_eqprop_every=int,
                    target_cells=int, tournament_candidates=int, es_every=int, es_pop=int, apoptosis_every=int,
                    replay_every=int, carry_prob=float, task_mix=float, recall_mix=float, stitch_mix=float,
-                   eval_every=int, save_every=int)
+                   eval_every=int, save_every=int,
+                   hgt_every=int, hgt_candidates=int, hgt_mutation=float, hgt_anti_clone=float)
 
-    p = command("evolve-rl", cmd_evolve_rl, "stage 3: forward-only SGES RL (or compact H-LPT GRPO) + GNG evolution", config=True, data=True)
+    p = command("evolve-rl", cmd_evolve_rl, "stage 3: forward-only SGES RL (or compact H-LPT GRPO) + self-verifier + GNG evolution", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 1 or stage 2 run directory")
     p.add_argument("--run-dir", default="runs/v8_stage3_sges")
     p.add_argument("--compile", action="store_true", help="torch.compile cortical blocks with dynamic shapes (CUDA)")
@@ -309,7 +324,8 @@ def build_parser() -> argparse.ArgumentParser:
                    sft_prob=float, sft_batch_size=int, sft_micro_batch=int, sft_carry_prob=float,
                    verifiable_prob=float, recall_prob=float, diff_weight=float, target_cells=int,
                    tournament_candidates=int, apoptosis_every=int, es_every=int, es_pop=int, loops=int,
-                   rollout_tokens=int, eval_every=int, save_every=int)
+                   rollout_tokens=int, eval_every=int, save_every=int,
+                   hgt_every=int, hgt_candidates=int, hgt_mutation=float, hgt_anti_clone=float)
 
     p = command("align-rl", cmd_align_rl, "stage 3 (classic optional): standalone GRPO then DPO", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 2 run directory")
@@ -332,11 +348,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compile", action="store_true", help="torch.compile fixed-shape blocks (CUDA)")
     p.add_argument("--out", default="runs/v8_ablation.json")
 
-    p = command("chat", cmd_chat, "talk to a trained SOMA v8 model", amp=False)
+    p = command("chat", cmd_chat, "talk to a trained SOMA v8.2 model", amp=False)
     p.add_argument("--run-dir", required=True)
     p.add_argument("--loops", type=int, default=0)
-    p.add_argument("--breadth", default="auto", help="auto or 1..8 parallel replies explored (4+ enables Niche-Capped Pruning)")
-    p.add_argument("--temperature", default="auto", help="auto or sampling temperature (e.g. 0.0..1.5)")
+    p.add_argument("--breadth", default="auto", help="auto (learned meta_head) or 1..8 parallel replies")
+    p.add_argument("--temperature", default="auto", help="auto (learned temp_head) or sampling temperature 0.0..2.0")
     p.add_argument("--top-p", type=float, default=0.90)
     p.add_argument("--max-new-tokens", type=int, default=192)
     p.add_argument("--think", choices=THINK_MODES, default="auto")

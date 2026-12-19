@@ -33,20 +33,23 @@ def shipped_config(name: str = "soma_v8_5m.yaml") -> dict:
 
 
 def test_shipped_v8_configs_fit_strict_5m_cap():
-    # 1. Default strict <= 5M total config (SOMA v8.1: Engram + Stochastic Langevin + Temporal DAM inside 5M cap)
+    # 1. Default strict <= 5M total config (SOMA v8.2 PA2: K=6 RIM + 12 Orbiting Plasmids + Self-Calibration)
     cfg = SOMAConfig.from_dict(shipped_config("soma_v8_5m.yaml"))
     model = SOMAOrganism(cfg)
-    assert model.count_parameters() == 4_929_229
-    assert model.projected_parameters_at(6) == 4_994_849
-    assert model.projected_capped_parameters_at(6) == 4_994_849 <= 5_000_000
+    assert cfg.plasmids_per_cell == 2 and cfg.plasmid_rank == 4 and cfg.use_self_calibration
+    assert model.count_parameters() == 4_911_465
+    assert model.projected_parameters_at(4) == 4_962_747
+    assert model.projected_parameters_at(6) == 4_996_935
+    assert model.projected_capped_parameters_at(6) == 4_996_935 <= 5_000_000
     while model.num_cells < 6:
         bud_cell(model)
     parts = model.parameter_breakdown()
     part_keys = (
         "language_adapter", "engram_memory", "sensory_memory", "recurrent_cortex",
-        "global_workspace", "rim_cells", "motor_readout",
+        "global_workspace", "rim_cells", "motor_readout", "self_calibration",
     )
-    assert model.count_parameters() == 4_994_849 == sum(parts[k] for k in part_keys)
+    assert parts["orbiting_plasmids"] == 12 * 4_161 + 4
+    assert model.count_parameters() == 4_996_935 == sum(parts[k] for k in part_keys)
     assert model.count_parameters() <= model.cfg.param_cap
     reference = TransformerBaseline.matching(model.cfg, model.count_parameters())
     assert abs(reference.count_parameters() / model.count_parameters() - 1) < 0.01

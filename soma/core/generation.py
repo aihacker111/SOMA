@@ -1,4 +1,13 @@
-"""Autoregressive decoding, H-LPT CUDA Graph stepping, Auto-Breadth & Auto-Temperature, and multi-prompt batching."""
+"""Autoregressive decoding, H-LPT CUDA Graph stepping, and SOMA v8.2 Self-Calibrated Auto-Breadth/Temp/Verifier.
+
+When `model.cfg.use_self_calibration` is enabled (SOMA v8.2):
+  - Per-token temperature is learned inside `adapter.temp_head` -> sampling runs directly at `T = 1.0` (zero Entropix curve!).
+  - Auto-Breadth & `<THINK>` gating are read directly from `model.meta_head` (`argmax` over `{1, 2, 4}` and `think_logit > 0`).
+  - Multi-branch ranking uses `model.value_head` (internal learned verifier, zero extra forward passes!).
+  - Multi-branch exploration uses SOMA's own learned heteroscedastic `langevin_sigma` (`init_noise_std = 0.0`).
+
+Older v8.1 checkpoints (`use_self_calibration=False`) remain 100% supported via clean fallback.
+"""
 
 from __future__ import annotations
 
@@ -20,16 +29,18 @@ DEFAULT_STOP_IDS = (Tok.EOS_ID, Tok.END_ID)
 
 _STRUCTURAL_IDS = (Tok.PAD_ID, Tok.BOS_ID, Tok.UNK_ID, Tok.SYS_ID, Tok.USER_ID, Tok.ASST_ID, Tok.CTX_ID, Tok.END_CTX_ID)
 
+# Legacy v8.1 fallback weights (unused when `use_self_calibration=True`)
 _W_VARENTROPY = 0.10
 _W_RESIDUAL = 1.0
 _W_BREVITY = 0.15
 _W_UNFINISHED = 0.5
-_BREADTH_NOISE = 0.12
+_BREADTH_NOISE_LEGACY = 0.12
+_BREADTH_TIERS = (1, 2, 4)
 
 
 @dataclass
 class Telemetry:
-    """What the SOMA v8 organism looked like while producing the first token."""
+    """What the SOMA v8.2 organism looked like while producing the first token."""
 
     eff_loops: float = 0.0
     surprise_lr: float = 0.0
@@ -40,6 +51,7 @@ class Telemetry:
     alive_shares: List[float] = field(default_factory=lambda: [1.0])
     loop_trace: List[LoopTraceStep] = field(default_factory=list)
     gng_edges: Optional[List[Tuple[int, int]]] = None
+    plasmid_shares: Optional[List[List[float]]] = None   # (K, M) orbiting plasmid routing shares at token 0
     chosen_breadth: int = 1
     breadth_reason: str = ""
     temp_mode: str = ""
@@ -59,7 +71,7 @@ TokenCallback = Callable[[int, Telemetry], None]
 
 
 class _Branch:
-    """One candidate reply and the running statistics used to rank it against its siblings."""
+    """One candidate reply and the running statistics / internal value scores used to rank it."""
 
     def __init__(self) -> None:
         self.ids: List[int] = []
@@ -67,6 +79,9 @@ class _Branch:
         self.pruned = False
         self.logprob = self.varentropy = self.residual = self.atp_cost = 0.0
         self.steps = 0
+        self.value_sum = 0.0
+        self.last_value = 0.0
+        self.value_steps = 0
 
     def record(self, logprob: float, varentropy: float, residual: float, atp_cost: float = 0.0) -> None:
         self.logprob += logprob
@@ -75,7 +90,15 @@ class _Branch:
         self.atp_cost += atp_cost
         self.steps += 1
 
-    def score(self, typical_length: float) -> float:
+    def record_value(self, value: float) -> None:
+        self.value_sum += value
+        self.last_value = value
+        self.value_steps += 1
+
+    def score(self, typical_length: float, use_learned_value: bool = False) -> float:
+        if use_learned_value and self.value_steps > 0:
+            mean_val = self.value_sum / float(self.value_steps)
+            return 0.5 * mean_val + 0.5 * self.last_value - (0.0 if self.finished else _W_UNFINISHED)
         n = max(self.steps, 1)
         brevity = max(0.0, typical_length / max(len(self.ids), 1) - 1.0)
         return (
@@ -87,7 +110,9 @@ class _Branch:
         )
 
 
-def _niche_capped_prune(branches: List[_Branch], max_per_niche: int = 1, keep_min: int = 2) -> None:
+def _niche_capped_prune(
+    branches: List[_Branch], use_learned_value: bool = False, max_per_niche: int = 1, keep_min: int = 2
+) -> None:
     active = [i for i, b in enumerate(branches) if not b.finished and not b.pruned and len(b.ids) >= 6]
     if len(active) <= keep_min:
         return
@@ -102,7 +127,7 @@ def _niche_capped_prune(branches: List[_Branch], max_per_niche: int = 1, keep_mi
     for group in niches.values():
         if len(group) <= max_per_niche:
             continue
-        ranked = sorted(group, key=lambda i: branches[i].score(typical), reverse=True)
+        ranked = sorted(group, key=lambda i: branches[i].score(typical, use_learned_value), reverse=True)
         for drop_idx in ranked[max_per_niche:]:
             if survivors <= keep_min:
                 break
@@ -126,7 +151,7 @@ def _uncertainty(logits: torch.Tensor) -> _Uncertainty:
     return _Uncertainty(log_p, entropy.squeeze(-1), varentropy)
 
 
-def _adaptive_temperature(
+def _legacy_adaptive_temperature(
     norm_entropy: float,
     varentropy: float,
     thinking: bool,
@@ -134,35 +159,20 @@ def _adaptive_temperature(
     branch_idx: int,
     n_branches: int,
 ) -> float:
-    """Entropix-style + `<THINK>`-aware dynamic per-token temperature in [0.0, 0.85].
-
-    - Branch 0 of multi-branch search stays sharp MAP (`0.0` during/after `<THINK>`, low in chat).
-    - Confident post-`<THINK>` tokens (numbers, recalled names/codes) snap to ~0.10 so answers never flip.
-    - Open-ended casual chat smoothly rises to ~0.55..0.82 for natural human-like variety.
-    """
+    """Fallback temperature curve used ONLY for older v8.1 checkpoints without `adapter.temp_head`."""
     if n_branches > 1 and branch_idx == 0:
         if thinking or after_think:
             return 0.0
         return max(0.0, min(0.35, 1.2 * (norm_entropy - 0.10)))
-
     if thinking:
         if n_branches == 1:
-            t = 0.10 + 0.65 * norm_entropy + (0.06 if varentropy >= 1.5 else 0.0)
-            return max(0.10, min(0.35, t))
-        t = 0.35 + 0.10 * (branch_idx - 1) + 0.45 * norm_entropy
-        return max(0.35, min(0.75, t))
-
+            return max(0.10, min(0.35, 0.10 + 0.65 * norm_entropy + (0.06 if varentropy >= 1.5 else 0.0)))
+        return max(0.35, min(0.75, 0.35 + 0.10 * (branch_idx - 1) + 0.45 * norm_entropy))
     if after_think:
         if norm_entropy < 0.14 and varentropy < 0.9:
             return 0.10 if branch_idx == 0 else min(0.30, 0.15 + 0.05 * branch_idx)
-        t = 0.15 + 1.25 * norm_entropy + (0.06 * branch_idx if n_branches > 1 else 0.0)
-        return max(0.15, min(0.60, t))
-
-    # Everyday open-ended chat outside <THINK>
-    if norm_entropy < 0.10 and varentropy < 0.8:
-        base = 0.18
-    else:
-        base = 0.18 + 1.85 * norm_entropy
+        return max(0.15, min(0.60, 0.15 + 1.25 * norm_entropy + (0.06 * branch_idx if n_branches > 1 else 0.0)))
+    base = 0.18 if (norm_entropy < 0.10 and varentropy < 0.8) else (0.18 + 1.85 * norm_entropy)
     if n_branches > 1 and branch_idx >= 1:
         base += 0.07 * branch_idx + (0.06 if varentropy >= 2.0 else 0.0)
     return max(0.15, min(0.82, base))
@@ -177,7 +187,7 @@ def _penalize_repetition(logits: torch.Tensor, recent: Sequence[int], penalty: f
 
 
 def _block_repeat_ngrams(logits: torch.Tensor, seq: Sequence[int], n: int = 4) -> None:
-    """Block repeated n-grams in the final reply (`n=4` stops word loops while allowing 10000 under single-digit BPE)."""
+    """Format guardrail: block repeated 4-grams in final reply (stops word loops while allowing 10000)."""
     if n < 2 or len(seq) < n - 1:
         return
     prefix = tuple(seq[-(n - 1) :])
@@ -218,6 +228,9 @@ def _telemetry(
                 if adj[i][j]:
                     edges.append((i, j))
     null_w = 0.0 if out.null_weight is None else float(out.null_weight[0].float().mean().item())
+    p_shares: Optional[List[List[float]]] = None
+    if out.plasmid_weights is not None and out.plasmid_weights.ndim == 4:
+        p_shares = [[round(v, 3) for v in row] for row in out.plasmid_weights[0].float().mean(dim=-1).tolist()]
     return Telemetry(
         eff_loops=round(out.eff_loops, 2),
         surprise_lr=round(out.surprise_lr, 3),
@@ -228,6 +241,7 @@ def _telemetry(
         alive_shares=[round(v, 3) for v in out.alive_weights[0].float().mean(dim=-1).tolist()],
         loop_trace=out.loop_trace,
         gng_edges=edges if edges else None,
+        plasmid_shares=p_shares,
         chosen_breadth=chosen_breadth,
         breadth_reason=breadth_reason,
         temp_mode=temp_mode,
@@ -275,7 +289,7 @@ def _can_use_static_runner(
 
 
 class _CortexStaticStepRunner:
-    """Zero-allocation, fixed-shape single-token SOMA v8 cortex runner with automatic CUDA Graph replay."""
+    """Zero-allocation, fixed-shape single-token SOMA v8.2 cortex runner (RIM + Orbiting Plasmids) with CUDA Graph replay."""
 
     def __init__(
         self,
@@ -301,6 +315,8 @@ class _CortexStaticStepRunner:
         self.raw_layers = [getattr(layer, "_orig_mod", layer) for layer in model.core_layers]
         self.raw_motor = getattr(model.motor, "_orig_mod", model.motor)
         self.has_ep = model.memory.episodic is not None and model.ep_loop_gate is not None
+        # PA2 Orbiting Cortical Plasmids run inside the captured graph too (same math as the full forward)
+        self.has_plasmids = model.plasmids_per_cell > 0 and model.plasmid_down is not None
         self.use_shared_kv = bool(model.cfg.use_shared_kv)
         self.n_kv_sets = 1 if self.use_shared_kv else total_loops
 
@@ -381,6 +397,7 @@ class _CortexStaticStepRunner:
                 h = h_base
                 alive_s = h_base.new_ones((self.n_branches, model.num_cells, 1)) / float(model.num_cells)
 
+            plasmid_w = model._route_plasmids(h_base[:, 0], alive_s) if self.has_plasmids else None
             t_scale, e_gain = model._route_epigenetic_gains(alive_s, gains)
             kv_slot = 0 if self.use_shared_kv else step
             write_kv = (step == 0) or (not self.use_shared_kv)
@@ -392,6 +409,8 @@ class _CortexStaticStepRunner:
                     self.in_pos, self.in_prev_pos, kv_valid,
                     self.in_tok_valid, False, t_scale if layer.is_dam else None, write_kv=write_kv,
                 )
+                if plasmid_w is not None:
+                    h = model._apply_plasmids(h, plasmid_w, idx)
 
             if self.has_ep and self.in_ep_keys is not None and self.in_ep_vals is not None and self.in_ep_mask is not None:
                 ep_delta, _ = model.memory.episodic.read_lsr2(
@@ -516,6 +535,8 @@ def _get_static_runner(
         model.cell_key.data_ptr(),
         model.cell_down.data_ptr(),
         model.cell_up.data_ptr(),
+        0 if model.plasmid_down is None else model.plasmid_down.data_ptr(),
+        0 if model.plasmid_up is None else model.plasmid_up.data_ptr(),
     )
     key = (model.num_cells, n_branches, total_loops, max_buf, act_dtype, out_dtype, use_amp, amp_dtype, ptr_sig)
     cache = _STATIC_RUNNERS.get(model)
@@ -717,7 +738,6 @@ def _decode_branches_fast(
             rec_pos += 1
 
             hit_end_think = emit & (tokens == Tok.END_THINK_ID)
-            # Clear repetition window right after </THINK> so copied answers/numbers/names are NEVER penalized!
             recent = torch.where(hit_end_think.unsqueeze(1), neg1_t, recent)
             hit_think = emit & (tokens == Tok.THINK_ID)
             closed_think = closed_think | hit_end_think
@@ -781,6 +801,10 @@ def _decode_branches(
     think_budget = max_new_tokens // 2 if max_think_tokens is None else max_think_tokens
 
     has_auto_temp = any(t is None for t in temperatures)
+    has_learned_temp = getattr(model.adapter, "temp_head", None) is not None
+    has_learned_meta = getattr(model, "meta_head", None) is not None
+    has_learned_value = getattr(model, "value_head", None) is not None
+
     kv_cached = (
         use_cache
         and "forward" not in model.__dict__
@@ -816,7 +840,7 @@ def _decode_branches(
         forbidden += [Tok.THINK_ID, Tok.END_THINK_ID]
     n_forced = len(branches[0].ids)
     log_vocab = math.log(max(2, model.cfg.vocab_size))
-    temp_mode_str = "auto" if has_auto_temp else f"{float(temperatures[0] or 0.0):.2f}"
+    temp_mode_str = ("learned" if has_learned_temp else "auto") if has_auto_temp else f"{float(temperatures[0] or 0.0):.2f}"
 
     if mem_state is not None:
         mem_state = mem_state.detach().to(device).expand(n_branches)
@@ -824,7 +848,7 @@ def _decode_branches(
     cache = None
     telemetry = Telemetry(chosen_breadth=n_branches, breadth_reason=breadth_reason, temp_mode=temp_mode_str)
     prune_step = max(8, max_new_tokens // 3)
-    p_think_0 = 0.0
+    allow_think_step0 = True
     was_training = model.training
     model.eval()
     try:
@@ -835,7 +859,7 @@ def _decode_branches(
             if all(b.finished for b in branches):
                 break
             if diversity_prune and n_branches >= 4 and step == prune_step:
-                _niche_capped_prune(branches, max_per_niche=1, keep_min=2)
+                _niche_capped_prune(branches, use_learned_value=has_learned_value, max_per_niche=1, keep_min=2)
                 if all(b.finished for b in branches):
                     break
 
@@ -852,6 +876,7 @@ def _decode_branches(
                         )
                     cache = out.cache
                     all_logits = out.logits[:, -1].float()
+                    val_step = None if out.value_pred is None else out.value_pred[:, -1].float().tolist()
                 else:
                     inp = torch.tensor(
                         [[Tok.PAD_ID if b.finished else b.ids[-1]] for b in branches], device=device
@@ -863,6 +888,7 @@ def _decode_branches(
                     )
                     cache = out.cache
                     all_logits = out.logits[:, 0].float()
+                    val_step = None if out.value_pred is None else out.value_pred[:, 0].float().tolist()
             else:
                 width = max(len(b.ids) for b in branches)
                 window = torch.tensor(
@@ -874,14 +900,21 @@ def _decode_branches(
                     langevin_temp=langevin_temp,
                 )
                 last = torch.tensor([len(prompt_ids) + len(b.ids) - 1 for b in branches], device=device)
-                all_logits = out.logits[torch.arange(n_branches, device=device), last].float()
+                idx_b = torch.arange(n_branches, device=device)
+                all_logits = out.logits[idx_b, last].float()
+                val_step = None if out.value_pred is None else out.value_pred[idx_b, last].float().tolist()
 
             if step == 0:
                 telemetry = _telemetry(model, out, n_branches, breadth_reason, temp_mode_str)
 
             log_probs, entropies, varentropy = _uncertainty(all_logits)
-            if step == 0:
-                p_think_0 = 0.0 if think_mode == "off" else float(log_probs[0, Tok.THINK_ID].exp().item())
+            if step == 0 and think_mode == "auto":
+                if has_learned_meta and out.meta_logits is not None:
+                    # Learned 0.5 boundary (`think_logit > 0`) from SOMA's own meta_head!
+                    allow_think_step0 = float(out.meta_logits[0, -1, 0].item()) > 0.0
+                else:
+                    allow_think_step0 = float(log_probs[0, Tok.THINK_ID].exp().item()) >= 0.35
+
             residuals = out.fp_residual_per_sample.tolist()
             atp_costs = (
                 out.atp_cost_per_sample.tolist() if out.atp_cost_per_sample is not None else [0.0] * n_branches
@@ -890,6 +923,9 @@ def _decode_branches(
             for i, b in enumerate(branches):
                 if b.finished:
                     continue
+                if step >= 1 and val_step is not None:
+                    b.record_value(float(val_step[i]))
+
                 after_think = Tok.END_THINK_ID in b.ids
                 thinking = (Tok.THINK_ID in b.ids) and (not after_think)
                 just_closed_think = bool(b.ids) and b.ids[-1] == Tok.END_THINK_ID
@@ -902,10 +938,9 @@ def _decode_branches(
                     logits[Tok.END_THINK_ID] = float("-inf")
                 if step > 0 or thinking or after_think:
                     logits[Tok.THINK_ID] = float("-inf")
-                elif think_mode == "auto" and i > 0 and p_think_0 < 0.15:
+                elif think_mode == "auto" and not allow_think_step0:
                     logits[Tok.THINK_ID] = float("-inf")
 
-                # Reset repetition penalty window right after </THINK> so copied answers are NEVER penalized!
                 recent_seq = b.ids[b.ids.index(Tok.END_THINK_ID) + 1 :] if after_think else b.ids
                 _penalize_repetition(logits, recent_seq[-48:], repetition_penalty)
                 if no_repeat_ngram >= 2 and not thinking:
@@ -916,14 +951,19 @@ def _decode_branches(
                 else:
                     t_spec = temperatures[i]
                     if t_spec is None:
-                        step_temp = _adaptive_temperature(
-                            float(entropies[i]) / log_vocab,
-                            float(varentropy[i]),
-                            thinking=thinking,
-                            after_think=after_think,
-                            branch_idx=i,
-                            n_branches=n_branches,
-                        )
+                        if has_learned_temp:
+                            # v8.2: logits are already calibrated per-token by `adapter.temp_head`!
+                            # Branch 0 stays greedy MAP during/after <THINK> when multi-branch; else pure T=1.0.
+                            step_temp = 0.0 if (n_branches > 1 and i == 0 and (thinking or after_think)) else 1.0
+                        else:
+                            step_temp = _legacy_adaptive_temperature(
+                                float(entropies[i]) / log_vocab,
+                                float(varentropy[i]),
+                                thinking=thinking,
+                                after_think=after_think,
+                                branch_idx=i,
+                                n_branches=n_branches,
+                            )
                     else:
                         step_temp = float(t_spec)
                     token = _sample(logits, step_temp, top_p)
@@ -950,9 +990,12 @@ def _probe_auto_breadth(
     think_mode: str,
     use_cache: bool,
 ) -> Tuple[int, str, Optional[SOMAOutput]]:
-    """Run 1 fast prefill probe (~5ms) to choose breadth in {1, 2, 4} from SOMA's own intrinsic signals.
+    """Run 1 fast prefill probe (~5ms) to choose breadth in {1, 2, 4}.
 
-    When `chosen_breadth == 1`, returns the prefill `SOMAOutput` so `_decode_branches` reuses it with 0ms waste!
+    - SOMA v8.2 (`model.meta_head` present): reads SOMA's own learned `meta_head` directly (`argmax` over `{1, 2, 4}`
+      and `think_logit > 0`), with ZERO external thresholds!
+    - SOMA v8.1 fallback: uses intrinsic `p_think` / `fp_0` / `ve_0` signals.
+    When `chosen_breadth == 1`, returns `prefill_out` so `_decode_branches` reuses it with 0ms waste.
     """
     if think_mode == "on":
         return 4, "auto:think=on", None
@@ -977,29 +1020,35 @@ def _probe_auto_breadth(
     finally:
         model.train(was_training)
 
+    # SOMA v8.2: 100% learned Metacognitive Controller (`meta_head`) — zero hardcoded thresholds!
+    if model.meta_head is not None and out.meta_logits is not None:
+        meta_last = out.meta_logits[0, -1].float()
+        think_logit = float(meta_last[0].item())
+        p_meta_think = 0.0 if think_mode == "off" else float(torch.sigmoid(meta_last[0]).item())
+        tier = int(meta_last[1:4].argmax().item())
+        chosen = _BREADTH_TIERS[tier]
+        if think_mode == "off" and chosen == 4:
+            chosen = 2
+        if chosen == 1:
+            return 1, f"meta:fast(t={p_meta_think:.0%})", (out if kv_cached else None)
+        tag = f"meta:t={p_meta_think:.0%}" if think_logit > 0.0 else f"meta:hard(t={p_meta_think:.0%})"
+        return chosen, tag, None
+
+    # Legacy v8.1 fallback (when loading older checkpoints without `meta_head`)
     last_logits = out.logits[:, -1].float()
     log_p, _, ve = _uncertainty(last_logits)
     p_think = 0.0 if think_mode == "off" else float(log_p[0, Tok.THINK_ID].exp().item())
     ve_0 = float(ve[0].item())
     fp_0 = float(out.fp_residual_per_sample[0].item())
-    sig_0 = float(out.langevin_sigma)
 
-    if p_think >= 0.45:
+    if p_think >= 0.50:
         return 4, f"auto:think={p_think:.0%}", None
     if fp_0 >= 0.08:
         return 4, f"auto:fp={fp_0:.3f}", None
-    if sig_0 >= 0.020:
-        return 4, f"auto:sig={sig_0:.3f}", None
-    if p_think >= 0.15 and ve_0 >= 2.8:
-        return 4, f"auto:think+ve={ve_0:.1f}", None
-
-    if p_think >= 0.15:
+    if p_think >= 0.35:
         return 2, f"auto:think={p_think:.0%}", None
     if fp_0 >= 0.045:
         return 2, f"auto:fp={fp_0:.3f}", None
-    if p_think >= 0.05 and ve_0 >= 3.2:
-        return 2, f"auto:ve={ve_0:.1f}", None
-
     return 1, f"auto:fast(ve={ve_0:.1f})", (out if kv_cached else None)
 
 
@@ -1022,6 +1071,7 @@ def generate_batch(
 ) -> List[Generation]:
     if not temperatures:
         return []
+    use_val = getattr(model, "value_head", None) is not None and not fast_rollout
     branches, telemetry = _decode_branches(
         model, prompt_ids, list(temperatures), 0.0, max_new_tokens, mem_state, loops, top_p,
         repetition_penalty, 0, forced_cell, think_mode, max_think_tokens, stop_ids, None,
@@ -1033,7 +1083,7 @@ def generate_batch(
             gen_ids=b.ids,
             ended_naturally=b.finished and not b.pruned,
             fp_residual=b.residual / max(b.steps, 1),
-            score=b.score(typical),
+            score=b.score(typical, use_learned_value=use_val),
             telemetry=telemetry,
             atp_cost=b.atp_cost / max(b.steps, 1),
         )
@@ -1139,8 +1189,10 @@ def generate(
     use_cache: bool = True,
     langevin_temp: Optional[float] = None,
 ) -> Generation:
-    """Generate one reply with Auto-Breadth escalation, Auto-Temperature, and 4-gram anti-repetition."""
+    """Generate one reply using SOMA v8.2's internal learned `meta_head`, `temp_head`, `value_head` & `langevin_sigma`."""
     device = next(model.parameters()).device
+    use_self_cal = bool(model.cfg.use_self_calibration)
+    use_val = getattr(model, "value_head", None) is not None
 
     prefill_out: Optional[SOMAOutput] = None
     breadth_reason = ""
@@ -1167,11 +1219,18 @@ def generate(
     noise: Union[float, torch.Tensor] = 0.0
     l_temp: Optional[Union[float, torch.Tensor]] = langevin_temp
     if n_breadth > 1:
-        noise = torch.full((n_breadth,), _BREADTH_NOISE, device=device)
-        noise[0] = 0.0
-        if l_temp is None and model.cfg.use_stochastic_loops:
-            l_temp = torch.ones((n_breadth,), device=device)
-            l_temp[0] = 0.0
+        if use_self_cal and model.cfg.use_stochastic_loops:
+            # v8.2: 100% learned heteroscedastic Langevin exploration (no hardcoded external noise!)
+            noise = 0.0
+            if l_temp is None:
+                l_temp = torch.ones((n_breadth,), device=device)
+                l_temp[0] = 0.0
+        else:
+            noise = torch.full((n_breadth,), _BREADTH_NOISE_LEGACY, device=device)
+            noise[0] = 0.0
+            if l_temp is None and model.cfg.use_stochastic_loops:
+                l_temp = torch.ones((n_breadth,), device=device)
+                l_temp[0] = 0.0
 
     branches, telemetry = _decode_branches(
         model, prompt_ids, temp_list, noise, max_new_tokens, mem_state, loops, top_p,
@@ -1182,7 +1241,7 @@ def generate(
 
     candidates = [b for b in branches if not b.pruned] or branches
     typical = float(torch.tensor([len(b.ids) for b in candidates], dtype=torch.float32).median())
-    scores = [b.score(typical) for b in candidates]
+    scores = [b.score(typical, use_learned_value=use_val) for b in candidates]
     best = max(range(len(candidates)), key=scores.__getitem__)
     winner = candidates[best]
     if n_breadth > 1 and on_token is not None:
@@ -1208,6 +1267,9 @@ class ResponseScore(NamedTuple):
     diff_loss: Optional[torch.Tensor] = None
     dam_sparsity_loss: Optional[torch.Tensor] = None
     per_token_ce: Optional[torch.Tensor] = None
+    meta_logits: Optional[torch.Tensor] = None
+    value_pred: Optional[torch.Tensor] = None
+    plasmid_weights: Optional[torch.Tensor] = None     # (B, K, M, T-1) orbiting plasmid routing (for RL-ATP)
 
 
 def score_responses(
@@ -1236,4 +1298,5 @@ def score_responses(
     return ResponseScore(
         sum_lp / mask.sum(dim=1).clamp(min=1.0), sum_lp, entropy, token_lp, mask,
         out.alive_weights, out.diff_loss, out.dam_sparsity_loss, (-token_lp).detach(),
+        out.meta_logits, out.value_pred, out.plasmid_weights,
     )

@@ -30,6 +30,11 @@ DEFAULT_EVO_PREFIXES: Tuple[str, ...] = (
     "cell_down",
     "cell_up",
     "cell_ws_proj",
+    # PA2 orbiting plasmids: routing genome (orbit keys, biases, cortical layer gates) + LoRA output U
+    "plasmid_key",
+    "plasmid_bias",
+    "plasmid_layer_gate",
+    "plasmid_up",
     "workspace.",
     "infiloop_",
     "sigma_down.",

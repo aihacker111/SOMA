@@ -560,6 +560,14 @@ PRETRAIN_SOURCES: Tuple[Source, ...] = (
            (HubDataset("derek-thomas/ScienceQA", no_decode_columns=("image",)),), 0.06, 0.06),
     Source("math-reasoning", "MIT/CC-BY-4.0", metamath_text,
            (HubDataset("meta-math/MetaMathQA"),), 0.10, 0.10),
+    # SOMA v8.2 PA2 (2B-token pretrain): clean GSM-style word problems so math stays plentiful after the small
+    # sources (TinyDialogues, ScienceQA, MetaMathQA-GSM) run dry. train_5M is a fair downsample of the 14M set
+    # (~1/3 GSM8K-derived), so it holds several hundred million filtered tokens; the mixer prints the real count
+    # if it is ever exhausted. Fallbacks: the full 14M `train` split, then `train_1M`.
+    Source("openmath2-text", "CC-BY-4.0", openmath2_text,
+           (HubDataset("nvidia/OpenMathInstruct-2", split="train_5M"),
+            HubDataset("nvidia/OpenMathInstruct-2", split="train"),
+            HubDataset("nvidia/OpenMathInstruct-2", split="train_1M")), 0.06, 0.10),
 )
 SYNTHETIC_SHARE = 0.08  # structured planning tasks (arithmetic, word_math, var_track, logic, grounded_ctx)
 

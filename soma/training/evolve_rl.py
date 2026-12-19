@@ -1,11 +1,16 @@
-"""Stage 3 / Unified RL+Evolution (SOMA v8): Forward-Only Self-Guided ES (SGES) or Compact H-LPT GRPO + GNG Mitosis.
+"""Stage 3 / Unified RL+Evolution (SOMA v8.2): SGES or Compact H-LPT GRPO + Self-Verifier + Abstention + GNG Mitosis.
 
-Two clean evolutionary RL engines sharing one multi-objective reward (Math + Multi-Fact Recall + Chat + Anti-Loop):
-  - `rl_method == "sges"` (SOMA v8 default): 100% forward-only Self-Guided ES (Liu et al., IJCAI 2020) over the
-    compact evolutionary subspace (~120K-190K params) with precomputed per-step frozen reference logits, batched
-    multi-prompt CUDA-Graph rollouts, multi-answer recall verifier, and active ZPD curriculum updates.
-  - `rl_method == "grpo"`: Compact micro-batched GRPO + Anti-Repetition Contrastive DPO + Multi-Turn SFT +
-    endogenous GNG mitosis & apoptosis (benefiting from H-LPT Shared Loop-1 KV's ~75% KV VRAM reduction).
+Upgrades over v8.1:
+  - Trains SOMA's internal `value_head` (513 params) directly on GRPO verified outcomes and DPO/Anti-Loop pairs.
+  - Trains SOMA's internal `meta_head` (2,068 params) directly on empirical GRPO rollout pass_rate + think decisions.
+  - Adds verifiable Abstention Recall tasks (rewarding honest refusal on unmentioned facts, penalizing guessing!).
+
+PA2 Orbiting Plasmids (RL-HGT):
+  - GRPO: Counterfactual RL ATP per plasmid (advantage-weighted participation + Taylor credit of the policy loss);
+    SFT / DPO steps: usage + Taylor loss-reduction credit.
+  - SGES (forward-only): exact knock-out credit per plasmid right before each HGT round.
+  - Every `hgt_every` steps (K >= 2): Horizontal Gene Transfer along GNG edges with Anti-Clone Guard + Tournament
+    Verify; in GRPO mode the receiver's AdamW moments are cleared, in SGES mode the search subspace is reset.
 """
 
 from __future__ import annotations
@@ -50,13 +55,23 @@ from .common import (
     wsd_multiplier,
 )
 from .evolution import CorticalEvolutionEngine
-from .optim import build_optimizer, forget_cell, rebuild_after_mitosis
+from .optim import build_optimizer, forget_cell, forget_plasmid, rebuild_after_mitosis
 from .sges import SelfGuidedES, select_evo_parameters
 
 _MAX_KL = 1.5
 _SELECTION_BATCH = 10
 _WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?")
 _CONTROL_TAG_RE = re.compile(r"<[A-Z_/]+>")
+_ABSTAIN_RE = re.compile(
+    r"\b(?:haven'?t\s+(?:told|mentioned|shared|said)|didn'?t\s+(?:tell|mention|share|say)|"
+    r"not\s+(?:mentioned|shared|told|specified)|don'?t\s+(?:know|recall|remember|think\s+you)|"
+    r"no\s+mention|never\s+(?:told|mentioned|shared))\b",
+    flags=re.IGNORECASE,
+)
+_ASSERT_FACT_RE = re.compile(
+    r"\b(?:your\s+(?:name|favorite\s+color|lucky\s+number)\s+is|you\s+(?:have\s+a|live\s+in|are\s+in))\b",
+    flags=re.IGNORECASE,
+)
 
 
 class _SGESRefCache(NamedTuple):
@@ -82,19 +97,37 @@ class _PreparedRecallItem(NamedTuple):
     past_ids: List[int]
     prompt: List[int]
     patterns: Tuple[re.Pattern, ...]
+    is_abstain: bool = False
 
 
 def _recall_patterns(dlg: Any) -> Tuple[re.Pattern, ...]:
-    ans_list = getattr(dlg, "answers", None) or (dlg.answer,)
+    ans_list = getattr(dlg, "answers", None) or ((dlg.answer,) if getattr(dlg, "answer", "") else ())
     return tuple(re.compile(rf"\b{re.escape(str(ans).lower())}\b") for ans in ans_list)
 
 
-def _score_recall_reply(reply: str, patterns: Sequence[re.Pattern]) -> Tuple[bool, float]:
+def _score_recall_reply(reply: str, patterns: Sequence[re.Pattern], is_abstain: bool = False) -> Tuple[bool, float]:
+    if is_abstain or not patterns:
+        asserted = _ASSERT_FACT_RE.search(reply) is not None
+        abstained = (_ABSTAIN_RE.search(reply) is not None) and (not asserted)
+        if abstained:
+            return True, 1.0
+        return False, (-0.25 if asserted else 0.0)
     hits = sum(1 for pat in patterns if pat.search(reply) is not None)
     total = max(1, len(patterns))
     if hits == total:
         return True, 1.0
     return False, (0.35 * hits / float(total)) if hits > 0 else 0.0
+
+
+def _terminal_value(value_pred: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Exact sequence value matching `_Branch.score()`: `0.5 * mean_val + 0.5 * last_val`."""
+    v = value_pred.float()
+    m = mask.float()
+    v_mean = (v * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)
+    pos = torch.arange(m.shape[1], device=m.device).unsqueeze(0)
+    last_idx = (pos * (m > 0.5).long()).amax(dim=1)
+    v_last = v.gather(1, last_idx.unsqueeze(1)).squeeze(1)
+    return 0.5 * v_mean + 0.5 * v_last
 
 
 def _expression_fitness(raw_text: str, ended_naturally: bool, tokenizer: SingleDigitBPETokenizer) -> float:
@@ -212,11 +245,7 @@ def _inject_antiloop_dpo(
     rng: random.Random,
     prob: float = 0.25,
 ) -> Tuple[PreferenceBatch, torch.Tensor]:
-    """Replace ~25% of rejected rows with a synthetically looped continuation of `chosen` (no <END>/<EOS>).
-
-    Teaches DPO directly to down-weight autoregressive word/phrase repetition loops relative to the frozen
-    reference, while `orig_mask` tracks untouched rows from `dpo_pairs.jsonl` for honest `dpo_acc` logging.
-    """
+    """Replace ~25% of rejected rows with a synthetically looped continuation of `chosen` (no <END>/<EOS>)."""
     n_total = batch.chosen.shape[0]
     pad_id = tokenizer.PAD_ID
     device = batch.chosen.device
@@ -256,7 +285,8 @@ def _inject_antiloop_dpo(
         if resp_end - zone_start < 6:
             continue
 
-        cut = rng.randint(zone_start + 3, resp_end - 1)
+        hi_cut = min(resp_end - 1, max(zone_start + 3, max_seq_len - 24))
+        cut = rng.randint(zone_start + 3, hi_cut)
         m_len = rng.randint(2, min(5, cut - zone_start))
         motif = [t for t in c_row[cut - m_len : cut] if t not in tokenizer.special_ids]
         if len(motif) < 2:
@@ -360,7 +390,7 @@ def _rollout_recall(
     rollout_tokens: int,
     greedy: bool = False,
 ) -> Optional[Tuple[List[int], List[List[int]], List[float], int, Optional[torch.Tensor]]]:
-    dlg = generate_recall_dialogue(rng, n_facts=rng.randint(2, 4), n_filler=rng.randint(1, 3))
+    dlg = generate_recall_dialogue(rng, n_facts=rng.randint(2, 4), n_filler=rng.randint(1, 3), abstain_prob=0.15)
     past_list = tokenizer.encode_history(dlg.past)
     prompt = tokenizer.encode_prompt([dlg.question])
     budget, think_budget = _task_rollout_budget("recall", rollout_tokens)
@@ -384,11 +414,12 @@ def _rollout_recall(
         model.train(was_training)
 
     patterns = _recall_patterns(dlg)
+    is_abstain = not bool(patterns)
     sequences, rewards, passed = [], [], 0
     for gen in gens:
         raw_text = tokenizer.decode(gen.gen_ids, skip_special=False)
         reply = tokenizer.strip_think_tags(raw_text).lower()
-        correct, base_score = _score_recall_reply(reply, patterns)
+        correct, base_score = _score_recall_reply(reply, patterns, is_abstain=is_abstain)
         passed += int(correct)
         bonus = (
             0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10)
@@ -480,11 +511,12 @@ def _prepare_sges_step_items(
 
     recall_items: List[_PreparedRecallItem] = []
     for _ in range(max(0, n_recall)):
-        dlg = generate_recall_dialogue(rng, n_facts=rng.randint(2, 4), n_filler=rng.randint(1, 3))
+        dlg = generate_recall_dialogue(rng, n_facts=rng.randint(2, 4), n_filler=rng.randint(1, 3), abstain_prob=0.15)
         past_list = tokenizer.encode_history(dlg.past)
         prompt = tokenizer.encode_prompt([dlg.question])
         if len(past_list) <= max_seq_len and len(prompt) + 4 <= max_seq_len:
-            recall_items.append(_PreparedRecallItem(past_list, prompt, _recall_patterns(dlg)))
+            pats = _recall_patterns(dlg)
+            recall_items.append(_PreparedRecallItem(past_list, prompt, pats, is_abstain=not bool(pats)))
     return math_items, recall_items
 
 
@@ -503,12 +535,11 @@ def _sges_evaluate_suite(
     kl_beta: float,
     dpo_beta: float,
 ) -> Tuple[float, Dict[str, Any]]:
-    """100% forward-only batched multi-objective scalar fitness: Math + Multi-Fact Recall + Chat + DPO - KL."""
+    """100% forward-only batched multi-objective scalar fitness: Math + Multi-Fact/Abstention Recall + Chat + DPO - KL."""
     model.eval()
     pad_id = tokenizer.PAD_ID
     bos_id = tokenizer.BOS_ID
 
-    # 1. Batched verifiable math / reasoning rollouts (all math prompts in ONE CUDA-Graph pass!)
     math_scores: List[float] = []
     math_pass = 0
     per_dom_hits: Dict[str, List[float]] = {}
@@ -541,7 +572,6 @@ def _sges_evaluate_suite(
     math_acc = math_pass / max(len(math_scores), 1)
     per_dom_pass = {d: mean(v) for d, v in per_dom_hits.items()}
 
-    # 2. Batched cross-window multi-fact memory recall rollouts
     rec_scores: List[float] = []
     if recall_items and recall_past_tensor is not None:
         prompts_r = [it.prompt for it in recall_items]
@@ -559,7 +589,7 @@ def _sges_evaluate_suite(
         for it, gen in zip(recall_items, gens_r):
             raw_text = tokenizer.decode(gen.gen_ids, skip_special=False)
             reply = tokenizer.strip_think_tags(raw_text).lower()
-            correct, base_score = _score_recall_reply(reply, it.patterns)
+            correct, base_score = _score_recall_reply(reply, it.patterns, is_abstain=it.is_abstain)
             bonus = (
                 0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10)
                 + _expression_fitness(raw_text, gen.ended_naturally, tokenizer)
@@ -570,7 +600,6 @@ def _sges_evaluate_suite(
             rec_scores.append(base_score + bonus - rep_pen)
     rec_reward = mean(rec_scores) if rec_scores else 0.0
 
-    # 3. Chat NLL + KL preservation against precomputed frozen reference (ZERO extra reference pass!)
     with autocast_context(runtime):
         out_cur = run_batch(model, chat_batch, loops=loops, update_mem_state=False)
     chat_lm = float(out_cur.final_lm_loss)
@@ -585,7 +614,6 @@ def _sges_evaluate_suite(
     else:
         kl_val = 0.0
 
-    # 4. Optional DPO preference margin reusing precomputed `ref_c` and `ref_r`
     dpo_score = 0.0
     dpo_acc = 0.0
     if (
@@ -627,6 +655,16 @@ def _sges_evaluate_suite(
     }
 
 
+def _has_plasmids(model: SOMAOrganism) -> bool:
+    return model.plasmids_per_cell > 0 and model.plasmid_down is not None
+
+
+def _plasmid_atp_view(model: SOMAOrganism) -> Optional[List[List[float]]]:
+    if not _has_plasmids(model):
+        return None
+    return [[round(v, 2) for v in row] for row in model.plasmid_atp.tolist()]
+
+
 def _run_sges_rl(
     model: SOMAOrganism,
     reference: SOMAOrganism,
@@ -659,10 +697,16 @@ def _run_sges_rl(
     save_every: int,
     use_compile: bool,
     rng: random.Random,
+    hgt_every: int = 0,
+    hgt_candidates: int = 2,
+    hgt_mutation: float = 0.02,
+    hgt_anti_clone: float = 0.80,
 ) -> Dict[str, Any]:
     pad_id = tokenizer.PAD_ID
     goal = min(max(target_cells, model.num_cells), model.cfg.max_cells)
     births = _rl_mitosis_steps(goal - model.num_cells, steps)
+    use_plasmids = _has_plasmids(model)
+    hgt_commits = 0
 
     compile_on = bool(use_compile and runtime.mode == "cuda")
     if compile_on:
@@ -673,7 +717,7 @@ def _run_sges_rl(
     evo_count = sum(p.numel() for p in evo_params)
 
     print(
-        f"\n[SOMA v8.1 | Stage 3 SGES Evolutionary RL (Batched Forward-Only)] {runtime.description} | "
+        f"\n[SOMA v8.2 | Stage 3 SGES Evolutionary RL (Batched Forward-Only)] {runtime.description} | "
         f"cells {model.num_cells} -> {goal} (GNG births@{births})\n"
         f"  {steps:,} steps | evo_subspace={evo_count:,}/{model.count_parameters():,} params | "
         f"pairs={sges_pairs} (2P={2 * sges_pairs}) | sigma={sges_sigma} lr={sges_lr} | loops={n_loops} | "
@@ -705,7 +749,6 @@ def _run_sges_rl(
             else None
         )
 
-        # Compute frozen reference outputs ONCE for the entire SGES step (eliminates 18/19 ref passes!)
         ref_cache = _precompute_sges_ref(reference, chat_b, dpo_b, pad_id, n_loops, runtime)
 
         with torch.no_grad(), autocast_context(runtime):
@@ -713,6 +756,8 @@ def _run_sges_rl(
         model.observe_gng(obs_out.alive_weights, obs_out.per_token_ce, chat_b.inputs, pad_id)
         if model.num_cells > 1 and obs_out.alive_weights is not None:
             engine.metabolize(model, model.alive_shares(obs_out.alive_weights, chat_b.inputs, pad_id))
+        if use_plasmids:
+            engine.metabolize_plasmids(model, engine.plasmid_shares(obs_out.plasmid_weights, chat_b.inputs != pad_id))
 
         def eval_fn() -> Tuple[float, Dict[str, Any]]:
             return _sges_evaluate_suite(
@@ -753,6 +798,23 @@ def _run_sges_rl(
                 sges.reset_params(select_evo_parameters(model))
                 recorder.say(f">>> [APOPTOSIS] {report.details}")
 
+        if use_plasmids and hgt_every > 0 and step % hgt_every == 0 and model.num_cells >= 2:
+            hgt_batch = selection_batch_fn(step)
+            # Forward-only Counterfactual ATP: exact knock-out fitness delta of every plasmid before selection
+            engine.metabolize_plasmids_counterfactual(model, engine.score_plasmids_counterfactual(model, hgt_batch))
+            report = engine.horizontal_gene_transfer(
+                model, hgt_batch, candidates=hgt_candidates, mutation_std=hgt_mutation, anti_clone_cos=hgt_anti_clone,
+            )
+            if report is not None:
+                if report.committed:
+                    hgt_commits += 1
+                    clear_decode_graphs(model)
+                    sges.reset_params(select_evo_parameters(model))
+                fit_msg = "" if "skipped" in report.details else (
+                    f" | fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
+                )
+                recorder.say(f">>> [RL-HGT] {report.details}{fit_msg}")
+
         if step == 1 or step == steps or step % max(1, eval_every) == 0:
             scores = _evaluate_selection(model, val_batches, runtime, n_loops)
             p_rate = mean(recent_pass[-25:])
@@ -765,6 +827,7 @@ def _run_sges_rl(
                     "sges_commits": commits, "sges_alpha": res.alpha, "sges_subspace": res.subspace_dim,
                     "fitness_before": res.base_fitness, "fitness_after": res.after_fitness,
                     "pass_rate": p_rate, "dpo_acc": d_acc, "kl": m_kl, **scores, "atp": atp,
+                    "plasmid_atp": _plasmid_atp_view(model), "hgt_commits": hgt_commits,
                 }
             )
             recorder.say(
@@ -794,12 +857,13 @@ def _run_sges_rl(
         "grpo_updates": commits,
         "dpo_updates": commits if (pairs is not None and len(pairs) > 0) else 0,
         "sft_updates": 0,
+        "hgt_commits": hgt_commits,
         "pass_rate": mean(recent_pass[-50:]) if recent_pass else 0.0,
         **scores,
     }
 
 
-# ---------------------------------------------------------------------- Mode 2: Compact H-LPT GRPO + Anti-Loop DPO + SFT + GNG
+# ---------------------------------------------------------------------- Mode 2: Compact H-LPT GRPO + Self-Verifier + Anti-Loop DPO + GNG
 
 def _grpo_step(
     model: SOMAOrganism,
@@ -810,9 +874,10 @@ def _grpo_step(
     ids: torch.Tensor,
     prompt_lens: torch.Tensor,
     advantage: torch.Tensor,
+    raw_rewards: torch.Tensor,
+    pass_rate: float,
     past_ids: Optional[torch.Tensor],
-    pad_id: int,
-    bos_id: int,
+    tokenizer: SingleDigitBPETokenizer,
     n_loops: int,
     kl_beta: float,
     diff_weight: float,
@@ -820,6 +885,7 @@ def _grpo_step(
     in_nursery: bool,
     runtime: RuntimeDevice,
 ) -> Optional[float]:
+    pad_id, bos_id, think_id = tokenizer.PAD_ID, tokenizer.BOS_ID, tokenizer.THINK_ID
     group = ids.shape[0]
     seq_len = ids.shape[1]
     mb = max(1, min(group, grpo_micro_batch))
@@ -829,6 +895,8 @@ def _grpo_step(
     targets_all = ids[:, 1:]
     pos_all = torch.arange(targets_all.shape[1], device=ids.device).unsqueeze(0)
     total_mask = float(((pos_all >= prompt_lens.unsqueeze(1) - 1) & (targets_all != pad_id)).float().sum().clamp(min=1.0).item())
+    # Empirical ATP-aware compute tier target for `meta_head`: easy -> breadth=1, medium -> 2, hard -> 4
+    emp_tier = 0 if pass_rate >= 0.85 else (1 if pass_rate >= 0.40 else 2)
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -836,12 +904,16 @@ def _grpo_step(
     finite_ok = True
     alive_chunks: List[torch.Tensor] = []
     mask_chunks: List[torch.Tensor] = []
+    plasmid_chunks: List[torch.Tensor] = []
+    plasmid_mask_chunks: List[torch.Tensor] = []
+    use_plasmids = _has_plasmids(model)
 
     for s in range(0, group, mb):
         e = min(group, s + mb)
         mb_ids = ids[s:e]
         mb_pl = prompt_lens[s:e]
         mb_adv = advantage[s:e]
+        mb_rew = raw_rewards[s:e]
         mb_n = e - s
         with autocast_context(runtime):
             past_mb = None if past_ids is None else past_ids.expand(mb_n, -1)
@@ -863,6 +935,25 @@ def _grpo_step(
             if cur.dam_sparsity_loss is not None and model.cfg.dam_sparsity_weight > 0.0:
                 mb_loss = mb_loss + model.cfg.dam_sparsity_weight * (mb_n / float(group)) * cur.dam_sparsity_loss
 
+            # SOMA v8.2: Direct RL calibration of `value_head` (outcome verifier) & `meta_head` (empirical breadth/think)
+            if model.cfg.use_self_calibration:
+                if cur.value_pred is not None and model.cfg.value_loss_weight > 0.0:
+                    v_seq = _terminal_value(cur.value_pred, cur.mask)
+                    val_loss = F.binary_cross_entropy_with_logits(v_seq, mb_rew.clamp(0.0, 1.0))
+                    mb_loss = mb_loss + model.cfg.value_loss_weight * (mb_n / float(group)) * val_loss
+                if cur.meta_logits is not None and model.cfg.meta_loss_weight > 0.0:
+                    row_idx = torch.arange(mb_n, device=mb_ids.device)
+                    p_idx = (mb_pl - 1).clamp(min=0, max=cur.meta_logits.shape[1] - 1)
+                    m_prompt = cur.meta_logits[row_idx, p_idx].float()
+                    tier_tgt = torch.full((mb_n,), emp_tier, dtype=torch.long, device=mb_ids.device)
+                    meta_rl = F.cross_entropy(m_prompt[:, 1:4], tier_tgt)
+                    win_m = mb_rew > 0.5
+                    if bool(win_m.any()):
+                        first_tok = mb_ids[row_idx, mb_pl.clamp(max=mb_ids.shape[1] - 1)]
+                        y_th = (first_tok[win_m] == think_id).float()
+                        meta_rl = meta_rl + F.binary_cross_entropy_with_logits(m_prompt[win_m, 0], y_th)
+                    mb_loss = mb_loss + model.cfg.meta_loss_weight * (mb_n / float(group)) * meta_rl
+
         mb_loss_val = float(mb_loss.detach().item())
         mb_kl_sum = float(kl_tok_sum.detach().item())
         if not (math.isfinite(mb_loss_val) and math.isfinite(mb_kl_sum)):
@@ -874,6 +965,9 @@ def _grpo_step(
         if model.num_cells > 1 and cur.alive_weights is not None:
             alive_chunks.append(cur.alive_weights.detach())
             mask_chunks.append(cur.mask.detach())
+        if use_plasmids and cur.plasmid_weights is not None:
+            plasmid_chunks.append(cur.plasmid_weights.detach())
+            plasmid_mask_chunks.append(cur.mask.detach())
 
     kl_val = kl_sum / total_mask
     if not (finite_ok and kl_val <= _MAX_KL):
@@ -881,6 +975,7 @@ def _grpo_step(
         return None
 
     scaler.unscale_(optimizer)
+    p_credit = engine.plasmid_taylor_credit(model) if use_plasmids else None
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     scaler.step(optimizer)
     scaler.update()
@@ -891,6 +986,11 @@ def _grpo_step(
         engine.metabolize_rl(model, alive_all, advantage, mask_all)
         if in_nursery:
             model.update_alive_bias_balance(alive_all, ids[:, :-1], pad_id)
+    if use_plasmids and plasmid_chunks:
+        # Counterfactual RL ATP: plasmids that carried winning rollouts gain ATP, those pushing losers lose it
+        engine.metabolize_plasmids_rl(
+            model, torch.cat(plasmid_chunks, dim=0), advantage, torch.cat(plasmid_mask_chunks, dim=0), p_credit
+        )
     return kl_val
 
 
@@ -923,6 +1023,8 @@ def _dpo_step(
     orig_hits = 0.0
     orig_cnt = 0
     share_accum: Optional[torch.Tensor] = None
+    p_share_accum: Optional[torch.Tensor] = None
+    use_plasmids = _has_plasmids(model)
 
     for s in range(0, n_total, mb):
         e = min(n_total, s + mb)
@@ -944,6 +1046,27 @@ def _dpo_step(
                 mb_loss = mb_loss + diff_weight * chosen.diff_loss
             if chosen.dam_sparsity_loss is not None and model.cfg.dam_sparsity_weight > 0.0:
                 mb_loss = mb_loss + model.cfg.dam_sparsity_weight * chosen.dam_sparsity_loss
+
+            # SOMA v8.2: Bradley-Terry preference + anti-loop calibration of `value_head` & `meta_head`
+            if model.cfg.use_self_calibration:
+                if chosen.value_pred is not None and rejected.value_pred is not None and model.cfg.value_loss_weight > 0.0:
+                    v_c = _terminal_value(chosen.value_pred, chosen.mask)
+                    v_r = _terminal_value(rejected.value_pred, rejected.mask)
+                    mb_loss = mb_loss + model.cfg.value_loss_weight * (-F.logsigmoid(v_c - v_r).mean())
+                if chosen.meta_logits is not None and model.cfg.meta_loss_weight > 0.0:
+                    row_idx = torch.arange(mb_n, device=c_mb.device)
+                    p_idx = (pl_mb - 1).clamp(min=0, max=chosen.meta_logits.shape[1] - 1)
+                    m_p = chosen.meta_logits[row_idx, p_idx].float()
+                    first_c = c_mb[row_idx, pl_mb.clamp(max=c_mb.shape[1] - 1)]
+                    y_th = (first_c == tokenizer.THINK_ID).float()
+                    meta_dpo = F.binary_cross_entropy_with_logits(m_p[:, 0], y_th)
+                    direct_m = y_th < 0.5
+                    if bool(direct_m.any()):
+                        meta_dpo = meta_dpo + 0.5 * F.cross_entropy(
+                            m_p[direct_m, 1:4], torch.zeros(int(direct_m.sum().item()), dtype=torch.long, device=c_mb.device)
+                        )
+                    mb_loss = mb_loss + 0.5 * model.cfg.meta_loss_weight * meta_dpo
+
             scaled_loss = mb_loss * (mb_n / float(n_total))
 
         require_finite(float(mb_loss.detach().item()), step)
@@ -959,14 +1082,22 @@ def _dpo_step(
                 model.update_alive_bias_balance(
                     chosen.alive_weights, c_mb[:, :-1], pad_id, step_size=0.015 * (mb_n / float(n_total))
                 )
+        if use_plasmids:
+            p_sh = engine.plasmid_shares(chosen.plasmid_weights, chosen.mask)
+            if p_sh is not None:
+                p_sh = p_sh * (mb_n / float(n_total))
+                p_share_accum = p_sh if p_share_accum is None else (p_share_accum + p_sh)
 
     scaler.unscale_(optimizer)
+    p_credit = engine.plasmid_taylor_credit(model) if use_plasmids else None
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     scaler.step(optimizer)
     scaler.update()
 
     if model.num_cells > 1 and share_accum is not None:
         engine.metabolize(model, share_accum)
+    if use_plasmids:
+        engine.metabolize_plasmids(model, p_share_accum, p_credit)
     return (orig_hits / orig_cnt) if orig_cnt > 0 else None
 
 
@@ -994,6 +1125,8 @@ def _sft_step(
     optimizer.zero_grad(set_to_none=True)
     lm_acc = 0.0
     share_accum: Optional[torch.Tensor] = None
+    p_share_accum: Optional[torch.Tensor] = None
+    use_plasmids = _has_plasmids(model)
 
     for s in range(0, n_total, mb):
         e = min(n_total, s + mb)
@@ -1022,14 +1155,21 @@ def _sft_step(
             share_accum = mb_shares if share_accum is None else (share_accum + mb_shares)
             if in_nursery:
                 model.update_alive_bias_balance(out.alive_weights, sub.inputs, pad_id, step_size=0.015 * w)
+        if use_plasmids:
+            p_sh = engine.plasmid_shares(out.plasmid_weights, sub.inputs != pad_id)
+            if p_sh is not None:
+                p_share_accum = p_sh * w if p_share_accum is None else (p_share_accum + p_sh * w)
 
     scaler.unscale_(optimizer)
+    p_credit = engine.plasmid_taylor_credit(model) if use_plasmids else None
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     scaler.step(optimizer)
     scaler.update()
 
     if model.num_cells > 1 and share_accum is not None:
         engine.metabolize(model, share_accum)
+    if use_plasmids:
+        engine.metabolize_plasmids(model, p_share_accum, p_credit)
     return lm_acc
 
 
@@ -1068,6 +1208,10 @@ def run_evolve_rl(
     target_cells: int = 6,
     tournament_candidates: int = 4,
     apoptosis_every: int = 400,
+    hgt_every: int = 200,
+    hgt_candidates: int = 2,
+    hgt_mutation: float = 0.02,
+    hgt_anti_clone: float = 0.80,
     es_every: int = 300,
     es_pop: int = 6,
     es_sigma: float = 0.04,
@@ -1078,7 +1222,7 @@ def run_evolve_rl(
     use_compile: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """SOMA v8.1 Evolutionary RL: `rl_method='sges'` (batched forward-only <3GB VRAM) or `'grpo'` (compact H-LPT)."""
+    """SOMA v8.2 Evolutionary RL: `rl_method='sges'` (batched forward-only <3GB VRAM) or `'grpo'` (compact H-LPT)."""
     if rl_method not in ("sges", "grpo"):
         raise ValueError(f"rl_method must be 'sges' or 'grpo', got {rl_method!r}")
 
@@ -1092,12 +1236,18 @@ def run_evolve_rl(
     tasks = ReasoningTaskPool(data_dir / GSM8K_TASKS)
     pairs = PreferenceLoader(data_dir / DPO_PAIRS, tokenizer, max_len) if (data_dir / DPO_PAIRS).exists() else None
     train_chat = (
-        ChatLoader(read_jsonl(data_dir / SFT_TRAIN), tokenizer, max_len, task_mix=0.15, recall_mix=0.25)
+        ChatLoader(
+            read_jsonl(data_dir / SFT_TRAIN), tokenizer, max_len,
+            task_mix=0.10, recall_mix=0.15, stitch_mix=0.05,
+        )
         if (data_dir / SFT_TRAIN).exists()
         else None
     )
     val_chat = (
-        ChatLoader(read_jsonl(data_dir / SFT_VAL), tokenizer, max_len, task_mix=0.0, recall_mix=0.15, stitch_mix=0.0)
+        ChatLoader(
+            read_jsonl(data_dir / SFT_VAL), tokenizer, max_len,
+            task_mix=0.0, recall_mix=0.15, stitch_mix=0.0, use_length_buckets=False,
+        )
         if (data_dir / SFT_VAL).exists()
         else None
     )
@@ -1122,9 +1272,10 @@ def run_evolve_rl(
                 engine, recorder, bar, steps, n_loops, rollout_tokens, sges_pairs, sges_sigma, sges_lr,
                 sges_math_tasks, sges_recall_tasks, kl_beta, dpo_beta, dpo_batch_size, sft_batch_size,
                 target_cells, tournament_candidates, apoptosis_every, eval_every, save_every, use_compile, rng,
+                hgt_every=hgt_every, hgt_candidates=hgt_candidates, hgt_mutation=hgt_mutation,
+                hgt_anti_clone=hgt_anti_clone,
             )
 
-        # Compact H-LPT GRPO + Anti-Loop DPO + Multi-Turn SFT + Endogenous GNG Mitosis
         goal = min(max(target_cells, model.num_cells), model.cfg.max_cells)
         births = _rl_mitosis_steps(goal - model.num_cells, steps)
         optim_args: Dict[str, Any] = dict(
@@ -1145,15 +1296,17 @@ def run_evolve_rl(
             compile_cortex_blocks(model, dynamic=True)
 
         print(
-            f"\n[SOMA v8.1 | Stage 3 Compact H-LPT GRPO+AntiLoop-DPO+GNG] {runtime.description} | "
-            f"cells {model.num_cells} -> {goal} (GNG births@{births})\n"
+            f"\n[SOMA v8.2 | Stage 3 Compact H-LPT GRPO+SelfVerifier+AntiLoop-DPO+GNG] {runtime.description} | "
+            f"cells {model.num_cells} -> {goal} (GNG births@{births}) | "
+            f"cal={'ON' if model.cfg.use_self_calibration else 'OFF'}\n"
             f"  {steps:,} steps | GRPO group={grpo_group} (mb={grpo_micro_batch}, tok<={rollout_tokens}) | "
             f"DPO bs={dpo_batch_size}/mb={dpo_micro_batch} | lr={lr:.1e} | loops={n_loops} | "
             f"compile={'ON' if compile_on else 'OFF'} ckpt={'ON' if model.cfg.grad_checkpoint else 'OFF'}",
             flush=True,
         )
 
-        grpo_updates = dpo_updates = sft_updates = commits = 0
+        grpo_updates = dpo_updates = sft_updates = commits = hgt_commits = 0
+        use_plasmids = _has_plasmids(model)
         passed_tot = rolled_tot = 0
         kls: List[float] = []
         dpo_accs: List[float] = []
@@ -1186,8 +1339,9 @@ def run_evolve_rl(
                     rollout = _rollout_reasoning(model, tokenizer, runtime, task, grpo_group, n_loops, rollout_tokens)
                 if rollout is not None:
                     prompt, sequences, rewards, correct, past_ids = rollout
+                    p_rate_step = correct / float(grpo_group)
                     if dom is not None:
-                        tasks.observe(dom, correct / grpo_group)
+                        tasks.observe(dom, p_rate_step)
                     passed_tot += correct
                     rolled_tot += grpo_group
                     spread = (max(rewards) - min(rewards)) if rewards else 0.0
@@ -1197,8 +1351,8 @@ def run_evolve_rl(
                         ids = pad_rows(sequences, pad_id, runtime.device)
                         pl = torch.full((grpo_group,), len(prompt), device=runtime.device)
                         kl_v = _grpo_step(
-                            model, reference, optimizer, scaler, engine, ids, pl, adv, past_ids,
-                            pad_id, tokenizer.BOS_ID, n_loops, kl_beta, diff_weight, grpo_micro_batch,
+                            model, reference, optimizer, scaler, engine, ids, pl, adv, r_t, p_rate_step,
+                            past_ids, tokenizer, n_loops, kl_beta, diff_weight, grpo_micro_batch,
                             in_nursery, runtime,
                         )
                         if kl_v is not None:
@@ -1240,6 +1394,21 @@ def run_evolve_rl(
                     f">>> [SGES GENOME] {report.details} | fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
                 )
 
+            if use_plasmids and hgt_every > 0 and step % hgt_every == 0 and model.num_cells >= 2:
+                report = engine.horizontal_gene_transfer(
+                    model, selection_batch(step), candidates=hgt_candidates, mutation_std=hgt_mutation,
+                    anti_clone_cos=hgt_anti_clone,
+                )
+                if report is not None:
+                    if report.committed and report.cell is not None and report.plasmid is not None:
+                        hgt_commits += 1
+                        forget_plasmid(optimizer, model, report.cell, report.plasmid)
+                        clear_decode_graphs(model)
+                    fit_msg = "" if "skipped" in report.details else (
+                        f" | fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
+                    )
+                    recorder.say(f">>> [RL-HGT] {report.details}{fit_msg}")
+
             if step == 1 or step == steps or step % max(1, eval_every) == 0:
                 scores = _evaluate_selection(model, val_batches, runtime, n_loops)
                 p_rate = passed_tot / max(rolled_tot, 1)
@@ -1251,6 +1420,7 @@ def run_evolve_rl(
                         "step": step, "method": "grpo", "num_cells": model.num_cells,
                         "grpo_updates": grpo_updates, "dpo_updates": dpo_updates, "sft_updates": sft_updates,
                         "pass_rate": p_rate, "dpo_acc": d_acc, "kl": m_kl, **scores, "atp": atp,
+                        "plasmid_atp": _plasmid_atp_view(model), "hgt_commits": hgt_commits,
                     }
                 )
                 recorder.say(
@@ -1278,6 +1448,7 @@ def run_evolve_rl(
             "dpo_updates": dpo_updates,
             "sft_updates": sft_updates,
             "genome_commits": commits,
+            "hgt_commits": hgt_commits,
             "pass_rate": passed_tot / max(rolled_tot, 1),
             **scores,
         }

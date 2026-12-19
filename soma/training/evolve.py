@@ -1,4 +1,12 @@
-"""Stage 2 (SOMA v8): Attractor Shaping (FPF + Noise + Replay), Clean Multi-Turn Chat/Memory SFT & GNG Mitosis."""
+"""Stage 2 (SOMA v8.2 PA2): Attractor Shaping (FPF + Replay), Self-Calibration, Multi-Turn SFT, GNG Mitosis & Plasmid HGT.
+
+PA2 Orbiting Plasmids in Stage 2:
+  - Every optimizer step: plasmid ATP <- usage share + Taylor loss-reduction credit `-<dL/dU_cp, U_cp>` (free: read
+    from the gradients after `unscale_`, before `step`).
+  - Every `hgt_every` steps (K >= 2): Horizontal Gene Transfer along GNG edges (weakest plasmid <- mutated copy of
+    the strongest neighbor plasmid), Anti-Clone Guard (cos > 0.80 skipped), Tournament Verify on the held-out
+    selection batch (commit only if fitness does not drop), then the receiver's AdamW moments are cleared.
+"""
 
 from __future__ import annotations
 
@@ -29,7 +37,7 @@ from .common import (
     wsd_multiplier,
 )
 from .evolution import CorticalEvolutionEngine
-from .optim import build_optimizer, forget_cell, rebuild_after_mitosis
+from .optim import build_optimizer, forget_cell, forget_plasmid, rebuild_after_mitosis
 from .replay import CorticalReplayPool
 
 _EVAL_BATCHES = 6
@@ -51,15 +59,23 @@ def _mitosis_steps(births: int, total_steps: int) -> List[int]:
 
 @torch.no_grad()
 def evaluate_chat(
-    model: SOMAOrganism, loader: ChatLoader, runtime: RuntimeDevice, batch_size: int
+    model: SOMAOrganism,
+    loader: ChatLoader,
+    runtime: RuntimeDevice,
+    batch_size: int,
+    tokenizer: SingleDigitBPETokenizer,
 ) -> Dict[str, float]:
-    """Held-out loss on pure real conversations and on cross-window memory splits (low-VRAM streaming eval)."""
+    """Held-out loss on pure real conversations & cross-window memory splits (low-VRAM streaming eval + meta_acc)."""
     was_training = model.training
     model.eval()
+    pad_id = tokenizer.PAD_ID
+    asst_id = tokenizer.ASST_ID
+    think_id = tokenizer.THINK_ID
     scores: Dict[str, float] = {}
     for prefix, with_context in (("val_lm", False), ("val_lm_memory", True)):
         rng = random.Random(EVAL_SEED)
-        lm_vals, mid_vals, fp_vals, mi_vals, no_mem_vals, ep_vals = [], [], [], [], [], []
+        lm_vals, mid_vals, fp_vals, mi_vals, sig_vals = [], [], [], [], []
+        no_mem_vals, ep_vals, think_acc_vals = [], [], []
         for _ in range(_EVAL_BATCHES):
             batch = loader.next_batch(batch_size, runtime.device, rng, with_context)
             with autocast_context(runtime):
@@ -74,6 +90,13 @@ def evaluate_chat(
                         mid_vals.append(float(out.mid_lm_loss))
                     fp_vals.append(out.fp_residual)
                     mi_vals.append(out.mi_xc)
+                    sig_vals.append(out.langevin_sigma)
+                    if out.meta_logits is not None:
+                        asst_m = (batch.inputs == asst_id) & (batch.targets != -100) & (batch.targets != pad_id)
+                        if bool(asst_m.any()):
+                            pred_th = out.meta_logits[..., 0][asst_m] > 0.0
+                            gold_th = batch.targets[asst_m] == think_id
+                            think_acc_vals.append(float((pred_th == gold_th).float().mean().item()))
                     del out
         scores[prefix] = mean(lm_vals)
         if with_context and no_mem_vals:
@@ -83,6 +106,9 @@ def evaluate_chat(
             scores["val_mid_lm"] = mean(mid_vals) if mid_vals else scores[prefix]
             scores["fp_residual"] = mean(fp_vals)
             scores["mi_xc"] = mean(mi_vals)
+            scores["langevin_sigma"] = mean(sig_vals)
+            if think_acc_vals:
+                scores["meta_think_acc"] = mean(think_acc_vals)
     model.train(was_training)
     return scores
 
@@ -118,13 +144,17 @@ def run_evolution(
     es_pop: int = 6,
     es_sigma: float = 0.04,
     apoptosis_every: int = 800,
+    hgt_every: int = 400,
+    hgt_candidates: int = 2,
+    hgt_mutation: float = 0.02,
+    hgt_anti_clone: float = 0.80,
     replay_every: int = 5,
     eval_every: int = 400,
     save_every: int = 400,
     use_compile: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Stage 2: Clean Multi-Turn Chat/Memory/Reasoning SFT + Fixed-Point Forcing + NCA Replay + GNG Mitosis."""
+    """Stage 2: Clean Multi-Turn Chat/Memory/Reasoning SFT + Self-Calibration + FPF + Replay + GNG Mitosis + HGT."""
     rng = random.Random(seed)
     model.to(runtime.device)
     pad_id = tokenizer.PAD_ID
@@ -147,6 +177,7 @@ def run_evolution(
     steps = resolve_steps(steps, epochs, steps_per_epoch)
     goal = min(max(target_cells, model.num_cells), model.cfg.max_cells)
     births = _mitosis_steps(goal - model.num_cells, steps)
+    use_plasmids = model.plasmids_per_cell > 0 and model.plasmid_down is not None
 
     optim_args: Dict[str, Any] = dict(
         weight_decay=0.02,
@@ -168,8 +199,11 @@ def run_evolution(
         compile_cortex_blocks(model, dynamic=True)
 
     print(
-        f"\n[SOMA v8.1 | Stage 2 Clean Attractor + GNG Mitosis] {runtime.description} | cells {model.num_cells} -> {goal} "
-        f"(GNG births@{births}) | params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
+        f"\n[SOMA v8.2 | Stage 2 Self-Calibrated Attractor + GNG Mitosis] {runtime.description} | "
+        f"cells {model.num_cells} -> {goal} (GNG births@{births}) | "
+        f"params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,} | "
+        f"cal={'ON' if model.cfg.use_self_calibration else 'OFF'} | "
+        f"plasmids={f'{model.plasmids_per_cell}/cell r={model.plasmid_rank} HGT/{hgt_every}' if use_plasmids else 'OFF'}\n"
         f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} clean chats | "
         f"bs={batch_size}x{grad_accum} carry={carry_prob:.0%} stitch={stitch_mix:.0%} task={task_mix:.0%} "
         f"fpf={fpf_prob:.0%}(free={fpf_free_loops}) dsm_eqp=1/{max(1, dsm_eqprop_every)} "
@@ -186,6 +220,7 @@ def run_evolution(
     scores: Dict[str, float] = {}
     train_lm = 0.0
     commits = 0
+    hgt_commits = 0
     aux_stride = max(1, int(dsm_eqprop_every))
     model.train()
     for step in range(1, steps + 1):
@@ -231,9 +266,15 @@ def run_evolution(
         train_lm = float(torch.stack(lm_values).mean().item())
         require_finite(train_lm, step)
         scaler.unscale_(optimizer)
+        p_credit = engine.plasmid_taylor_credit(model) if use_plasmids else None
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(optimizer)
         scaler.update()
+
+        if use_plasmids and last_out is not None and last_batch is not None:
+            engine.metabolize_plasmids(
+                model, engine.plasmid_shares(last_out.plasmid_weights, last_batch.inputs != pad_id), p_credit
+            )
 
         if model.num_cells > 1 and last_out is not None and last_batch is not None and last_out.alive_weights is not None:
             in_apoptosis_window = (
@@ -267,8 +308,23 @@ def run_evolution(
                 f">>> [SGES GENOME] {report.details} | fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
             )
 
+        if use_plasmids and hgt_every > 0 and step % hgt_every == 0 and model.num_cells >= 2:
+            report = engine.horizontal_gene_transfer(
+                model, selection_batch(step), candidates=hgt_candidates, mutation_std=hgt_mutation,
+                anti_clone_cos=hgt_anti_clone,
+            )
+            if report is not None:
+                if report.committed and report.cell is not None and report.plasmid is not None:
+                    hgt_commits += 1
+                    forget_plasmid(optimizer, model, report.cell, report.plasmid)
+                    clear_decode_graphs(model)
+                fit_msg = "" if "skipped" in report.details else (
+                    f" | fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
+                )
+                recorder.say(f">>> [PLASMID HGT] {report.details}{fit_msg}")
+
         if step == 1 or step == steps or step % max(1, eval_every) == 0:
-            scores = evaluate_chat(model, val, runtime, min(batch_size, 16))
+            scores = evaluate_chat(model, val, runtime, min(batch_size, 16), tokenizer)
             shares = [round(v, 3) for v in model.cell_alive_ema.tolist()]
             gng_err = [round(v, 3) for v in model.gng_error.tolist()]
             recorder.log(
@@ -277,14 +333,24 @@ def run_evolution(
                     "train_lm": train_lm, **scores, "alive_shares": shares,
                     "gng_error": gng_err,
                     "atp": [round(v, 2) for v in model.cell_atp.tolist()], "genome_commits": commits,
+                    "plasmid_atp": (
+                        [[round(v, 2) for v in row] for row in model.plasmid_atp.tolist()] if use_plasmids else None
+                    ),
+                    "hgt_commits": hgt_commits,
                     "domain_weights": train.domain_weights,
                 }
+            )
+            cal_str = (
+                f" | meta={scores['meta_think_acc']:.1%} sig={scores.get('langevin_sigma', 0.0):.3f}"
+                if "meta_think_acc" in scores
+                else f" | sig={scores.get('langevin_sigma', 0.0):.3f}"
             )
             recorder.say(
                 f"step {step:5d}/{steps} | K={model.num_cells} | lm={train_lm:.4f} | val={scores['val_lm']:.4f} "
                 f"(mid={scores['val_mid_lm']:.4f}) | mem_val={scores['val_lm_memory']:.4f} "
                 f"(gain={scores.get('mem_gain', 0.0):+.4f}, ep={scores.get('ep_act', 0.0):.3f}) | "
-                f"fp={scores['fp_residual']:.4f} | I(X;C)={scores['mi_xc']:.3f} | alive={shares} | err={gng_err}"
+                f"fp={scores['fp_residual']:.4f} | I(X;C)={scores['mi_xc']:.3f}{cal_str} | "
+                f"alive={shares} | err={gng_err}"
             )
             if model.num_cells == goal:
                 recorder.save_if_best(
@@ -296,5 +362,5 @@ def run_evolution(
     bar.close()
     return {
         "train_lm": train_lm, **scores, "best": recorder.best, "steps": steps,
-        "num_cells": model.num_cells, "genome_commits": commits,
+        "num_cells": model.num_cells, "genome_commits": commits, "hgt_commits": hgt_commits,
     }

@@ -61,7 +61,7 @@ def run_batch(model: SOMAOrganism, batch: Batch, packed: bool = False, **kwargs:
 
 
 def auxiliary_loss(model: SOMAOrganism, out: SOMAOutput) -> torch.Tensor:
-    """Sum of enabled SOMA v8.1 auxiliary losses: DAM sparsity, DSM, Local Symmetric EqProp, Langevin KL, Eq, Ouro."""
+    """Sum of enabled SOMA v8.2 auxiliary losses: DAM sparsity, DSM, EqProp, Langevin, Meta, Value, Plasmid-div, Eq, Ouro."""
     c = model.cfg
     loss = out.lm_loss.new_zeros(()) if out.lm_loss is not None else out.logits.new_zeros(())
     if c.dam_sparsity_weight > 0.0 and out.dam_sparsity_loss is not None:
@@ -72,6 +72,13 @@ def auxiliary_loss(model: SOMAOrganism, out: SOMAOutput) -> torch.Tensor:
         loss = loss + c.eqprop_weight * out.eqprop_loss
     if c.stochastic_kl_weight > 0.0 and out.stochastic_kl_loss is not None:
         loss = loss + c.stochastic_kl_weight * out.stochastic_kl_loss
+    if c.use_self_calibration:
+        if c.meta_loss_weight > 0.0 and out.meta_loss is not None:
+            loss = loss + c.meta_loss_weight * out.meta_loss
+        if c.value_loss_weight > 0.0 and out.value_loss is not None:
+            loss = loss + c.value_loss_weight * out.value_loss
+    if c.plasmid_div_weight > 0.0 and out.plasmid_div_loss is not None:
+        loss = loss + c.plasmid_div_weight * out.plasmid_div_loss
     if c.eq_loss_weight > 0.0 and out.eq_loss is not None:
         loss = loss + c.eq_loss_weight * out.eq_loss
     if c.exit_ent_weight > 0.0 and out.exit_ent_loss is not None:
@@ -160,4 +167,3 @@ def compile_cortex_blocks(model: SOMAOrganism, dynamic: bool = True) -> None:
 def mean(values) -> float:
     values = list(values)
     return sum(values) / max(len(values), 1)
-
