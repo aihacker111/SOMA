@@ -3,10 +3,12 @@
   GatedDeltaFastWeights   Tier-1 O(d) linear working scratchpad with multi-scale retention (half-lives 8..1024),
                           3-tap causal key/query mixing, exact parallel Schur-complement WY solve (training),
                           and exact O(1) single-step recurrence (cached autoregressive decoding).
-  EpisodicLSRMemory       Tier-2 O(e^d) non-parametric Key-Value Episodic DenseAM using compact-support
-                          Epanechnikov LSR2 (arXiv:2506.10801). Fine-grained 16-token chunks are compressed into
-                          unit-RMS keys and values stored in a padding-safe FIFO bank outside the 5M param cap.
-  PBWMWorkingMemory       Optional prefrontal registers (off by default in v6).
+  EpisodicLSRMemory       Tier-2 O(e^d) non-parametric Key-Value Episodic DenseAM using zero-bleed Temporal
+                          Asymmetric Sparsemax (or Epanechnikov LSR2). Fine-grained 16-token chunks are
+                          compressed into unit-RMS keys and values stored in a padding-safe FIFO bank outside
+                          the 5M param cap, with loop-invariant precomputation (`EpisodicReadCache`) and
+                          zero GPU->CPU syncs.
+  PBWMWorkingMemory       Optional prefrontal registers (off by default in v8).
 
 All mechanisms are strictly causal, ignore padding, isolate packed documents at `<BOS>`, and support exact
 incremental caching during generation.
@@ -188,6 +190,25 @@ class SOMAState:
         """Repeat a single-sample state for `batch_size` parallel branches."""
         return self._map(lambda t: t if t.shape[0] == batch_size else t.expand(batch_size, *t.shape[1:]))
 
+    @classmethod
+    def stack(cls, states: List["SOMAState"]) -> "SOMAState":
+        """Concatenate a list of batch-size-1 states along dim 0 (used by batched multi-prompt rollouts)."""
+        def _cat(attr: str) -> Optional[torch.Tensor]:
+            vals = [getattr(s, attr) for s in states]
+            if any(v is None for v in vals):
+                return None
+            return torch.cat(vals, dim=0)
+
+        return cls(
+            fast_weights=_cat("fast_weights"),
+            slots=_cat("slots"),
+            ep_keys=_cat("ep_keys"),
+            ep_vals=_cat("ep_vals"),
+            ep_valid=_cat("ep_valid"),
+            ep_pos=_cat("ep_pos"),
+            ep_step=_cat("ep_step"),
+        )
+
 
 @dataclass
 class DeltaCache:
@@ -208,6 +229,20 @@ class EpisodicCache:
     pending_x: torch.Tensor                     # (B, r, D) where 0 <= r < chunk_size
     ep_pos: Optional[torch.Tensor] = None       # (B, Cap) int64
     ep_step: Optional[torch.Tensor] = None      # (B,) int64
+    pending_valid: Optional[torch.Tensor] = None  # (B, r) bool
+
+
+@dataclass
+class EpisodicReadCache:
+    """Loop-invariant tensors precomputed once per forward pass for multi-head Temporal Sparsemax retrieval."""
+
+    k_rot: torch.Tensor                         # (B, H, M, Dh) float32
+    v_h: torch.Tensor                           # (B, H, M, Dh) act dtype
+    t_cos: Optional[torch.Tensor]               # (B, 1, 1, T, rot_dim//2) float32
+    t_sin: Optional[torch.Tensor]               # (B, 1, 1, T, rot_dim//2) float32
+    recency_penalty: torch.Tensor               # (B, 1, 1, T, M) float32
+    adj_f: Optional[torch.Tensor]               # (B, 1, 1, 1, M-1) float32
+    vis_next: Optional[torch.Tensor]            # (B, 1, 1, T, M-1) float32
 
 
 class MemoryResult(NamedTuple):
@@ -223,6 +258,7 @@ class MemoryResult(NamedTuple):
     ep_bank_valid: Optional[torch.Tensor] = None # (B, M) bool valid slots in bank
     delta_cache: Optional[DeltaCache] = None
     ep_cache: Optional[EpisodicCache] = None
+    ep_read_cache: Optional[EpisodicReadCache] = None
 
 
 def _masked_mean(values: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
@@ -433,6 +469,19 @@ class GatedDeltaFastWeights(nn.Module):
         return fn(q, k, v, log_alpha, beta, state, self.chunk_size, self._tril_mask, self._strict_tril_mask)
 
 
+def _apply_partial_episode_rope_cos_sin(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rot_dim: int
+) -> torch.Tensor:
+    if rot_dim <= 0:
+        return x
+    x_pass = x[..., :-rot_dim]
+    x_rot = x[..., -rot_dim:]
+    half = rot_dim // 2
+    x1, x2 = x_rot[..., :half], x_rot[..., half:]
+    rotated = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+    return torch.cat([x_pass, rotated], dim=-1)
+
+
 def _apply_partial_episode_rope(
     x: torch.Tensor, pos: torch.Tensor, inv_freq: torch.Tensor, rot_dim: int
 ) -> torch.Tensor:
@@ -443,19 +492,13 @@ def _apply_partial_episode_rope(
     """
     if rot_dim <= 0:
         return x
-    # pos: (B, L) -> angles: (B, 1, L, rot_dim/2)
     angles = pos.float().unsqueeze(-1) * inv_freq.float().view(1, 1, -1)
     cos = angles.cos()
     sin = angles.sin()
     while cos.ndim < x.ndim:
         cos = cos.unsqueeze(1)
         sin = sin.unsqueeze(1)
-    x_pass = x[..., :-rot_dim]
-    x_rot = x[..., -rot_dim:]
-    half = rot_dim // 2
-    x1, x2 = x_rot[..., :half], x_rot[..., half:]
-    rotated = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
-    return torch.cat([x_pass, rotated], dim=-1)
+    return _apply_partial_episode_rope_cos_sin(x, cos, sin, rot_dim)
 
 
 def _sparsemax_retrieve_kernel(
@@ -478,6 +521,7 @@ def _sparsemax_retrieve_kernel(
     bank_pos: Optional[torch.Tensor] = None,
     tok_pos: Optional[torch.Tensor] = None,
     bank_valid: Optional[torch.Tensor] = None,
+    precomputed: Optional[EpisodicReadCache] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Zero-bleed Temporal Asymmetric Sparsemax Episodic retrieval with learnable null-slot.
 
@@ -491,11 +535,10 @@ def _sparsemax_retrieve_kernel(
     is_4d = u.ndim == 4
     bsz = key_bank.shape[0]
     m_slots = key_bank.shape[1]
-    k_f = key_bank.float()
-    v_d = val_bank.to(dtype)
 
     if not use_temporal or n_ep_heads <= 1 or raw_recency_decay is None:
         k_d = key_bank.to(dtype)
+        v_d = val_bank.to(dtype)
         if is_4d:
             bsz, k_c, seq_l, dim = u.shape
             u_flat = u.reshape(bsz, k_c * seq_l, dim)
@@ -533,35 +576,50 @@ def _sparsemax_retrieve_kernel(
         seq_l = u.shape[1]
         k_c = 1
         u_f = u.float().view(bsz, seq_l, h_ep, hd).transpose(1, 2).unsqueeze(1)  # (B, 1, H, T, Dh)
-    k_h = k_f.view(bsz, m_slots, h_ep, hd).transpose(1, 2)                       # (B, H, M, Dh)
-    v_h = v_d.view(bsz, m_slots, h_ep, hd).transpose(1, 2)                       # (B, H, M, Dh)
 
-    # Construct episode timestamps if omitted by a direct caller
-    if bank_pos is None:
-        b_pos = torch.arange(1, m_slots + 1, device=u.device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+    if precomputed is not None:
+        k_rot = precomputed.k_rot
+        v_h = precomputed.v_h.to(dtype)
+        if rot_dim > 0 and precomputed.t_cos is not None and precomputed.t_sin is not None:
+            u_rot = _apply_partial_episode_rope_cos_sin(u_f, precomputed.t_cos, precomputed.t_sin, rot_dim)
+        else:
+            u_rot = u_f
+        recency_penalty_5d = precomputed.recency_penalty
+        adj_f_pre = precomputed.adj_f
+        vis_next_pre = precomputed.vis_next
     else:
-        b_pos = bank_pos.to(device=u.device, dtype=torch.long)
-    if tok_pos is None:
-        t_pos = torch.full((bsz, seq_l), m_slots + 1, device=u.device, dtype=torch.long)
-    else:
-        t_pos = tok_pos.to(device=u.device, dtype=torch.long)
+        k_f = key_bank.float()
+        v_d = val_bank.to(dtype)
+        k_h = k_f.view(bsz, m_slots, h_ep, hd).transpose(1, 2)                   # (B, H, M, Dh)
+        v_h = v_d.view(bsz, m_slots, h_ep, hd).transpose(1, 2)                   # (B, H, M, Dh)
 
-    # 1. Decoupled Content (75%) + Relative Episode-RoPE (25%)
-    if rot_dim > 0 and inv_freq is not None:
-        u_rot = _apply_partial_episode_rope(u_f, t_pos, inv_freq, rot_dim)       # (B, K, H, T, Dh)
-        k_rot = _apply_partial_episode_rope(k_h, b_pos, inv_freq, rot_dim)       # (B, H, M, Dh)
-    else:
-        u_rot, k_rot = u_f, k_h
+        if bank_pos is None:
+            b_pos = torch.arange(1, m_slots + 1, device=u.device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+        else:
+            b_pos = bank_pos.to(device=u.device, dtype=torch.long)
+        if tok_pos is None:
+            t_pos = torch.full((bsz, seq_l), m_slots + 1, device=u.device, dtype=torch.long)
+        else:
+            t_pos = tok_pos.to(device=u.device, dtype=torch.long)
+
+        if rot_dim > 0 and inv_freq is not None:
+            u_rot = _apply_partial_episode_rope(u_f, t_pos, inv_freq, rot_dim)   # (B, K, H, T, Dh)
+            k_rot = _apply_partial_episode_rope(k_h, b_pos, inv_freq, rot_dim)   # (B, H, M, Dh)
+        else:
+            u_rot, k_rot = u_f, k_h
+
+        delta_tau = (t_pos.unsqueeze(-1) - b_pos.unsqueeze(1)).clamp(min=0).float()
+        recency_penalty_5d = torch.log1p(delta_tau)[:, None, None, :, :]         # (B, 1, 1, T, M)
+        adj_f_pre = None
+        vis_next_pre = None
 
     dot = torch.einsum("bkhtd,bhmd->bkhtm", u_rot, k_rot)                        # (B, K, H, T, M)
     beta = F.softplus(raw_beta_ep).float().clamp(min=0.5, max=24.0)
     scores = (beta / float(hd)) * dot
 
     # 2. Multi-Head Learned Recency Bias: -lambda_h * log(1 + max(0, tau_now - tau_m))
-    delta_tau = (t_pos.unsqueeze(-1) - b_pos.unsqueeze(1)).clamp(min=0).float()  # (B, T, M)
-    recency_penalty = torch.log1p(delta_tau)                                     # (B, T, M)
     lam = F.softplus(raw_recency_decay.float()).clamp(max=4.0).view(1, 1, h_ep, 1, 1)
-    scores = scores - lam * recency_penalty[:, None, None, :, :]
+    scores = scores - lam * recency_penalty_5d
 
     # 3. Exact per-head Masked Sparsemax + learnable null-slot abstention
     mask = read_mask[:, None, None, :, :].expand(bsz, k_c, h_ep, seq_l, m_slots)
@@ -577,15 +635,21 @@ def _sparsemax_retrieve_kernel(
 
     # 4. Strictly-Causal Asymmetric Temporal Chaining (v_{m-1} <-> v_m <-> v_{m+1}) — zero CPU sync (CUDA Graph safe!)
     if prev_gate is not None and next_gate is not None and m_slots >= 2:
-        b_val = bank_valid if bank_valid is not None else (b_pos > 0)
-        # Adjacent chronological link iff both slots valid and consecutive timestamps (breaks across <BOS> resets!)
-        adj_f = (b_val[:, :-1] & b_val[:, 1:] & (b_pos[:, 1:] == b_pos[:, :-1] + 1)).to(dtype)[:, None, None, None, :]
-        # Predecessor m-1 (automatically causal since m-1 < m and read_mask[:, t, m] already checked)
-        w_prev = w[..., 1:] * adj_f                                              # (B, K, H, T, M-1)
+        if adj_f_pre is not None and vis_next_pre is not None:
+            adj_f = adj_f_pre.to(dtype)
+            vis_next = vis_next_pre.to(dtype)
+        else:
+            b_pos_cur = (
+                torch.arange(1, m_slots + 1, device=u.device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+                if bank_pos is None
+                else bank_pos.to(device=u.device, dtype=torch.long)
+            )
+            b_val = bank_valid if bank_valid is not None else (b_pos_cur > 0)
+            adj_f = (b_val[:, :-1] & b_val[:, 1:] & (b_pos_cur[:, 1:] == b_pos_cur[:, :-1] + 1)).to(dtype)[:, None, None, None, :]
+            vis_next = read_mask[:, :, 1:].to(dtype)[:, None, None, :, :]
+        w_prev = w[..., 1:] * adj_f
         delta_prev = torch.einsum("bkhtm,bhmd->bkthd", w_prev, v_h[:, :, :-1]).reshape(bsz, k_c, seq_l, d_model)
-        # Successor m+1 MUST ALSO be causally visible in read_mask[:, t, m+1] (zero future leakage!)
-        vis_next = read_mask[:, :, 1:].to(dtype)[:, None, None, :, :]            # (B, 1, 1, T, M-1)
-        w_next = w[..., :-1] * adj_f * vis_next                                  # (B, K, H, T, M-1)
+        w_next = w[..., :-1] * adj_f * vis_next
         delta_next = torch.einsum("bkhtm,bhmd->bkthd", w_next, v_h[:, :, 1:]).reshape(bsz, k_c, seq_l, d_model)
         delta = (
             delta_cur
@@ -610,11 +674,6 @@ class EpisodicLSRMemory(nn.Module):
 
     Compresses chunks (from Organ-1 sensory stream or Organ-2 post-cortex settled latents) into unit-RMS keys,
     content values, and monotonic episode timestamps `ep_pos` stored in a padding-safe FIFO bank outside the 5M cap.
-    In `mode="sparsemax"` + `use_temporal=True` (SOMA v8.1 default):
-      - Decoupled Content (75%) + Relative Episode-RoPE (25%) breaks permutation invariance.
-      - Multi-head learned recency bias resolves state overwrites (`x=3 -> x=9`) while preserving long-term facts.
-      - Strictly causal asymmetric chaining (`v_{m-1} <-> v_m <-> v_{m+1}`) enables predecessor/successor sequence recall.
-      - Learnable per-head null-slot gives EXACT 0.0 weight on unrelated past turns (zero cross-turn bleed).
     """
 
     def __init__(
@@ -638,13 +697,11 @@ class EpisodicLSRMemory(nn.Module):
         self.mode = mode
         self.use_temporal = bool(use_temporal) and (mode == "sparsemax")
 
-        # Choose largest valid episodic head count dividing d_model with even head_dim >= 8
         h_ep = max(1, int(n_ep_heads))
         while h_ep > 1 and (d_model % h_ep != 0 or (d_model // h_ep) < 8):
             h_ep -= 1
         self.n_ep_heads = h_ep if self.use_temporal else 1
         self.ep_head_dim = d_model // self.n_ep_heads
-        # Decoupled RoPE: 25% of head_dim (even >= 2) carries relative episode phase; 75% stays pure content
         rot = max(2, (self.ep_head_dim // 4) // 2 * 2) if self.use_temporal else 0
         self.ep_rot_dim = rot if rot <= self.ep_head_dim else 0
         if self.ep_rot_dim > 0:
@@ -661,13 +718,11 @@ class EpisodicLSRMemory(nn.Module):
         )
         self.ep_q_proj = CorticalColumnLinear(d_model, d_model, n_columns, tract_rank, orthogonal=True)
 
-        # Initial beta_ep: ~3.0 + null_logit=1.0 for exact Sparsemax zero-bleed on orthogonal keys (gap >= 1.0)
         init_beta = 3.0 if mode == "sparsemax" else 1.0
         self.raw_beta_ep = nn.Parameter(torch.tensor(math.log(math.expm1(init_beta))))
         if mode == "sparsemax":
             if self.use_temporal and self.n_ep_heads > 1:
                 self.ep_null_logit = nn.Parameter(torch.full((self.n_ep_heads,), 1.0))
-                # Multi-scale recency decays: head 0 ~0.02 (permanent), last head ~0.55 (sharp overwrite recency)
                 init_decays = torch.linspace(0.02, 0.55, self.n_ep_heads)
                 self.raw_recency_decay = nn.Parameter(torch.log(torch.expm1(init_decays.clamp(min=1e-3))))
                 self.ep_prev_gate = nn.Parameter(torch.full((d_model,), 0.15))
@@ -683,6 +738,60 @@ class EpisodicLSRMemory(nn.Module):
             self.ep_prev_gate = None
             self.ep_next_gate = None
         self.ep_gate = nn.Parameter(torch.full((d_model,), 0.20))
+
+    def prepare_read_cache(
+        self,
+        key_bank: torch.Tensor,
+        val_bank: torch.Tensor,
+        read_mask: torch.Tensor,
+        bank_pos: Optional[torch.Tensor],
+        tok_pos: Optional[torch.Tensor],
+        bank_valid: Optional[torch.Tensor],
+        dtype: torch.dtype,
+    ) -> Optional[EpisodicReadCache]:
+        """Precompute loop-invariant rotated keys, RoPE cos/sin, recency penalty, and chain masks once per forward."""
+        if not (self.mode == "sparsemax" and self.use_temporal and self.n_ep_heads > 1 and self.raw_recency_decay is not None):
+            return None
+        bsz, m_slots, _ = key_bank.shape
+        seq_l = read_mask.shape[1]
+        h_ep, hd = self.n_ep_heads, self.ep_head_dim
+        device = key_bank.device
+
+        k_h = key_bank.float().view(bsz, m_slots, h_ep, hd).transpose(1, 2)
+        v_h = val_bank.to(dtype).view(bsz, m_slots, h_ep, hd).transpose(1, 2)
+        b_pos = (
+            torch.arange(1, m_slots + 1, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+            if bank_pos is None
+            else bank_pos.to(device=device, dtype=torch.long)
+        )
+        t_pos = (
+            torch.full((bsz, seq_l), m_slots + 1, device=device, dtype=torch.long)
+            if tok_pos is None
+            else tok_pos.to(device=device, dtype=torch.long)
+        )
+
+        if self.ep_rot_dim > 0 and self._ep_inv_freq.numel() > 0:
+            k_rot = _apply_partial_episode_rope(k_h, b_pos, self._ep_inv_freq, self.ep_rot_dim)
+            t_ang = t_pos.float().unsqueeze(-1) * self._ep_inv_freq.float().view(1, 1, -1)
+            t_cos: Optional[torch.Tensor] = t_ang.cos()[:, None, None, :, :]
+            t_sin: Optional[torch.Tensor] = t_ang.sin()[:, None, None, :, :]
+        else:
+            k_rot = k_h
+            t_cos = t_sin = None
+
+        delta_tau = (t_pos.unsqueeze(-1) - b_pos.unsqueeze(1)).clamp(min=0).float()
+        recency_penalty = torch.log1p(delta_tau)[:, None, None, :, :]
+
+        if self.ep_prev_gate is not None and self.ep_next_gate is not None and m_slots >= 2:
+            b_val = bank_valid if bank_valid is not None else (b_pos > 0)
+            adj_f: Optional[torch.Tensor] = (
+                b_val[:, :-1] & b_val[:, 1:] & (b_pos[:, 1:] == b_pos[:, :-1] + 1)
+            ).float()[:, None, None, None, :]
+            vis_next: Optional[torch.Tensor] = read_mask[:, :, 1:].float()[:, None, None, :, :]
+        else:
+            adj_f = vis_next = None
+
+        return EpisodicReadCache(k_rot, v_h, t_cos, t_sin, recency_penalty, adj_f, vis_next)
 
     def _pool_chunks(
         self, x_chunks: torch.Tensor, writable: torch.Tensor
@@ -743,7 +852,6 @@ class EpisodicLSRMemory(nn.Module):
             if ep_pos is not None:
                 prev_pos = ep_pos.to(device=device, dtype=torch.long)
             else:
-                # Reconstruct monotonic 1..n timestamps for any legacy state lacking ep_pos
                 prev_pos = prev_valid.long().cumsum(dim=1) * prev_valid.long()
             if ep_step is not None:
                 prev_step = ep_step.to(device=device, dtype=torch.long)
@@ -762,7 +870,7 @@ class EpisodicLSRMemory(nn.Module):
         """Compute exact padding-safe, <BOS>-isolated episode timestamps `(new_pos: (B, Nc), tok_pos: (B, T))`."""
         bsz, n_chunks = new_valid.shape
         c_val = new_valid.long()
-        global_cum = c_val.cumsum(dim=1)  # (B, Nc)
+        global_cum = c_val.cumsum(dim=1)
 
         if chunk_doc_id is None or tok_doc_id is None:
             new_pos = (prev_step.unsqueeze(1) + global_cum) * c_val
@@ -770,7 +878,6 @@ class EpisodicLSRMemory(nn.Module):
             tok_pos = prev_step.unsqueeze(1) + excl[:, tok_chunk] + 1
             return new_pos, tok_pos
 
-        # Reset episode clock cleanly at every <BOS> document boundary so packed docs stay 100% isolated
         is_start = torch.zeros_like(chunk_doc_id, dtype=torch.bool)
         is_start[:, 0] = chunk_doc_id[:, 0] > 0
         if n_chunks > 1:
@@ -785,7 +892,6 @@ class EpisodicLSRMemory(nn.Module):
         tok_c_idx = tok_chunk.unsqueeze(0).expand(bsz, -1)
         tok_c_doc = chunk_doc_id.gather(1, tok_c_idx)
         tok_same = tok_c_doc == tok_doc_id
-        # If token precedes a <BOS> inside its chunk, use the preceding chunk's cumulative count for its doc
         prev_c_idx = (tok_c_idx - 1).clamp(min=0)
         prev_c_cum = torch.where(tok_c_idx > 0, within_cum.gather(1, prev_c_idx), torch.zeros_like(tok_c_idx))
         tok_excl = torch.where(tok_same, excl_within.gather(1, tok_c_idx), prev_c_cum)
@@ -803,12 +909,9 @@ class EpisodicLSRMemory(nn.Module):
         bank_pos: Optional[torch.Tensor] = None,
         tok_pos: Optional[torch.Tensor] = None,
         bank_valid: Optional[torch.Tensor] = None,
+        precomputed: Optional[EpisodicReadCache] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Exact compact-support Key-Value Episodic retrieval (Temporal Asymmetric Sparsemax or Epanechnikov LSR2).
-
-        Supports `h` of shape `(B, T, D)` or `(B, K, T, D)`, `key_bank`/`val_bank`: `(B, M, D)`,
-        `read_mask`: `(B, T, M)`. Optional `ep_gain` scales episodic sensitivity.
-        """
+        """Exact compact-support Key-Value Episodic retrieval (Temporal Asymmetric Sparsemax or Epanechnikov LSR2)."""
         q = self.ep_q_proj(h)
         u = unit_rms(q.float()).to(h.dtype)
         if self.mode == "sparsemax" and self.ep_null_logit is not None:
@@ -819,6 +922,7 @@ class EpisodicLSRMemory(nn.Module):
                 raw_recency_decay=self.raw_recency_decay,
                 prev_gate=self.ep_prev_gate, next_gate=self.ep_next_gate,
                 bank_pos=bank_pos, tok_pos=tok_pos, bank_valid=bank_valid,
+                precomputed=precomputed,
             )
         fn = (
             _COMPILED_LSR2_KERNEL
@@ -838,10 +942,7 @@ class EpisodicLSRMemory(nn.Module):
         tok_valid: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Write chunked representations `z: (B, T, D)` (e.g. post-cortex settled latents) into the Temporal FIFO bank.
-
-        Returns `(next_k, next_v, next_valid, next_pos, next_step)`. Strictly padding-safe and `<BOS>`-isolated.
-        """
+        """Write chunked representations `z: (B, T, D)` (e.g. post-cortex settled latents) into the Temporal FIFO bank."""
         bsz, seq_len, _ = z.shape
         c = self.chunk_size
         valid = torch.ones((bsz, seq_len), device=z.device, dtype=torch.bool) if tok_valid is None else tok_valid > 0.5
@@ -899,27 +1000,32 @@ class EpisodicLSRMemory(nn.Module):
         """Exact incremental chunk writer matching `write_episodes` across prefill & single-token decode steps."""
         bsz, seq_len, dim = z.shape
         c = self.chunk_size
+        cur_valid = torch.ones((bsz, seq_len), device=z.device, dtype=torch.bool) if tok_valid is None else (tok_valid > 0.5)
         if cache is None:
             prev_k, prev_v, prev_valid, prev_pos, prev_step = self._init_prev(
                 z, init_keys, init_vals, init_valid, init_pos, init_step
             )
             prev_k, prev_v = prev_k.float(), prev_v.float()
             pending = z.new_zeros((bsz, 0, dim))
+            pending_v = torch.zeros((bsz, 0), device=z.device, dtype=torch.bool)
         else:
             prev_k, prev_v, prev_valid, pending = cache.ep_keys, cache.ep_vals, cache.ep_valid, cache.pending_x
             prev_pos = cache.ep_pos if cache.ep_pos is not None else (prev_valid.long().cumsum(dim=1) * prev_valid.long())
             prev_step = cache.ep_step if cache.ep_step is not None else prev_pos.amax(dim=1)
+            pending_v = (
+                cache.pending_valid
+                if cache.pending_valid is not None
+                else torch.ones((bsz, pending.shape[1]), device=z.device, dtype=torch.bool)
+            )
 
         combined = torch.cat([pending, z], dim=1)
+        combined_v = torch.cat([pending_v, cur_valid], dim=1)
         total = combined.shape[1]
         n_full = total // c
         rem = total % c
         if n_full > 0:
             full_chunks = combined[:, : n_full * c].unflatten(1, (n_full, c))
-            if tok_valid is not None:
-                v_full = F.pad(tok_valid > 0.5, (pending.shape[1], 0), value=True)[:, : n_full * c].unflatten(1, (n_full, c))
-            else:
-                v_full = torch.ones((bsz, n_full, c), device=z.device, dtype=torch.bool)
+            v_full = combined_v[:, : n_full * c].unflatten(1, (n_full, c))
             new_k, new_v, new_valid = self._pool_chunks(full_chunks, v_full)
             c_val = new_valid.long()
             new_pos = (prev_step.unsqueeze(1) + c_val.cumsum(dim=1)) * c_val
@@ -934,7 +1040,8 @@ class EpisodicLSRMemory(nn.Module):
             next_k, next_v, next_valid, next_pos, next_step = prev_k, prev_v, prev_valid, prev_pos, prev_step
 
         pending_next = combined[:, n_full * c :] if rem > 0 else z.new_zeros((bsz, 0, dim))
-        return EpisodicCache(next_k, next_v, next_valid, pending_next, next_pos, next_step)
+        pending_v_next = combined_v[:, n_full * c :] if rem > 0 else torch.zeros((bsz, 0), device=z.device, dtype=torch.bool)
+        return EpisodicCache(next_k, next_v, next_valid, pending_next, next_pos, next_step, pending_v_next)
 
     def forward(
         self,
@@ -948,11 +1055,13 @@ class EpisodicLSRMemory(nn.Module):
         ep_step: Optional[torch.Tensor] = None,
     ) -> Tuple[
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, Optional[EpisodicReadCache],
     ]:
-        """Return `(x_out, next_k, next_v, next_valid, next_pos, next_step, key_bank, val_bank, read_mask, bank_pos, tok_pos, bank_valid, activity)`."""
+        """Zero-sync forward returning updated FIFO state, read banks, activity, and loop-invariant `read_cache`."""
         bsz, seq_len, _ = x.shape
         c = self.chunk_size
+        has_prev = ep_keys is not None and ep_vals is not None and ep_valid is not None
         valid = torch.ones((bsz, seq_len), device=x.device, dtype=torch.bool) if tok_valid is None else tok_valid > 0.5
         prev_k, prev_v, prev_valid, prev_pos, prev_step = self._init_prev(x, ep_keys, ep_vals, ep_valid, ep_pos, ep_step)
 
@@ -982,7 +1091,6 @@ class EpisodicLSRMemory(nn.Module):
         bank_valid = torch.cat([prev_valid, new_valid], dim=1)
         bank_pos = torch.cat([prev_pos, new_pos], dim=1)
 
-        # Strictly causal visibility: token t in chunk c_t only reads prev_ep + completed chunks < c_t
         slot_idx = torch.arange(self.capacity + n_chunks, device=x.device)
         causal_slot = slot_idx.unsqueeze(0) < (self.capacity + tok_chunk).unsqueeze(1)
         read_mask = causal_slot.unsqueeze(0) & bank_valid.unsqueeze(1)
@@ -999,28 +1107,22 @@ class EpisodicLSRMemory(nn.Module):
         next_k, next_v, next_valid, next_pos = self._compact_fifo(key_bank, val_bank, out_valid, bank_pos)
         next_step = next_pos.amax(dim=1)
 
-        # Trim leading all-empty FIFO prefix slots before Sparsemax retrieval (bit-exact, 2.5x-5x less VRAM & FLOPs!)
-        col_any = bank_valid.any(dim=0)
-        if bool(col_any.any()):
-            start = int(col_any.nonzero(as_tuple=False)[0].item())
-        else:
-            start = self.capacity
-        if start > 0:
-            r_key = key_bank[:, start:]
-            r_val = val_bank[:, start:]
-            r_mask = read_mask[:, :, start:]
-            r_pos = bank_pos[:, start:]
-            r_valid = bank_valid[:, start:]
+        # Static zero-sync trim: when no previous window exists, first `capacity` slots are guaranteed empty!
+        if not has_prev:
+            r_key, r_val, r_mask, r_pos, r_valid = (
+                new_k, new_v, read_mask[:, :, self.capacity :], new_pos, new_valid
+            )
         else:
             r_key, r_val, r_mask, r_pos, r_valid = key_bank, val_bank, read_mask, bank_pos, bank_valid
 
+        read_cache = self.prepare_read_cache(r_key, r_val, r_mask, r_pos, tok_pos, r_valid, x.dtype)
         delta, activity = self.read_lsr2(
-            x, r_key, r_val, r_mask, bank_pos=r_pos, tok_pos=tok_pos, bank_valid=r_valid
+            x, r_key, r_val, r_mask, bank_pos=r_pos, tok_pos=tok_pos, bank_valid=r_valid, precomputed=read_cache
         )
         y = x + torch.tanh(self.ep_gate).to(x.dtype) * delta
         return (
             y, next_k, next_v, next_valid, next_pos, next_step,
-            r_key, r_val, r_mask, r_pos, tok_pos, r_valid, activity,
+            r_key, r_val, r_mask, r_pos, tok_pos, r_valid, activity, read_cache,
         )
 
     def forward_cached(
@@ -1035,38 +1137,46 @@ class EpisodicLSRMemory(nn.Module):
         init_step: Optional[torch.Tensor] = None,
     ) -> Tuple[
         torch.Tensor, EpisodicCache, torch.Tensor, torch.Tensor, torch.Tensor,
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[EpisodicReadCache],
     ]:
         """Exact incremental prefill or single-step episodic read/write matching full forward."""
         bsz, seq_len, dim = x.shape
         c = self.chunk_size
+        cur_valid = torch.ones((bsz, seq_len), device=x.device, dtype=torch.bool) if tok_valid is None else (tok_valid > 0.5)
         if cache is None:
             prev_k, prev_v, prev_valid, prev_pos, prev_step = self._init_prev(
                 x, init_keys, init_vals, init_valid, init_pos, init_step
             )
             prev_k, prev_v = prev_k.float(), prev_v.float()
             pending = x.new_zeros((bsz, 0, dim))
+            pending_v = torch.zeros((bsz, 0), device=x.device, dtype=torch.bool)
         else:
             prev_k, prev_v, prev_valid, pending = cache.ep_keys, cache.ep_vals, cache.ep_valid, cache.pending_x
             prev_pos = cache.ep_pos if cache.ep_pos is not None else (prev_valid.long().cumsum(dim=1) * prev_valid.long())
             prev_step = cache.ep_step if cache.ep_step is not None else prev_pos.amax(dim=1)
+            pending_v = (
+                cache.pending_valid
+                if cache.pending_valid is not None
+                else torch.ones((bsz, pending.shape[1]), device=x.device, dtype=torch.bool)
+            )
 
         if seq_len == 1:
             read_mask = prev_valid.unsqueeze(1)                               # (B, 1, Cap)
             tok_pos = (prev_step + 1).unsqueeze(1)                            # (B, 1)
+            read_cache = self.prepare_read_cache(prev_k, prev_v, read_mask, prev_pos, tok_pos, prev_valid, x.dtype)
             delta, activity = self.read_lsr2(
-                x, prev_k, prev_v, read_mask, bank_pos=prev_pos, tok_pos=tok_pos, bank_valid=prev_valid
+                x, prev_k, prev_v, read_mask, bank_pos=prev_pos, tok_pos=tok_pos, bank_valid=prev_valid,
+                precomputed=read_cache,
             )
             y = x + torch.tanh(self.ep_gate).to(x.dtype) * delta
             key_bank, val_bank, bank_pos, bank_valid = prev_k, prev_v, prev_pos, prev_valid
 
             pending_next = torch.cat([pending, x], dim=1)
+            pending_v_next = torch.cat([pending_v, cur_valid], dim=1)
             if pending_next.shape[1] >= c:
-                chunk = pending_next[:, :c].unsqueeze(1)                      # (B, 1, C, D)
-                writable = torch.ones((bsz, 1, c), device=x.device, dtype=torch.bool)
+                chunk = pending_next[:, :c].unsqueeze(1)
+                writable = pending_v_next[:, :c].unsqueeze(1)
                 new_k, new_v, new_valid = self._pool_chunks(chunk, writable)
-                if tok_valid is not None:
-                    new_valid = new_valid & (tok_valid[:, 0] > 0.5).unsqueeze(1)
                 c_val = new_valid.long()
                 new_pos = (prev_step.unsqueeze(1) + c_val) * c_val
                 next_k, next_v, next_valid, next_pos = self._compact_fifo(
@@ -1077,24 +1187,23 @@ class EpisodicLSRMemory(nn.Module):
                 )
                 next_step = prev_step + c_val.squeeze(1)
                 pending_next = pending_next[:, c:]
+                pending_v_next = pending_v_next[:, c:]
             else:
                 next_k, next_v, next_valid, next_pos, next_step = prev_k, prev_v, prev_valid, prev_pos, prev_step
             return (
-                y, EpisodicCache(next_k, next_v, next_valid, pending_next, next_pos, next_step),
-                key_bank, val_bank, read_mask, bank_pos, tok_pos, bank_valid, activity,
+                y, EpisodicCache(next_k, next_v, next_valid, pending_next, next_pos, next_step, pending_v_next),
+                key_bank, val_bank, read_mask, bank_pos, tok_pos, bank_valid, activity, read_cache,
             )
 
         # Prefill path (`seq_len > 1`): commit only FULL chunks into next cache; keep remainder in pending
         combined = torch.cat([pending, x], dim=1)
+        combined_v = torch.cat([pending_v, cur_valid], dim=1)
         total = combined.shape[1]
         n_full = total // c
         rem = total % c
         if n_full > 0:
             full_chunks = combined[:, : n_full * c].unflatten(1, (n_full, c))
-            if tok_valid is not None:
-                v_full = F.pad(tok_valid > 0.5, (pending.shape[1], 0), value=True)[:, : n_full * c].unflatten(1, (n_full, c))
-            else:
-                v_full = torch.ones((bsz, n_full, c), device=x.device, dtype=torch.bool)
+            v_full = combined_v[:, : n_full * c].unflatten(1, (n_full, c))
             new_k, new_v, new_valid = self._pool_chunks(full_chunks, v_full)
             c_val = new_valid.long()
             new_pos = (prev_step.unsqueeze(1) + c_val.cumsum(dim=1)) * c_val
@@ -1104,7 +1213,7 @@ class EpisodicLSRMemory(nn.Module):
             bank_pos = torch.cat([prev_pos, new_pos], dim=1)
             next_k, next_v, next_valid, next_pos = self._compact_fifo(key_bank, val_bank, bank_valid, bank_pos)
             next_step = prev_step + c_val.sum(dim=1)
-            excl_pad = F.pad(c_val.cumsum(dim=1), (1, 0), value=0)             # (B, n_full + 1)
+            excl_pad = F.pad(c_val.cumsum(dim=1), (1, 0), value=0)
         else:
             key_bank, val_bank, bank_valid, bank_pos = prev_k.to(x.dtype), prev_v.to(x.dtype), prev_valid, prev_pos
             next_k, next_v, next_valid, next_pos, next_step = prev_k, prev_v, prev_valid, prev_pos, prev_step
@@ -1116,19 +1225,22 @@ class EpisodicLSRMemory(nn.Module):
         read_mask = causal_slot.unsqueeze(0) & bank_valid.unsqueeze(1)
         tok_pos = prev_step.unsqueeze(1) + excl_pad[:, tok_chunk.clamp(max=n_full)] + 1
 
+        read_cache = self.prepare_read_cache(key_bank, val_bank, read_mask, bank_pos, tok_pos, bank_valid, x.dtype)
         delta, activity = self.read_lsr2(
-            x, key_bank, val_bank, read_mask, bank_pos=bank_pos, tok_pos=tok_pos, bank_valid=bank_valid
+            x, key_bank, val_bank, read_mask, bank_pos=bank_pos, tok_pos=tok_pos, bank_valid=bank_valid,
+            precomputed=read_cache,
         )
         y = x + torch.tanh(self.ep_gate).to(x.dtype) * delta
         pending_next = combined[:, n_full * c :] if rem > 0 else x.new_zeros((bsz, 0, dim))
+        pending_v_next = combined_v[:, n_full * c :] if rem > 0 else torch.zeros((bsz, 0), device=x.device, dtype=torch.bool)
         return (
-            y, EpisodicCache(next_k, next_v, next_valid, pending_next, next_pos, next_step),
-            key_bank, val_bank, read_mask, bank_pos, tok_pos, bank_valid, activity,
+            y, EpisodicCache(next_k, next_v, next_valid, pending_next, next_pos, next_step, pending_v_next),
+            key_bank, val_bank, read_mask, bank_pos, tok_pos, bank_valid, activity, read_cache,
         )
 
 
 class PBWMWorkingMemory(nn.Module):
-    """Prefrontal registers (optional, disabled by default in v6)."""
+    """Prefrontal registers (optional, disabled by default in v8)."""
 
     def __init__(self, d_model: int = 256, n_slots: int = 12, d_slot: int = 128, chunk_size: int = 32) -> None:
         super().__init__()
@@ -1210,7 +1322,7 @@ class PBWMWorkingMemory(nn.Module):
 
 
 class PlasticWorkingMemory(nn.Module):
-    """Sensory dual-tier memory: O(d) Conv-DeltaNet scratchpad + O(e^d) Key-Value Episodic LSR2 bank."""
+    """Sensory dual-tier memory: O(d) Conv-DeltaNet scratchpad + O(e^d) Key-Value Episodic Sparsemax/LSR2 bank."""
 
     def __init__(
         self,
@@ -1272,7 +1384,7 @@ class PlasticWorkingMemory(nn.Module):
         surprise = slot_write = x.new_zeros((), dtype=torch.float32)
         fast_weights = slots = next_k = next_v = next_valid = next_pos = next_step = None
         ep_k_bank = ep_v_bank = ep_read_mask = ep_bank_pos = ep_tok_pos = ep_bank_valid = None
-        next_delta_cache = next_ep_cache = None
+        next_delta_cache = next_ep_cache = ep_read_cache = None
 
         if self.fast is not None:
             if use_cache or delta_cache is not None:
@@ -1287,7 +1399,7 @@ class PlasticWorkingMemory(nn.Module):
             if use_cache or ep_cache is not None:
                 (
                     x, next_ep_cache, ep_k_bank, ep_v_bank, ep_read_mask,
-                    ep_bank_pos, ep_tok_pos, ep_bank_valid, ep_act,
+                    ep_bank_pos, ep_tok_pos, ep_bank_valid, ep_act, ep_read_cache,
                 ) = self.episodic.forward_cached(
                     x, ep_cache, state.ep_keys, state.ep_vals, state.ep_valid, tok_valid,
                     init_pos=state.ep_pos, init_step=state.ep_step,
@@ -1297,7 +1409,7 @@ class PlasticWorkingMemory(nn.Module):
             else:
                 (
                     x, next_k, next_v, next_valid, next_pos, next_step,
-                    ep_k_bank, ep_v_bank, ep_read_mask, ep_bank_pos, ep_tok_pos, ep_bank_valid, ep_act,
+                    ep_k_bank, ep_v_bank, ep_read_mask, ep_bank_pos, ep_tok_pos, ep_bank_valid, ep_act, ep_read_cache,
                 ) = self.episodic(
                     x, state.ep_keys, state.ep_vals, state.ep_valid, tok_valid, doc_starts,
                     ep_pos=state.ep_pos, ep_step=state.ep_step,
@@ -1310,5 +1422,5 @@ class PlasticWorkingMemory(nn.Module):
         return MemoryResult(
             x, SOMAState(fast_weights, slots, next_k, next_v, next_valid, next_pos, next_step), surprise, slot_write,
             ep_k_bank, ep_v_bank, ep_read_mask, ep_bank_pos, ep_tok_pos, ep_bank_valid,
-            next_delta_cache, next_ep_cache,
+            next_delta_cache, next_ep_cache, ep_read_cache,
         )

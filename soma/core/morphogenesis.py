@@ -1,11 +1,13 @@
 """SOMA v8 Structural Growth: GNG Error-Driven Mitosis (K -> K+1) and Age/ATP-Based Apoptosis/Rebirth.
 
 Implements Fritzke (NIPS 1994) Growing Neural Gas node insertion + CHL topology rewiring on top of
-Strict-Dormancy RIM specialist cells with exact zero-lobotomy newborn invariance:
+Strict-Dormancy RIM specialist cells:
   - Selects the overloaded parent `q = argmax gng_error` (or explicit `parent`).
   - Inserts child `r` at the GNG midpoint `0.5 * (k_q + k_f)` (with worst CHL neighbor `f`) or an orthogonal
-    workspace routing key while cloning parent specialist weights `(cell_down, cell_up, cell_ws_proj)` and
-    splitting `cell_bias[q] -= log(2)` so forward logits remain invariant at birth (`diff < 1e-5`).
+    workspace routing key while cloning parent specialist weights `(cell_down, cell_up, cell_ws_proj)`.
+  - Splits `cell_bias[q] -= log(2)` only when `K + 1 <= rim_top_k` (dense active set); under sparse Top-k_A
+    routing (`K + 1 > rim_top_k`), preserves parent bias and initializes child bias at the population mean so
+    newborn specialists remain competitive for Top-k_A entry instead of starving at exact 0.0 weight.
   - Redistributes local GNG error `error[q] *= 0.5`, `error[r] = error[q]` and rewires edges `(q,r)` and `(r,f)`.
 """
 
@@ -75,12 +77,7 @@ def make_child(
     existing_keys: Optional[torch.Tensor] = None,
     zero_output: bool = False,
 ) -> CellGenes:
-    """Construct newborn cell genes preserving exact zero-lobotomy invariance at birth.
-
-    Specialist weights `(cell_down, cell_up, cell_ws_proj)` and `epigenetic_genes` are cloned identically from
-    `parent` so `w_q' f_q + w_r' f_r == w_q f_q`, while `cell_key` receives a GNG midpoint or orthogonal direction
-    so the daughter immediately begins claiming distinct workspace tokens on subsequent gradient/SGES updates.
-    """
+    """Construct newborn cell genes preserving smooth transition at birth."""
     gen = torch.Generator().manual_seed(seed)
     key = model.cell_key[parent].detach().clone()
     bias = model.cell_bias[parent].detach().clone()
@@ -99,7 +96,6 @@ def make_child(
             key = _orthogonal_candidate_key(model.cell_key if existing_keys is None else existing_keys, gen)
         else:
             key = F.normalize(key.float() + _noise(gen, key, 2.5 * mutation_std).float(), dim=-1).to(key)
-        # Mild diversity on down-encoder only when cell_up is zero (keeps exact newborn invariance!)
         if float(up.abs().max().item()) == 0.0:
             down = down + _noise(gen, down, mutation_std)
 
@@ -132,9 +128,13 @@ def bud_cell(
     child_seed = 1337 + (k + 1) * 97 if seed is None else seed
     child = make_child(model, q, mutation_std, seed=child_seed, neighbor=f_nb)
 
-    # Split parent's log-odds by log(2) so exact clones satisfy w_q' + w_r' == w_q identically (0.0 jump!)
-    model.cell_bias[q] -= math.log(2.0)
-    child.cell_bias = model.cell_bias[q].detach().clone()
+    if k + 1 <= model.cfg.rim_top_k:
+        # Dense active regime: split parent log-odds by log(2) so exact clones satisfy w_q' + w_r' == w_q
+        model.cell_bias[q] -= math.log(2.0)
+        child.cell_bias = model.cell_bias[q].detach().clone()
+    else:
+        # Sparse Top-k_A regime: keep parent untouched and initialize child at population mean to prevent starvation
+        child.cell_bias = model.cell_bias.detach().mean().clone()
 
     remap: ParamRemap = []
     for f in fields(CellGenes):
@@ -160,7 +160,6 @@ def bud_cell(
     new_edges[:k, :k] = model.gng_edges
     new_ages = torch.zeros((k + 1, k + 1), device=device, dtype=model.gng_edge_age.dtype)
     new_ages[:k, :k] = model.gng_edge_age
-    # Wire (q, r); if GNG neighbor f existed, replace (q, f) with (q, r) and (r, f)
     new_edges[q, k] = new_edges[k, q] = True
     new_ages[q, k] = new_ages[k, q] = 0
     if f_nb is not None:
@@ -188,15 +187,14 @@ def rebirth_cell(
     if donor == victim:
         donor = 0
     existing = torch.cat([model.cell_key[:victim], model.cell_key[victim + 1 :]], dim=0)
+    rseed = 7919 + victim * 53 if seed is None else seed
     child = make_child(
-        model, donor, mutation_std, seed=7919 + victim * 53 if seed is None else seed,
-        existing_keys=existing, zero_output=True,
+        model, donor, mutation_std, seed=rseed, existing_keys=existing, zero_output=True,
     )
-    child.cell_key = _orthogonal_candidate_key(existing, torch.Generator().manual_seed(7919 + victim * 53 if seed is None else seed))
-    child.cell_bias = model.cell_bias.detach().mean() - 0.15
+    child.cell_key = _orthogonal_candidate_key(existing, torch.Generator().manual_seed(rseed))
+    child.cell_bias = model.cell_bias.detach().mean() - 0.05
     write_cell(model, victim, child)
 
-    # Clear dead GNG edges on victim and connect cleanly to donor (RSOM local rewiring)
     model.gng_edges[victim, :] = False
     model.gng_edges[:, victim] = False
     model.gng_edge_age[victim, :] = 0

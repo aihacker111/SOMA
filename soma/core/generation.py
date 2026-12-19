@@ -1,4 +1,4 @@
-"""Autoregressive decoding, H-LPT CUDA Graph stepping, 2-axis breadth search + Niche-Capped Diversity Pruning."""
+"""Autoregressive decoding, H-LPT CUDA Graph stepping, multi-prompt batching & 2-axis breadth search."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ class Telemetry:
 @dataclass
 class Generation:
     gen_ids: List[int]
-    ended_naturally: bool  # a stop token was sampled, rather than running out of budget
+    ended_naturally: bool
     fp_residual: float
     score: float
     telemetry: Telemetry
@@ -87,12 +87,7 @@ class _Branch:
 
 
 def _niche_capped_prune(branches: List[_Branch], max_per_niche: int = 1, keep_min: int = 2) -> None:
-    """Niche-Capped Diversity Pruning (Reasoning with Neural Cellular Automata, Sep 2026).
-
-    Groups active parallel trajectories by their behavioral niche (leading prefix + recent token signature)
-    and halts redundant lower-scoring clones within over-represented niches so test-time breadth FLOPs focus
-    on genuinely diverse reasoning trajectories.
-    """
+    """Niche-Capped Diversity Pruning (Reasoning with Neural Cellular Automata, Sep 2026)."""
     active = [i for i, b in enumerate(branches) if not b.finished and not b.pruned and len(b.ids) >= 6]
     if len(active) <= keep_min:
         return
@@ -141,7 +136,7 @@ def _sample(logits: torch.Tensor, temperature: float, top_p: float) -> int:
     if temperature <= 1e-4:
         return int(logits.argmax())
     probs, order = torch.sort(F.softmax(logits / temperature, dim=-1), descending=True)
-    outside = probs.cumsum(dim=-1) - probs >= top_p  # always keeps the most likely token
+    outside = probs.cumsum(dim=-1) - probs >= top_p
     probs = probs.masked_fill(outside, 0.0)
     return int(order[torch.multinomial(probs, 1)])
 
@@ -172,7 +167,8 @@ def _telemetry(model: SOMAOrganism, out: SOMAOutput) -> Telemetry:
 _STATIC_RUNNERS: "weakref.WeakKeyDictionary[SOMAOrganism, Dict[Tuple[Any, ...], _CortexStaticStepRunner]]" = (
     weakref.WeakKeyDictionary()
 )
-_MAX_CACHED_RUNNERS = 2
+# Enough slots to cache all 3 sequence buckets (256, 512, 1024) x multiple batch sizes without thrashing re-captures
+_MAX_CACHED_RUNNERS = 6
 
 
 def clear_decode_graphs(model: SOMAOrganism) -> None:
@@ -213,9 +209,7 @@ def _can_use_static_runner(
 class _CortexStaticStepRunner:
     """Zero-allocation, fixed-shape single-token SOMA v8 cortex runner with automatic CUDA Graph replay.
 
-    Under H-LPT (`use_shared_kv=True`), stores only ONE KV+g buffer set per layer across all loops (75% less
-    decode KV memory!) and replays RIM Workspace + FoX + Distributed DAM + Sparsemax Episodic + InfiLoop + Coda
-    in a single CUDA Graph launch. Safe across in-place weight updates and auto-invalidated on mitosis.
+    Supports both single-prompt replicated batches and left-padded multi-prompt batches via `in_kv_start`.
     """
 
     def __init__(
@@ -252,6 +246,7 @@ class _CortexStaticStepRunner:
         self.in_tok_valid = torch.ones((n_branches, 1), device=device, dtype=torch.float32)
         self.in_pos = torch.ones((1,), device=device, dtype=torch.long)
         self.in_prev_pos = torch.zeros((1,), device=device, dtype=torch.long)
+        self.in_kv_start = torch.zeros((n_branches, 1, 1, 1), device=device, dtype=torch.long)
         self.pos_table = torch.arange(max_buf + 1, device=device, dtype=torch.long)
         self.arange_buf = torch.arange(max_buf, device=device, dtype=torch.long)
 
@@ -267,7 +262,6 @@ class _CortexStaticStepRunner:
             self.in_ep_keys = self.in_ep_vals = self.in_ep_mask = None
             self.in_ep_pos = self.in_ep_tok_pos = self.in_ep_valid = None
 
-        # Pre-allocated KV + FoX forget buffers: ONLY 1 set under H-LPT shared KV!
         self.k_bufs: List[List[torch.Tensor]] = []
         self.v_bufs: List[List[torch.Tensor]] = []
         self.g_bufs: List[List[torch.Tensor]] = []
@@ -303,7 +297,8 @@ class _CortexStaticStepRunner:
         z = model.loop_norm(x_stem)
         ws_slots = model.workspace.init_state(self.n_branches, 1, dtype) if model.workspace is not None else None
         infi_state = model._infiloop_init(z[:, 0])
-        kv_valid = (self.arange_buf <= self.in_pos).view(1, 1, 1, self.max_buf)
+        buf_pos = self.arange_buf.view(1, 1, 1, self.max_buf)
+        kv_valid = (buf_pos >= self.in_kv_start) & (buf_pos <= self.in_pos)
         residual = z.new_zeros((self.n_branches, 1, 1), dtype=torch.float32)
 
         for step in range(self.total_loops):
@@ -382,8 +377,12 @@ class _CortexStaticStepRunner:
             self._graph = None
 
     @torch.no_grad()
-    def load_prefill(self, cache: SOMACache) -> None:
+    def load_prefill(self, cache: SOMACache, kv_start: Optional[torch.Tensor] = None) -> None:
         p_len = cache.seq_pos
+        if kv_start is None:
+            self.in_kv_start.zero_()
+        else:
+            self.in_kv_start.copy_(kv_start.to(device=self.device, dtype=torch.long).view(self.n_branches, 1, 1, 1))
         for loop_idx, layer_caches in enumerate(cache.loop_caches[: self.n_kv_sets]):
             for idx, lc in enumerate(layer_caches):
                 assert lc is not None and lc.k is not None and lc.v is not None and lc.g is not None
@@ -472,7 +471,7 @@ def _get_static_runner(
 @torch.no_grad()
 def _decode_branches_fast(
     model: SOMAOrganism,
-    prompt_ids: Sequence[int],
+    prompt_rows: Sequence[Sequence[int]],
     temperatures: Sequence[float],
     noise: Union[float, torch.Tensor],
     max_new_tokens: int,
@@ -485,7 +484,7 @@ def _decode_branches_fast(
     think_budget: int,
     stop_ids: Sequence[int],
 ) -> List[_Branch]:
-    """Zero-sync-per-token vectorized GPU decoder for cached SGES/GRPO rollouts (mathematically exact)."""
+    """Zero-sync-per-token vectorized GPU decoder supporting both single-prompt replicas and multi-prompt batches."""
     device = next(model.parameters()).device
     n_branches = len(temperatures)
     stop_set = set(stop_ids)
@@ -526,8 +525,19 @@ def _decode_branches_fast(
         recent[:, 0] = Tok.THINK_ID
         rec_pos = 1
 
-    prompt_row = [*prompt_ids, *([Tok.THINK_ID] if n_forced else [])]
-    prefill_inp = torch.tensor([prompt_row] * n_branches, dtype=torch.long, device=device)
+    rows = [[*p, *([Tok.THINK_ID] if n_forced else [])] for p in prompt_rows]
+    max_p = max(len(r) for r in rows)
+    min_p = min(len(r) for r in rows)
+    if max_p == min_p:
+        prefill_inp = torch.tensor(rows, dtype=torch.long, device=device)
+        left_pad_t: Optional[torch.Tensor] = None
+    else:
+        pad_lens = [max_p - len(r) for r in rows]
+        prefill_inp = torch.tensor(
+            [[Tok.PAD_ID] * pl + r for pl, r in zip(pad_lens, rows)], dtype=torch.long, device=device
+        )
+        left_pad_t = torch.tensor(pad_lens, dtype=torch.long, device=device)
+
     last_tok = torch.full((n_branches,), Tok.PAD_ID, dtype=torch.long, device=device)
     cache = None
     runner: Optional[_CortexStaticStepRunner] = None
@@ -545,11 +555,11 @@ def _decode_branches_fast(
     try:
         for step in range(max_new_tokens - n_forced):
             if step == 0:
-                max_cl = None if use_static_runner else (len(prompt_row) + max_new_tokens)
+                max_cl = None if use_static_runner else (max_p + max_new_tokens)
                 out = model(
                     prefill_inp, loops=total_loops, mem_state=mem_state, forced_cell=forced_cell,
                     init_noise_std=noise, enable_knockout=False, record_trace=False, use_cache=True,
-                    max_cache_len=max_cl,
+                    max_cache_len=max_cl, left_pad_lens=left_pad_t,
                 )
                 cache = out.cache
                 logits = out.logits[:, -1].float()
@@ -560,11 +570,11 @@ def _decode_branches_fast(
                 if use_static_runner and cache is not None and (max_new_tokens - n_forced) > 1:
                     first_lc = cache.loop_caches[0][0]
                     if first_lc is not None and first_lc.k is not None:
-                        max_buf = _bucket_cache_len(len(prompt_row) + max_new_tokens, model.cfg.max_seq_len)
+                        max_buf = _bucket_cache_len(max_p + max_new_tokens, model.cfg.max_seq_len)
                         runner = _get_static_runner(
                             model, n_branches, total_loops, max_buf, first_lc.k.dtype, out.logits.dtype, device
                         )
-                        runner.load_prefill(cache)
+                        runner.load_prefill(cache, kv_start=left_pad_t)
                         delta_cache = cache.sensory_delta
                         ep_cache = cache.sensory_ep
                         engram_cache = cache.engram
@@ -704,8 +714,8 @@ def _decode_branches(
     if fast_rollout and kv_cached and on_token is None and not diversity_prune and langevin_temp is None:
         return (
             _decode_branches_fast(
-                model, prompt_ids, temperatures, noise, max_new_tokens, mem_state, loops, top_p,
-                repetition_penalty, forced_cell, think_mode, think_budget, stop_ids,
+                model, [prompt_ids] * len(temperatures), temperatures, noise, max_new_tokens, mem_state, loops,
+                top_p, repetition_penalty, forced_cell, think_mode, think_budget, stop_ids,
             ),
             Telemetry(),
         )
@@ -853,6 +863,84 @@ def generate_batch(
 
 
 @torch.no_grad()
+def generate_multi_prompt(
+    model: SOMAOrganism,
+    prompts: Sequence[Sequence[int]],
+    max_new_tokens: int = 192,
+    mem_states: Optional[Sequence[Optional[SOMAState]]] = None,
+    loops: Optional[int] = None,
+    temperature: float = 0.0,
+    top_p: float = 0.90,
+    repetition_penalty: float = 1.08,
+    forced_cell: Optional[int] = None,
+    think_mode: str = "auto",
+    max_think_tokens: Optional[int] = None,
+    stop_ids: Sequence[int] = DEFAULT_STOP_IDS,
+    use_cache: bool = True,
+) -> List[Generation]:
+    """Decode `len(prompts)` distinct prompts in ONE batched CUDA-Graph pass using exact left-padding."""
+    if not prompts:
+        return []
+    if len(prompts) == 1:
+        ms = None if mem_states is None else mem_states[0]
+        return generate_batch(
+            model, prompts[0], [temperature], max_new_tokens=max_new_tokens, mem_state=ms, loops=loops,
+            top_p=top_p, repetition_penalty=repetition_penalty, forced_cell=forced_cell,
+            think_mode=think_mode, max_think_tokens=max_think_tokens, stop_ids=stop_ids, use_cache=use_cache,
+        )
+
+    max_p = max(len(p) for p in prompts)
+    room = model.cfg.max_seq_len - max_p
+    can_stack_mem = (
+        mem_states is None
+        or all(s is None for s in mem_states)
+        or all(s is not None for s in mem_states)
+    )
+    can_fast = (
+        use_cache
+        and room >= 4
+        and can_stack_mem
+        and _can_use_static_runner(model, 0.0, forced_cell)
+    )
+    if not can_fast:
+        out_list: List[Generation] = []
+        for idx, p in enumerate(prompts):
+            ms = None if mem_states is None else mem_states[idx]
+            out_list.append(
+                generate_batch(
+                    model, p, [temperature], max_new_tokens=max_new_tokens, mem_state=ms, loops=loops,
+                    top_p=top_p, repetition_penalty=repetition_penalty, forced_cell=forced_cell,
+                    think_mode=think_mode, max_think_tokens=max_think_tokens, stop_ids=stop_ids, use_cache=use_cache,
+                )[0]
+            )
+        return out_list
+
+    budget = min(max_new_tokens, room)
+    think_budget = budget // 2 if max_think_tokens is None else min(max_think_tokens, budget)
+    device = next(model.parameters()).device
+    stacked_mem: Optional[SOMAState] = None
+    if mem_states is not None and all(s is not None for s in mem_states):
+        stacked_mem = SOMAState.stack([s.detach().to(device) for s in mem_states if s is not None])
+
+    branches = _decode_branches_fast(
+        model, prompts, [temperature] * len(prompts), 0.0, budget, stacked_mem, loops,
+        top_p, repetition_penalty, forced_cell, think_mode, think_budget, stop_ids,
+    )
+    typical = float(torch.tensor([len(b.ids) for b in branches], dtype=torch.float32).median())
+    return [
+        Generation(
+            gen_ids=b.ids,
+            ended_naturally=b.finished and not b.pruned,
+            fp_residual=b.residual / max(b.steps, 1),
+            score=b.score(typical),
+            telemetry=Telemetry(),
+            atp_cost=b.atp_cost / max(b.steps, 1),
+        )
+        for b in branches
+    ]
+
+
+@torch.no_grad()
 def generate(
     model: SOMAOrganism,
     prompt_ids: Sequence[int],
@@ -880,7 +968,6 @@ def generate(
         noise = torch.full((breadth,), _BREADTH_NOISE, device=device)
         noise[0] = 0.0
         if l_temp is None and model.cfg.use_stochastic_loops:
-            # Branch 0 stays MAP (0.0), sibling branches sample genuinely distinct trajectories from pi_theta(z|x)!
             l_temp = torch.ones((breadth,), device=device)
             l_temp[0] = 0.0
     branches, telemetry = _decode_branches(

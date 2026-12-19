@@ -33,9 +33,9 @@ _TOOL_CALL_MARKERS = ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_
 class Batch(NamedTuple):
     inputs: torch.Tensor
     targets: torch.Tensor
-    context: Optional[torch.Tensor] = None  # (B, Tc), precedes `inputs`
-    domains: Optional[Tuple[str, ...]] = None  # per-sample domain tag for homeostatic balancing
-    token_niches: Optional[torch.Tensor] = None  # optional (B, T) per-turn niche IDs (-1 for pad/neutral)
+    context: Optional[torch.Tensor] = None
+    domains: Optional[Tuple[str, ...]] = None
+    token_niches: Optional[torch.Tensor] = None
 
 
 _SOURCE_TO_DOMAIN: Dict[str, str] = {
@@ -61,11 +61,6 @@ _SOURCE_TO_DOMAIN: Dict[str, str] = {
 }
 
 
-# Canonical 4-cell Developmental Niche Morphogenesis layout:
-#   C0 (stem_mother): everyday dialogue, warm conversational `<THINK>` & natural phrasing
-#   C1 (math_c1):     quantitative math, arithmetic, algebra & step-by-step calculation
-#   C2 (logic_c2):    multi-hop logic, science reasoning & commonsense QA
-#   C3 (memory_c3):   cross-window multi-turn context, episodic recall & grounded chain tracing
 NICHE_SPECS: Tuple[Tuple[int, str, str], ...] = (
     (0, "dialogue", "stem_mother"),
     (1, "math", "math_c1"),
@@ -97,16 +92,11 @@ def map_source_to_domain(source: str) -> str:
 
 
 def domain_to_niche(domain: str) -> int:
-    """Map a dataset domain or verifiable task category to its canonical developmental niche cell index (`0..3`, or `-1`)."""
     return DOMAIN_TO_NICHE.get(domain, -1)
 
 
 class HomeostaticDomainBalancer:
-    """Self-balancing domain sampler (Stratified temperature prior + Homeostatic Loss-EMA DoReMi-style update).
-
-    Prevents large sources from drowning smaller ones (`count**alpha` prior) and dynamically shifts weight
-    toward underperforming (higher-loss) domains while enforcing a floor (anti-forgetting) and oversampling cap.
-    """
+    """Self-balancing domain sampler (Stratified temperature prior + Homeostatic Loss-EMA DoReMi-style update)."""
 
     def __init__(
         self,
@@ -171,7 +161,7 @@ class HomeostaticDomainBalancer:
             if d in self.loss_ema:
                 rel = max(-1.0, min(1.0, (self.loss_ema[d] - mean_loss) / mean_loss))
             else:
-                rel = 0.25  # mild exploration boost for domains not yet observed
+                rel = 0.25
             w = self.base_probs[d] * math.exp(self.eta * rel)
             cap = min(0.65, 2.5 * self.base_probs[d])
             weights[d] = max(floor, min(cap, w))
@@ -180,12 +170,7 @@ class HomeostaticDomainBalancer:
 
 
 class HomeostaticRLCurriculum:
-    """Active Zone-of-Proximal-Development (ZPD) curriculum for GRPO verifiable tasks.
-
-    Weights each observed domain by `base_prob * (3.0 * r * (1 - r) + 0.85 * (1 - r) + 0.15)` where `r` is its
-    EMA pass rate (unobserved domains stay neutral at `1.0`): peaks at `r ~ 0.35-0.50` (high GRPO variance +
-    learning need), lifts weak domains (`r = 0.10 -> 1.19`), and throttles mastered domains (`r -> 1.0 -> 0.15`).
-    """
+    """Active Zone-of-Proximal-Development (ZPD) curriculum for verifiable RL tasks."""
 
     def __init__(self, base_probs: Dict[str, float], ema_decay: float = 0.90) -> None:
         total = max(sum(base_probs.values()), 1e-9)
@@ -257,11 +242,7 @@ class EpochSampler(Generic[T]):
 
 
 class PretrainLoader:
-    """Windows over a packed uint16 token file.
-
-    The file is packed from simple to broad text. The first epoch keeps that order and shuffles only locally;
-    later epochs are shuffled globally.
-    """
+    """Windows over a packed uint16 token file."""
 
     _CURRICULUM_BLOCKS = 50
 
@@ -272,7 +253,6 @@ class PretrainLoader:
         self.seq_len = min(seq_len, max(8, (self.num_tokens - 1) // 4))
         self._gpu: Optional[torch.Tensor] = None
         if preload_gpu and device.type == "cuda":
-            # ids stay below 32,768, so int16 holds them and halves the memory of int32
             self._gpu = torch.from_numpy(np.asarray(self._tokens).astype(np.int16)).to(device)
         self._starts = np.zeros(0, dtype=np.int64)
         self._epoch = 0
@@ -282,7 +262,6 @@ class PretrainLoader:
         return max(1, (self.num_tokens - 1) // self.seq_len - 1)
 
     def _new_epoch(self, rng: random.Random) -> None:
-        # The first window is left out of every epoch so that each one has a full window of context before it
         offset = self.seq_len + rng.randrange(self.seq_len)
         starts = np.arange(offset, self.num_tokens - self.seq_len - 1, self.seq_len, dtype=np.int64)
         np_rng = np.random.default_rng(rng.randrange(1 << 30))
@@ -310,7 +289,6 @@ class PretrainLoader:
         return Batch(window[:, :-1], window[:, 1:], context)
 
     def next_batch(self, batch_size: int, rng: random.Random, with_context: bool = False) -> Batch:
-        """Next training batch. Context is the window right before the inputs; it is read, not predicted."""
         parts: List[np.ndarray] = []
         missing = batch_size
         while missing:
@@ -322,14 +300,12 @@ class PretrainLoader:
         return self._batch(np.concatenate(parts), with_context)
 
     def random_batch(self, batch_size: int, rng: random.Random, with_context: bool = False) -> Batch:
-        """Independent random windows, for evaluation."""
         high = self.num_tokens - self.seq_len - 1
         starts = np.asarray([rng.randrange(self.seq_len, high) for _ in range(batch_size)], dtype=np.int64)
         return self._batch(starts, with_context)
 
 
 def _clean_soda_messages(messages: Sequence[Dict[str, str]], source: str) -> List[Dict[str, str]]:
-    """Strip fictional third-person SODA narrative `<THINK>` blocks at load time (zero re-download required)."""
     is_soda = source in ("soda-social", "soda")
     if not is_soda and not any(_SODA_THINK_MARKER in str(m.get("content", "")) for m in messages):
         return list(messages)
@@ -349,11 +325,7 @@ def encode_conversation_with_niches(
     max_len: int = 512,
     context: str = "",
 ) -> Optional[Tuple[List[int], List[int], List[int]]]:
-    """Encode a multi-turn conversation with per-message niche IDs aligned 1-to-1 with `inputs` (`ids[:-1]`).
-
-    Matches `tokenizer.encode_conversation` exactly on `(inputs, targets)` while allowing cross-niche stitched
-    dialogues (`C0 chat -> C1 math -> C3 memory recall`) to supervise per-turn cell switching.
-    """
+    """Encode a multi-turn conversation with per-message niche IDs aligned 1-to-1 with `inputs` (`ids[:-1]`)."""
     if len(messages) != len(turn_niches):
         raise ValueError(f"messages ({len(messages)}) and turn_niches ({len(turn_niches)}) must match in length.")
     roles = [_ROLES.get(str(m.get("role", "")).strip().lower()) for m in messages]
@@ -381,9 +353,10 @@ def encode_conversation_with_niches(
 
 
 class ChatLoader:
-    """Homeostatically balanced chat & reasoning loader with SODA cleanup and cross-niche multi-turn stitching."""
+    """Homeostatically balanced, length-bucketed chat & reasoning loader with SODA cleanup & cross-niche stitching."""
 
     _BUCKETS = (64, 128, 192, 256, 384, 512, 768)
+    _LEN_BUCKETS = (192, 384, 640, 1024)
 
     def __init__(
         self,
@@ -393,12 +366,14 @@ class ChatLoader:
         task_mix: float = 0.15,
         recall_mix: float = 0.30,
         stitch_mix: float = 0.28,
+        use_length_buckets: bool = True,
     ) -> None:
         self.tokenizer = tokenizer
         self.max_seq_len = max_seq_len
-        self.task_mix = task_mix      # share of generated single-domain tasks in ordinary batches
-        self.recall_mix = recall_mix  # share of generated recall dialogues in memory batches
-        self.stitch_mix = stitch_mix  # share of cross-niche multi-turn stitched conversations
+        self.task_mix = task_mix
+        self.recall_mix = recall_mix
+        self.stitch_mix = stitch_mix
+        self.use_length_buckets = bool(use_length_buckets)
 
         all_encoded: List[Encoded] = []
         by_domain: Dict[str, List[Encoded]] = {}
@@ -411,7 +386,6 @@ class ChatLoader:
         for r in records:
             src = str(r.get("source") or "general")
             raw_msgs = r["messages"]
-            # Drop orphaned Qwen3/system-chat `<tool_call>` JSON examples whose tool definitions were stripped
             if any(any(tok in str(m.get("content", "")) for tok in _TOOL_CALL_MARKERS) for m in raw_msgs):
                 continue
             msgs = _clean_soda_messages(raw_msgs, src)
@@ -432,7 +406,6 @@ class ChatLoader:
             if len(msgs) >= 4:
                 multi_convs.append(msgs)
 
-        # Cap SODA roleplay share to <=15% of dialogue when clean assistant chat exists (prevents fictional name drift)
         if soda_encoded:
             if clean_dialogue_count > 0:
                 max_soda = max(1, int(clean_dialogue_count * 0.18))
@@ -458,6 +431,10 @@ class ChatLoader:
         }
         self.balancer = HomeostaticDomainBalancer({d: len(s) for d, s in self._domain_samplers.items()}, alpha=0.45)
 
+        # Zero-waste length-bucketed queues: keep exact domain & length distribution while slashing PAD tokens ~50%
+        self._win_buffers: Dict[int, List[Tuple[str, Encoded]]] = {b: [] for b in self._LEN_BUCKETS}
+        self._mem_buffers: Dict[int, List[Tuple[str, List[int], Encoded]]] = {b: [] for b in self._LEN_BUCKETS}
+
     def __len__(self) -> int:
         return len(self.single)
 
@@ -465,8 +442,13 @@ class ChatLoader:
     def domain_weights(self) -> Dict[str, float]:
         return {d: round(p, 3) for d, p in self.balancer.probs.items()}
 
+    def _len_bucket(self, seq_len: int) -> int:
+        for b in self._LEN_BUCKETS:
+            if seq_len <= b:
+                return b
+        return self._LEN_BUCKETS[-1]
+
     def _draw_domain_turn(self, domain: str, rng: random.Random) -> Optional[List[Dict[str, str]]]:
-        """Draw a single (user, assistant) pair for `domain` suitable for cross-niche multi-turn stitching."""
         if domain in self._domain_msgs and rng.random() < 0.70:
             for _ in range(4):
                 msgs = self._domain_msgs[domain].draw(rng)
@@ -482,58 +464,47 @@ class ChatLoader:
             return [*task.messages, {"role": "assistant", "content": task.reference_reply}]
         return None
 
-    def _stitched_sample(self, rng: random.Random) -> Optional[Tuple[str, Encoded, List[int]]]:
-        """Stitch a realistic multi-turn conversation that switches niches mid-window with per-turn niche labels."""
+    def _stitched_sample(self, rng: random.Random) -> Optional[Tuple[str, Encoded]]:
+        """Stitch a realistic multi-turn conversation switching topics/domains smoothly."""
         u = rng.random()
         if u < 0.35:
-            # Pattern 1 (C0 -> C1): casual greeting/check-in followed by a math problem
             prefix = generate_casual_warmup(rng, max_turns=2)
             tail = self._draw_domain_turn("math", rng)
             if not tail:
                 return None
             msgs = [*prefix, *tail]
-            niches = [0] * len(prefix) + [1] * len(tail)
             dom = "math"
         elif u < 0.60:
-            # Pattern 2 (C0 -> C2): casual chat followed by logic/science QA
             prefix = generate_casual_warmup(rng, max_turns=2)
             tail = self._draw_domain_turn("qa_logic", rng)
             if not tail:
                 return None
             msgs = [*prefix, *tail]
-            niches = [0] * len(prefix) + [2] * len(tail)
             dom = "qa_logic"
         elif u < 0.80:
-            # Pattern 3 (C1/C2 -> C0): math or QA followed by natural casual chat/gratitude (prevents math bleed!)
             first_dom = "math" if rng.random() < 0.65 else "qa_logic"
             first = self._draw_domain_turn(first_dom, rng)
             if not first:
                 return None
             tail = generate_casual_think_dialogue(rng)
-            first_niche = domain_to_niche(first_dom)
             msgs = [*first, *tail]
-            niches = [first_niche] * len(first) + [0] * len(tail)
             dom = "dialogue"
         else:
-            # Pattern 4 (C0 -> C1/C0 -> C3): share fact -> topic switch -> recall in the same window
-            msgs, niches = generate_in_window_memory_switch(rng)
+            msgs, _ = generate_in_window_memory_switch(rng)
             dom = "memory"
 
-        encoded = encode_conversation_with_niches(self.tokenizer, msgs, niches, max_len=self.max_seq_len)
-        if encoded is None:
-            return None
-        x, y, tok_niches = encoded
-        return dom, (x, y), tok_niches
+        enc = self.tokenizer.encode_conversation(msgs, max_len=self.max_seq_len)
+        return None if enc is None else (dom, enc)
 
-    def _window_sample(self, rng: random.Random, domain: Optional[str] = None) -> Tuple[str, Encoded, Optional[List[int]]]:
+    def _window_sample(self, rng: random.Random, domain: Optional[str] = None) -> Tuple[str, Encoded]:
         if domain is not None:
             if domain in self._domain_samplers:
-                return domain, self._domain_samplers[domain].draw(rng), None
+                return domain, self._domain_samplers[domain].draw(rng)
             for _ in range(12):
                 sample = synthetic_chat_sample(rng, self.tokenizer, self.max_seq_len, domain=domain)
                 if sample is not None:
-                    return sample[0], sample[1], None
-            return domain, self.single.draw(rng), None
+                    return sample[0], sample[1]
+            return domain, self.single.draw(rng)
         if self.stitch_mix > 0.0 and rng.random() < self.stitch_mix:
             stitched = self._stitched_sample(rng)
             if stitched is not None:
@@ -541,12 +512,11 @@ class ChatLoader:
         if rng.random() < self.task_mix:
             sample = synthetic_chat_sample(rng, self.tokenizer, self.max_seq_len)
             if sample is not None:
-                return sample[0], sample[1], None
+                return sample[0], sample[1]
         dom = self.balancer.sample_domain(rng)
-        return dom, self._domain_samplers[dom].draw(rng), None
+        return dom, self._domain_samplers[dom].draw(rng)
 
     def _split_conversation(self, rng: random.Random) -> Optional[Tuple[List[int], Encoded]]:
-        """Cut a real conversation before a user turn: the past goes to memory, the rest is the window."""
         messages = self.multi.draw(rng)
         cuts = [i for i in range(2, len(messages) - 1) if messages[i]["role"] == "user"]
         rng.shuffle(cuts)
@@ -575,8 +545,41 @@ class ChatLoader:
         past, win = self._recall_sample(rng)
         return "memory", past, win
 
+    def _pop_bucketed_window(self, batch_size: int, rng: random.Random) -> List[Tuple[str, Encoded]]:
+        while not any(len(buf) >= batch_size for buf in self._win_buffers.values()):
+            dom, enc = self._window_sample(rng)
+            self._win_buffers[self._len_bucket(len(enc[0]))].append((dom, enc))
+        ready = [(b, len(buf)) for b, buf in self._win_buffers.items() if len(buf) >= batch_size]
+        r = rng.randrange(sum(cnt for _, cnt in ready))
+        chosen_b = ready[-1][0]
+        acc = 0
+        for b, cnt in ready:
+            acc += cnt
+            if r < acc:
+                chosen_b = b
+                break
+        picked = self._win_buffers[chosen_b][:batch_size]
+        del self._win_buffers[chosen_b][:batch_size]
+        return picked
+
+    def _pop_bucketed_memory(self, batch_size: int, rng: random.Random) -> List[Tuple[str, List[int], Encoded]]:
+        while not any(len(buf) >= batch_size for buf in self._mem_buffers.values()):
+            dom, past, win = self._memory_sample(rng)
+            self._mem_buffers[self._len_bucket(max(len(past), len(win[0])))].append((dom, past, win))
+        ready = [(b, len(buf)) for b, buf in self._mem_buffers.items() if len(buf) >= batch_size]
+        r = rng.randrange(sum(cnt for _, cnt in ready))
+        chosen_b = ready[-1][0]
+        acc = 0
+        for b, cnt in ready:
+            acc += cnt
+            if r < acc:
+                chosen_b = b
+                break
+        picked = self._mem_buffers[chosen_b][:batch_size]
+        del self._mem_buffers[chosen_b][:batch_size]
+        return picked
+
     def _pad_width(self, longest: int) -> int:
-        """Round up to a few fixed widths, which keeps the CUDA allocator from fragmenting."""
         return next((b for b in self._BUCKETS if longest <= b <= self.max_seq_len), self.max_seq_len)
 
     def next_batch(
@@ -588,38 +591,49 @@ class ChatLoader:
         domain: Optional[str] = None,
     ) -> Batch:
         context = None
-        tok_niches_rows: Optional[List[List[int]]] = None
         use_memory = with_context or domain in ("memory", "recall")
         if use_memory:
-            domains, pasts, samples = zip(*(self._memory_sample(rng) for _ in range(batch_size)))
+            if self.use_length_buckets and domain is None and batch_size > 1:
+                picked_m = self._pop_bucketed_memory(batch_size, rng)
+                domains, pasts, samples = zip(*picked_m)
+            else:
+                domains, pasts, samples = zip(*(self._memory_sample(rng) for _ in range(batch_size)))
             width = self._pad_width(max(map(len, pasts)))
             context = pad_rows(pasts, self.tokenizer.PAD_ID, device, width)
         else:
-            domains, samples, raw_niches = zip(*(self._window_sample(rng, domain=domain) for _ in range(batch_size)))
-            if any(rn is not None for rn in raw_niches):
-                tok_niches_rows = [
-                    rn if rn is not None else [domain_to_niche(dom)] * len(x)
-                    for dom, (x, _), rn in zip(domains, samples, raw_niches)
-                ]
+            if self.use_length_buckets and domain is None and batch_size > 1:
+                picked_w = self._pop_bucketed_window(batch_size, rng)
+                domains, samples = zip(*picked_w)
+            else:
+                domains, samples = zip(*(self._window_sample(rng, domain=domain) for _ in range(batch_size)))
         width = self._pad_width(max(len(x) for x, _ in samples))
-        token_niches = None if tok_niches_rows is None else pad_rows(tok_niches_rows, -1, device, width)
         return Batch(
             pad_rows([x for x, _ in samples], self.tokenizer.PAD_ID, device, width),
             pad_rows([y for _, y in samples], IGNORE_INDEX, device, width),
             context,
             tuple(domains),
-            token_niches,
+            None,
         )
 
     @torch.no_grad()
-    def observe_batch_output(self, batch: Batch, logits: torch.Tensor) -> None:
-        """Update per-domain EMA losses directly from already-computed logits (+0 extra forward passes)."""
+    def observe_batch_output(
+        self,
+        batch: Batch,
+        logits: Optional[torch.Tensor] = None,
+        per_token_ce: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Update per-domain EMA losses, reusing already-computed `out.per_token_ce` when available (+0 FLOPs)."""
         if not batch.domains or len(self._domain_samplers) < 2:
             return
         targets = batch.targets
-        per_tok = F.cross_entropy(
-            logits.detach().float().transpose(1, 2), targets, ignore_index=IGNORE_INDEX, reduction="none"
-        )
+        if per_token_ce is not None:
+            per_tok = per_token_ce.detach().float()
+        elif logits is not None:
+            per_tok = F.cross_entropy(
+                logits.detach().float().transpose(1, 2), targets, ignore_index=IGNORE_INDEX, reduction="none"
+            )
+        else:
+            return
         valid = (targets != IGNORE_INDEX).float()
         sample_losses = ((per_tok * valid).sum(dim=-1) / valid.sum(dim=-1).clamp(min=1.0)).tolist()
         self.balancer.observe_batch(batch.domains, sample_losses)

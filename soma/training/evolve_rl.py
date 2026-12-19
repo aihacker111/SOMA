@@ -1,11 +1,10 @@
 """Stage 3 / Unified RL+Evolution (SOMA v8): Forward-Only Self-Guided ES (SGES) or Compact H-LPT GRPO + GNG Mitosis.
 
 Two clean evolutionary RL engines sharing one multi-objective reward (Math + Recall + Chat Fluency + Anti-Repetition):
-  - `rl_method == "sges"` (SOMA v8 default): Runs 100% forward-only Self-Guided ES (Liu et al., IJCAI 2020) over
-    the compact evolutionary subspace (~120K-190K params: RIM cells, Shared Global Workspace, InfiLoop & gates).
-    Uses <3 GiB VRAM (zero activation graph -> cannot OOM!), is O(1) invariant to rollout horizon T, and directly
-    includes held-out chat NLL & DPO margin in scalar fitness so math RL never destroys conversational fluency.
-  - `rl_method == "grpo"`: Compact micro-batched GRPO + Length-Normalized DPO-Positive + Multi-Turn SFT/FPF +
+  - `rl_method == "sges"` (SOMA v8 default): 100% forward-only Self-Guided ES (Liu et al., IJCAI 2020) over the
+    compact evolutionary subspace (~120K-190K params) with precomputed per-step frozen reference logits, batched
+    multi-prompt CUDA-Graph rollouts, zero redundant 19th telemetry pass, and active ZPD curriculum updates.
+  - `rl_method == "grpo"`: Compact micro-batched GRPO + Length-Normalized DPO-Positive + Multi-Turn SFT +
     endogenous GNG mitosis & apoptosis (benefiting from H-LPT Shared Loop-1 KV's ~75% KV VRAM reduction).
 """
 
@@ -16,14 +15,14 @@ import math
 import random
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ..core import SOMAOrganism, save_checkpoint
-from ..core.generation import clear_decode_graphs, generate_batch, score_responses
+from ..core.generation import clear_decode_graphs, generate_batch, generate_multi_prompt, score_responses
 from ..corpus.loaders import (
     Batch,
     ChatLoader,
@@ -57,6 +56,31 @@ _MAX_KL = 1.5
 _SELECTION_BATCH = 10
 _WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?")
 _CONTROL_TAG_RE = re.compile(r"<[A-Z_/]+>")
+
+
+class _SGESRefCache(NamedTuple):
+    """Per-step precomputed frozen reference outputs (computed ONCE instead of 19x per SGES step)."""
+
+    lp_ref: Optional[torch.Tensor]
+    chat_valid: torch.Tensor
+    has_chat_valid: bool
+    dpo_c_mb: Optional[torch.Tensor]
+    dpo_r_mb: Optional[torch.Tensor]
+    dpo_pl: Optional[torch.Tensor]
+    ref_c: Optional[torch.Tensor]
+    ref_r: Optional[torch.Tensor]
+
+
+class _PreparedMathItem(NamedTuple):
+    domain: str
+    task: VerifiableTask
+    prompt: List[int]
+
+
+class _PreparedRecallItem(NamedTuple):
+    past_ids: List[int]
+    prompt: List[int]
+    pattern: re.Pattern
 
 
 def _expression_fitness(raw_text: str, ended_naturally: bool, tokenizer: SingleDigitBPETokenizer) -> float:
@@ -101,13 +125,13 @@ def _expression_fitness(raw_text: str, ended_naturally: bool, tokenizer: SingleD
 
 
 def _rl_mitosis_steps(births: int, total_steps: int) -> List[int]:
-    """Spread endogenous GNG births across 15%..50% of RL training."""
+    """Spread endogenous GNG births across 15%..45% so every newborn finishes nursery before apoptosis (>55%)."""
     if births <= 0:
         return []
     if total_steps <= births + 1:
         return list(range(1, births + 1))
     lo = max(1, round(0.15 * total_steps))
-    hi = min(total_steps - 1, max(lo + births - 1, round(0.50 * total_steps)))
+    hi = min(total_steps - 1, max(lo + births - 1, round(0.45 * total_steps)))
     if births == 1:
         return [lo]
     return [max(1, round(lo + i * (hi - lo) / (births - 1))) for i in range(births)]
@@ -292,77 +316,177 @@ def _evaluate_selection(
 # ---------------------------------------------------------------------- Mode 1: Forward-Only SGES RL (SOMA v8 Default)
 
 @torch.no_grad()
-def _sges_evaluate_suite(
-    model: SOMAOrganism,
+def _precompute_sges_ref(
     reference: SOMAOrganism,
-    tokenizer: SingleDigitBPETokenizer,
-    runtime: RuntimeDevice,
-    math_tasks: List[VerifiableTask],
-    recall_seed: int,
-    n_recall: int,
     chat_batch: Batch,
     dpo_batch: Optional[Any],
+    pad_id: int,
+    loops: int,
+    runtime: RuntimeDevice,
+) -> _SGESRefCache:
+    """Compute frozen reference log-probs ONCE per step instead of 19x inside `sges.step()`."""
+    reference.eval()
+    valid = (chat_batch.targets != IGNORE_INDEX) & (chat_batch.targets != pad_id)
+    has_valid = bool(valid.any())
+    lp_ref: Optional[torch.Tensor] = None
+    if has_valid:
+        with autocast_context(runtime):
+            out_ref = run_batch(reference, chat_batch, loops=loops)
+        lp_ref = F.log_softmax(out_ref.logits.float(), dim=-1)
+
+    dpo_c_mb = dpo_r_mb = dpo_pl = ref_c = ref_r = None
+    if dpo_batch is not None:
+        dpo_c_mb = _trim_pad(dpo_batch.chosen, pad_id)
+        dpo_r_mb = _trim_pad(dpo_batch.rejected, pad_id)
+        dpo_pl = dpo_batch.prompt_lens
+        with autocast_context(runtime):
+            ref_c = score_responses(reference, dpo_c_mb, dpo_pl, pad_id, loops, compute_entropy=False).mean_logprob
+            ref_r = score_responses(reference, dpo_r_mb, dpo_pl, pad_id, loops, compute_entropy=False).mean_logprob
+
+    return _SGESRefCache(lp_ref, valid.float(), has_valid, dpo_c_mb, dpo_r_mb, dpo_pl, ref_c, ref_r)
+
+
+def _prepare_sges_step_items(
+    tasks: ReasoningTaskPool,
+    tokenizer: SingleDigitBPETokenizer,
+    max_seq_len: int,
+    n_math: int,
+    n_recall: int,
+    rng: random.Random,
+) -> Tuple[List[_PreparedMathItem], List[_PreparedRecallItem]]:
+    """Sample & pre-tokenize math and recall probes once per SGES step."""
+    math_items: List[_PreparedMathItem] = []
+    for _ in range(max(1, n_math)):
+        dom, task = tasks.sample_with_domain(rng)
+        prompt = tokenizer.encode_prompt(task.messages, task.context)
+        if len(prompt) + 4 <= max_seq_len:
+            math_items.append(_PreparedMathItem(dom, task, prompt))
+
+    recall_items: List[_PreparedRecallItem] = []
+    for _ in range(max(0, n_recall)):
+        dlg = generate_recall_dialogue(rng, n_facts=rng.randint(2, 4), n_filler=rng.randint(1, 3))
+        past_list = tokenizer.encode_history(dlg.past)
+        prompt = tokenizer.encode_prompt([dlg.question])
+        if len(past_list) <= max_seq_len and len(prompt) + 4 <= max_seq_len:
+            pat = re.compile(rf"\b{re.escape(dlg.answer.lower())}\b")
+            recall_items.append(_PreparedRecallItem(past_list, prompt, pat))
+    return math_items, recall_items
+
+
+@torch.no_grad()
+def _sges_evaluate_suite(
+    model: SOMAOrganism,
+    ref_cache: _SGESRefCache,
+    tokenizer: SingleDigitBPETokenizer,
+    runtime: RuntimeDevice,
+    math_items: List[_PreparedMathItem],
+    recall_items: List[_PreparedRecallItem],
+    recall_past_tensor: Optional[torch.Tensor],
+    chat_batch: Batch,
     loops: int,
     rollout_tokens: int,
     kl_beta: float,
     dpo_beta: float,
-) -> Tuple[float, Dict[str, float]]:
-    """100% forward-only multi-objective scalar fitness: Math + Recall + Chat Fluency + DPO Margin - KL."""
+) -> Tuple[float, Dict[str, Any]]:
+    """100% forward-only batched multi-objective scalar fitness: Math + Recall + Chat Fluency + DPO - KL."""
     model.eval()
     pad_id = tokenizer.PAD_ID
+    bos_id = tokenizer.BOS_ID
 
-    # 1. Verifiable math / reasoning score (greedy cached forward rollouts)
+    # 1. Batched verifiable math / reasoning rollouts (all math prompts in ONE CUDA-Graph pass!)
     math_scores: List[float] = []
     math_pass = 0
-    for task in math_tasks:
-        roll = _rollout_reasoning(model, tokenizer, runtime, task, group=1, loops=loops, rollout_tokens=rollout_tokens, greedy=True)
-        if roll is not None:
-            math_scores.append(roll[2][0])
-            math_pass += roll[3]
+    per_dom_hits: Dict[str, List[float]] = {}
+    if math_items:
+        prompts_m = [it.prompt for it in math_items]
+        max_p = max(len(p) for p in prompts_m)
+        room = model.cfg.max_seq_len - max_p
+        max_cat_budget = max(_task_rollout_budget(it.task.category, rollout_tokens)[0] for it in math_items)
+        budget = min(max_cat_budget, max(4, room))
+        think_b = max(1, min(budget - 16, int(budget * 0.72))) if budget >= 24 else max(1, budget // 2)
+        with autocast_context(runtime):
+            gens_m = generate_multi_prompt(
+                model, prompts_m, max_new_tokens=budget, loops=loops, temperature=0.0,
+                top_p=0.92, max_think_tokens=think_b,
+            )
+        for it, gen in zip(math_items, gens_m):
+            raw_text = tokenizer.decode(gen.gen_ids, skip_special=False)
+            correct, score = verify_reasoning_answer(raw_text, it.task)
+            math_pass += int(correct)
+            per_dom_hits.setdefault(it.domain, []).append(float(correct))
+            bonus = (
+                0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10)
+                + _expression_fitness(raw_text, gen.ended_naturally, tokenizer)
+                if correct
+                else 0.0
+            )
+            math_scores.append(score + bonus)
     math_reward = mean(math_scores) if math_scores else 0.0
     math_acc = math_pass / max(len(math_scores), 1)
+    per_dom_pass = {d: mean(v) for d, v in per_dom_hits.items()}
 
-    # 2. Cross-window memory recall score (deterministic per-step seed)
-    rec_rng = random.Random(recall_seed)
+    # 2. Batched cross-window memory recall rollouts (1 encode_memory + 1 generate_multi_prompt pass!)
     rec_scores: List[float] = []
-    for _ in range(n_recall):
-        roll = _rollout_recall(model, tokenizer, runtime, rec_rng, group=1, loops=loops, rollout_tokens=rollout_tokens, greedy=True)
-        if roll is not None:
-            rec_scores.append(roll[2][0])
+    if recall_items and recall_past_tensor is not None:
+        prompts_r = [it.prompt for it in recall_items]
+        max_pr = max(len(p) for p in prompts_r)
+        budget_r, think_r = _task_rollout_budget("recall", rollout_tokens)
+        budget_r = min(budget_r, max(4, model.cfg.max_seq_len - max_pr))
+        think_r = min(think_r, max(1, budget_r - 12) if budget_r >= 20 else max(1, budget_r // 2))
+        with autocast_context(runtime):
+            mem_batch = model.encode_memory(recall_past_tensor, pad_id=pad_id, bos_id=bos_id)
+            mem_list = [mem_batch._map(lambda t, i=i: t[i : i + 1]) for i in range(len(recall_items))]
+            gens_r = generate_multi_prompt(
+                model, prompts_r, max_new_tokens=budget_r, mem_states=mem_list, loops=loops,
+                temperature=0.0, top_p=0.92, max_think_tokens=think_r,
+            )
+        for it, gen in zip(recall_items, gens_r):
+            raw_text = tokenizer.decode(gen.gen_ids, skip_special=False)
+            reply = tokenizer.strip_think_tags(raw_text).lower()
+            correct = it.pattern.search(reply) is not None
+            bonus = (
+                0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10)
+                + _expression_fitness(raw_text, gen.ended_naturally, tokenizer)
+                if correct
+                else 0.0
+            )
+            rec_scores.append(float(correct) + bonus)
     rec_reward = mean(rec_scores) if rec_scores else 0.0
 
-    # 3. Chat NLL + KL preservation against frozen reference anchor (prevents RL from destroying dialogue!)
+    # 3. Chat NLL + KL preservation against precomputed frozen reference (ZERO extra reference pass!)
     with autocast_context(runtime):
-        out_cur = run_batch(model, chat_batch, loops=loops)
-        out_ref = run_batch(reference, chat_batch, loops=loops)
+        out_cur = run_batch(model, chat_batch, loops=loops, update_mem_state=False)
     chat_lm = float(out_cur.final_lm_loss)
     fp_res = out_cur.fp_residual
     mi_xc = out_cur.mi_xc
     diff_loss = float(out_cur.diff_loss) if out_cur.diff_loss is not None else 0.0
 
-    valid = (chat_batch.targets != IGNORE_INDEX) & (chat_batch.targets != pad_id)
-    if bool(valid.any()):
+    if ref_cache.has_chat_valid and ref_cache.lp_ref is not None:
         lp_cur = F.log_softmax(out_cur.logits.float(), dim=-1)
-        lp_ref = F.log_softmax(out_ref.logits.float(), dim=-1)
-        kl_bt = (lp_ref.exp() * (lp_ref - lp_cur)).sum(dim=-1).clamp(min=0.0, max=10.0)
-        kl_val = float((kl_bt * valid.float()).sum() / valid.float().sum().clamp(min=1.0))
+        kl_bt = (ref_cache.lp_ref.exp() * (ref_cache.lp_ref - lp_cur)).sum(dim=-1).clamp(min=0.0, max=10.0)
+        kl_val = float((kl_bt * ref_cache.chat_valid).sum() / ref_cache.chat_valid.sum().clamp(min=1.0))
     else:
         kl_val = 0.0
 
-    # 4. Optional DPO preference margin (pure forward)
+    # 4. Optional DPO preference margin reusing precomputed `ref_c` and `ref_r`
     dpo_score = 0.0
     dpo_acc = 0.0
-    if dpo_batch is not None:
-        c_mb = _trim_pad(dpo_batch.chosen, pad_id)
-        r_mb = _trim_pad(dpo_batch.rejected, pad_id)
-        pl = dpo_batch.prompt_lens
+    if (
+        ref_cache.dpo_c_mb is not None
+        and ref_cache.dpo_r_mb is not None
+        and ref_cache.dpo_pl is not None
+        and ref_cache.ref_c is not None
+        and ref_cache.ref_r is not None
+    ):
         with autocast_context(runtime):
-            ref_c = score_responses(reference, c_mb, pl, pad_id, loops, compute_entropy=False).mean_logprob
-            ref_r = score_responses(reference, r_mb, pl, pad_id, loops, compute_entropy=False).mean_logprob
-            cur_c = score_responses(model, c_mb, pl, pad_id, loops, compute_entropy=False).mean_logprob
-            cur_r = score_responses(model, r_mb, pl, pad_id, loops, compute_entropy=False).mean_logprob
-        margin = dpo_beta * ((cur_c - ref_c) - (cur_r - ref_r))
-        dpo_score = float(F.logsigmoid(margin).mean().item())  # in (-inf, 0], higher is better
+            cur_c = score_responses(
+                model, ref_cache.dpo_c_mb, ref_cache.dpo_pl, pad_id, loops, compute_entropy=False
+            ).mean_logprob
+            cur_r = score_responses(
+                model, ref_cache.dpo_r_mb, ref_cache.dpo_pl, pad_id, loops, compute_entropy=False
+            ).mean_logprob
+        margin = dpo_beta * ((cur_c - ref_cache.ref_c) - (cur_r - ref_cache.ref_r))
+        dpo_score = float(F.logsigmoid(margin).mean().item())
         dpo_acc = float((margin > 0).float().mean().item())
 
     fitness = (
@@ -382,6 +506,7 @@ def _sges_evaluate_suite(
         "dpo_acc": dpo_acc,
         "kl": kl_val,
         "fp_res": fp_res,
+        "per_dom_pass": per_dom_pass,
     }
 
 
@@ -415,21 +540,27 @@ def _run_sges_rl(
     apoptosis_every: int,
     eval_every: int,
     save_every: int,
+    use_compile: bool,
     rng: random.Random,
 ) -> Dict[str, Any]:
     pad_id = tokenizer.PAD_ID
     goal = min(max(target_cells, model.num_cells), model.cfg.max_cells)
     births = _rl_mitosis_steps(goal - model.num_cells, steps)
 
+    compile_on = bool(use_compile and runtime.mode == "cuda")
+    if compile_on:
+        compile_cortex_blocks(model, dynamic=True)
+
     evo_params = select_evo_parameters(model)
     sges = SelfGuidedES(evo_params, sigma=sges_sigma, lr=sges_lr, weight_decay=1e-3, seed=rng.randrange(1 << 30))
     evo_count = sum(p.numel() for p in evo_params)
 
     print(
-        f"\n[SOMA v8 | Stage 3 SGES Evolutionary RL (Forward-Only)] {runtime.description} | "
+        f"\n[SOMA v8.1 | Stage 3 SGES Evolutionary RL (Batched Forward-Only)] {runtime.description} | "
         f"cells {model.num_cells} -> {goal} (GNG births@{births})\n"
         f"  {steps:,} steps | evo_subspace={evo_count:,}/{model.count_parameters():,} params | "
-        f"pairs={sges_pairs} (2P={2 * sges_pairs} rollouts/st) | sigma={sges_sigma} lr={sges_lr} | loops={n_loops}",
+        f"pairs={sges_pairs} (2P={2 * sges_pairs}) | sigma={sges_sigma} lr={sges_lr} | loops={n_loops} | "
+        f"compile={'ON' if compile_on else 'OFF'}",
         flush=True,
     )
 
@@ -438,11 +569,14 @@ def _run_sges_rl(
     recent_dpo: List[float] = []
     recent_kl: List[float] = []
     scores: Dict[str, float] = {}
-    last_info: Dict[str, float] = {}
 
     for step in range(1, steps + 1):
-        step_tasks = [tasks.sample(rng) for _ in range(max(1, sges_math_tasks))]
-        recall_seed = rng.randrange(1 << 30)
+        math_items, recall_items = _prepare_sges_step_items(
+            tasks, tokenizer, model.cfg.max_seq_len, sges_math_tasks, sges_recall_tasks, rng
+        )
+        recall_past_t = (
+            pad_rows([it.past_ids for it in recall_items], pad_id, runtime.device) if recall_items else None
+        )
         chat_b = (
             train_chat.next_batch(min(4, sft_batch_size), runtime.device, rng, with_context=False)
             if train_chat is not None
@@ -454,34 +588,30 @@ def _run_sges_rl(
             else None
         )
 
-        # Observe GNG local errors & CHL edges on the step's chat batch before SGES perturbation
+        # Compute frozen reference outputs ONCE for the entire SGES step (eliminates 18/19 ref passes!)
+        ref_cache = _precompute_sges_ref(reference, chat_b, dpo_b, pad_id, n_loops, runtime)
+
         with torch.no_grad(), autocast_context(runtime):
-            obs_out = run_batch(model.eval(), chat_b, loops=n_loops)
+            obs_out = run_batch(model.eval(), chat_b, loops=n_loops, update_mem_state=False)
         model.observe_gng(obs_out.alive_weights, obs_out.per_token_ce, chat_b.inputs, pad_id)
         if model.num_cells > 1 and obs_out.alive_weights is not None:
             engine.metabolize(model, model.alive_shares(obs_out.alive_weights, chat_b.inputs, pad_id))
 
-        def eval_fn() -> float:
-            nonlocal last_info
-            fit, info = _sges_evaluate_suite(
-                model, reference, tokenizer, runtime, step_tasks, recall_seed, sges_recall_tasks,
-                chat_b, dpo_b, n_loops, rollout_tokens, kl_beta, dpo_beta,
+        def eval_fn() -> Tuple[float, Dict[str, Any]]:
+            return _sges_evaluate_suite(
+                model, ref_cache, tokenizer, runtime, math_items, recall_items, recall_past_t,
+                chat_b, n_loops, rollout_tokens, kl_beta, dpo_beta,
             )
-            last_info = info
-            return fit
 
         res = sges.step(eval_fn, n_pairs=sges_pairs, verify_commit=True)
         commits += int(res.committed)
-        # Re-evaluate final committed state once for clean telemetry
-        _, final_info = _sges_evaluate_suite(
-            model, reference, tokenizer, runtime, step_tasks, recall_seed, sges_recall_tasks,
-            chat_b, dpo_b, n_loops, rollout_tokens, kl_beta, dpo_beta,
-        )
-        recent_pass.append(final_info["math_acc"])
-        recent_dpo.append(final_info["dpo_acc"])
-        recent_kl.append(final_info["kl"])
+        final_info: Dict[str, Any] = res.info or {"math_acc": 0.0, "dpo_acc": 0.0, "kl": 0.0, "per_dom_pass": {}}
+        for dom, rate in final_info.get("per_dom_pass", {}).items():
+            tasks.observe(dom, rate)
+        recent_pass.append(float(final_info["math_acc"]))
+        recent_dpo.append(float(final_info["dpo_acc"]))
+        recent_kl.append(float(final_info["kl"]))
 
-        # GNG Error-Driven Mitosis
         while births and step >= births[0]:
             births.pop(0)
             report, _ = engine.tournament_mitosis(model, selection_batch_fn(step), tournament_candidates)
@@ -493,8 +623,13 @@ def _run_sges_rl(
                 f"fitness {report.fitness_before:.4f} -> {report.fitness_after:.4f}"
             )
 
-        # GNG Age / ATP Apoptosis
-        if apoptosis_every > 0 and step % apoptosis_every == 0 and model.num_cells >= 3:
+        if (
+            apoptosis_every > 0
+            and step % apoptosis_every == 0
+            and step > int(0.55 * steps)
+            and model.num_cells == goal
+            and model.num_cells >= 3
+        ):
             report = engine.apoptosis(model)
             if report is not None:
                 clear_decode_graphs(model)
@@ -539,7 +674,7 @@ def _run_sges_rl(
         "num_cells": model.num_cells,
         "sges_commits": commits,
         "sges_alpha": round(sges.alpha, 3),
-        "grpo_updates": commits,  # unified update counter
+        "grpo_updates": commits,
         "dpo_updates": commits if (pairs is not None and len(pairs) > 0) else 0,
         "sft_updates": 0,
         "pass_rate": mean(recent_pass[-50:]) if recent_pass else 0.0,
@@ -743,9 +878,10 @@ def _sft_step(
         inp_mb = batch.inputs[s:e]
         cut = _trim_pad_len(inp_mb, pad_id)
         ctx_mb = None if batch.context is None else _trim_pad(batch.context[s:e], pad_id)
-        sub = Batch(inp_mb[:, :cut], batch.targets[s:e, :cut], ctx_mb)
+        sub_dom = None if batch.domains is None else batch.domains[s:e]
+        sub = Batch(inp_mb[:, :cut], batch.targets[s:e, :cut], ctx_mb, sub_dom)
         with autocast_context(runtime):
-            out = run_batch(model, sub, loops=n_loops)
+            out = run_batch(model, sub, loops=n_loops, run_dsm=False, run_eqprop=False)
             mb_loss = out.lm_loss + auxiliary_loss(model, out)
             if out.diff_loss is not None and diff_weight > 0.0:
                 mb_loss = mb_loss + diff_weight * out.diff_loss
@@ -754,7 +890,8 @@ def _sft_step(
         require_finite(float(mb_loss.detach().item()), step)
         scaler.scale(scaled_loss).backward()
         model.observe_gng(out.alive_weights, out.per_token_ce, sub.inputs, pad_id)
-        train_chat.observe_batch_output(sub, out.logits)
+        if s == 0 and (step <= 16 or step % 8 == 0):
+            train_chat.observe_batch_output(sub, per_token_ce=out.per_token_ce)
         lm_acc += w * float(out.final_lm_loss.detach().item())
         if model.num_cells > 1 and out.alive_weights is not None:
             mb_shares = model.alive_shares(out.alive_weights, sub.inputs, pad_id) * w
@@ -817,7 +954,7 @@ def run_evolve_rl(
     use_compile: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """SOMA v8 Evolutionary RL: `rl_method='sges'` (default forward-only <3GB VRAM) or `'grpo'` (compact H-LPT)."""
+    """SOMA v8.1 Evolutionary RL: `rl_method='sges'` (batched forward-only <3GB VRAM) or `'grpo'` (compact H-LPT)."""
     if rl_method not in ("sges", "grpo"):
         raise ValueError(f"rl_method must be 'sges' or 'grpo', got {rl_method!r}")
 
@@ -860,7 +997,7 @@ def run_evolve_rl(
                 model, reference, tokenizer, runtime, tasks, train_chat, pairs, val_batches, selection_batch,
                 engine, recorder, bar, steps, n_loops, rollout_tokens, sges_pairs, sges_sigma, sges_lr,
                 sges_math_tasks, sges_recall_tasks, kl_beta, dpo_beta, dpo_batch_size, sft_batch_size,
-                target_cells, tournament_candidates, apoptosis_every, eval_every, save_every, rng,
+                target_cells, tournament_candidates, apoptosis_every, eval_every, save_every, use_compile, rng,
             )
 
         # Compact H-LPT GRPO + DPO-Positive + Multi-Turn SFT + Endogenous GNG Mitosis
@@ -879,14 +1016,16 @@ def run_evolve_rl(
         )
         optimizer = build_optimizer(model, lr=lr, **optim_args)
         scaler = make_scaler(runtime)
-        if use_compile and runtime.mode == "cuda":
+        compile_on = bool(use_compile and runtime.mode == "cuda")
+        if compile_on:
             compile_cortex_blocks(model, dynamic=True)
 
         print(
-            f"\n[SOMA v8 | Stage 3 Compact H-LPT GRPO+DPO+GNG] {runtime.description} | "
+            f"\n[SOMA v8.1 | Stage 3 Compact H-LPT GRPO+DPO+GNG] {runtime.description} | "
             f"cells {model.num_cells} -> {goal} (GNG births@{births})\n"
             f"  {steps:,} steps | GRPO group={grpo_group} (mb={grpo_micro_batch}, tok<={rollout_tokens}) | "
-            f"DPO bs={dpo_batch_size}/mb={dpo_micro_batch} | lr={lr:.1e} | loops={n_loops}",
+            f"DPO bs={dpo_batch_size}/mb={dpo_micro_batch} | lr={lr:.1e} | loops={n_loops} | "
+            f"compile={'ON' if compile_on else 'OFF'} ckpt={'ON' if model.cfg.grad_checkpoint else 'OFF'}",
             flush=True,
         )
 
@@ -899,7 +1038,7 @@ def run_evolve_rl(
         for step in range(1, steps + 1):
             step_lr = lr * wsd_multiplier(step, steps, warmup=min(100, max(5, steps // 20)))
             optimizer.set_lr(step_lr)
-            in_nursery = apoptosis_every <= 0 or step <= int(0.45 * steps)
+            in_nursery = apoptosis_every <= 0 or step <= int(0.55 * steps) or model.num_cells < goal
 
             u = rng.random()
             has_dpo = pairs is not None and len(pairs) > 0
@@ -915,13 +1054,16 @@ def run_evolve_rl(
                 )
                 sft_updates += 1
             elif u < p_sft + p_ver or not has_dpo:
+                dom: Optional[str] = None
                 if rng.random() < recall_prob:
                     rollout = _rollout_recall(model, tokenizer, runtime, rng, grpo_group, n_loops, rollout_tokens)
                 else:
-                    task = tasks.sample(rng)
+                    dom, task = tasks.sample_with_domain(rng)
                     rollout = _rollout_reasoning(model, tokenizer, runtime, task, grpo_group, n_loops, rollout_tokens)
                 if rollout is not None:
                     prompt, sequences, rewards, correct, past_ids = rollout
+                    if dom is not None:
+                        tasks.observe(dom, correct / grpo_group)
                     passed_tot += correct
                     rolled_tot += grpo_group
                     if 0 < correct < grpo_group:

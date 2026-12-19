@@ -10,8 +10,8 @@ Four non-overlapping biological/mathematical organs in one strictly causal singl
   3. Conscious Workspace (RIM): Tight 4-slot persistent Shared Global Workspace (Goyal et al., ICLR 2022) +
                                 Strict-Dormancy Top-k_A RIM specialist cells (null-slot abstention, exact 0.0 on
                                 dormant cells) + Fritzke (1994) GNG error-driven mitosis & edge-aging apoptosis.
-  4. Motor Readout (Coda):      Untied MotorBlock + weight-tied LM head with Deep Supervision / 1-Step Equilibrium,
-                                Post-Cortex Latent Episodic Commit, and GNCA/FPRM intrinsic escalation halting.
+  4. Motor Readout (Coda):      Untied MotorBlock + weight-tied LM head with Mid+Final Deep Supervision / 1-Step
+                                Equilibrium, Post-Cortex Latent Episodic Commit, and GNCA/FPRM escalation halting.
 """
 
 from __future__ import annotations
@@ -27,7 +27,14 @@ from torch.utils.checkpoint import checkpoint
 
 from .adapters import BaseModalityAdapter, LanguageAdapter
 from .config import LoopTraceStep, SOMACache, SOMAConfig, SOMAOutput
-from .cortex import DistributedExponentialDAM, LayerCache, MotorBlock, ParallelSwiGLUDistDAM, SharedKV, UnifiedAssociativeLayer
+from .cortex import (
+    DistributedExponentialDAM,
+    LayerCache,
+    MotorBlock,
+    ParallelSwiGLUDistDAM,
+    SharedKV,
+    UnifiedAssociativeLayer,
+)
 from .engram import EngramCache, EngramConditionalMemory
 from .losses import (
     contraction_loss,
@@ -38,7 +45,14 @@ from .losses import (
     stochastic_kl_loss,
     token_cross_entropy,
 )
-from .memory import DeltaCache, EpisodicCache, MemoryResult, PlasticWorkingMemory, SOMAState
+from .memory import (
+    DeltaCache,
+    EpisodicCache,
+    EpisodicReadCache,
+    MemoryResult,
+    PlasticWorkingMemory,
+    SOMAState,
+)
 from .primitives import RMSNorm, build_fox_block_mask, build_rope_cache, document_causal_mask, document_starts, unit_rms
 from .workspace import SharedGlobalWorkspace, make_orthogonal_keys, update_gng_topology
 
@@ -66,6 +80,7 @@ class Percept(NamedTuple):
     block_mask: Any = None
     engram_cache: Optional[EngramCache] = None
     engram_gate: Optional[torch.Tensor] = None
+    ep_read_cache: Optional[EpisodicReadCache] = None
 
 
 @dataclass
@@ -170,18 +185,16 @@ class SOMAOrganism(nn.Module):
         self.ep_loop_gate = nn.Parameter(torch.full((d,), 0.15)) if c.use_episodic else None
         self.out_gate = nn.Parameter(torch.ones(d))
 
-        # Stochastic Langevin transition head -> stationary distribution pi_theta(z|x) instead of point attractor
         if c.use_stochastic_loops and c.langevin_rank > 0:
             self.sigma_down: Optional[nn.Linear] = nn.Linear(d, c.langevin_rank, bias=False)
             self.sigma_up: Optional[nn.Linear] = nn.Linear(c.langevin_rank, d, bias=True)
             nn.init.normal_(self.sigma_down.weight, std=1.0 / math.sqrt(d))
             nn.init.normal_(self.sigma_up.weight, std=0.05 / math.sqrt(c.langevin_rank))
-            nn.init.constant_(self.sigma_up.bias, -1.1)  # sigmoid(-1.1) ~ 0.25 * langevin_max_sigma
+            nn.init.constant_(self.sigma_up.bias, -1.1)
         else:
             self.sigma_down = None
             self.sigma_up = None
 
-        # InfiLoop Loop-Native Attention Residual (O(1) memory, D + 1 = 513 parameters using parameter-free unit_rms)
         if c.use_infiloop:
             self.infiloop_q: Optional[nn.Parameter] = nn.Parameter(torch.zeros(d))
             self.infiloop_raw_decay: Optional[nn.Parameter] = nn.Parameter(torch.tensor(0.0))
@@ -224,12 +237,10 @@ class SOMAOrganism(nn.Module):
         self.cell_key = nn.Parameter(make_orthogonal_keys(k, c.ws_dim))
         self.cell_bias = nn.Parameter(torch.zeros(k))
         self.epigenetic_genes = nn.Parameter(torch.zeros(k, NUM_GENES))
-        # Per-cell RIM specialist low-rank adapters (cell_up & cell_ws_proj zero-init -> smooth newborn invariance)
         self.cell_down = nn.Parameter(torch.randn(k, c.cell_rank, d) / math.sqrt(d))
         self.cell_up = nn.Parameter(torch.zeros(k, d, c.cell_rank))
         self.cell_ws_proj = nn.Parameter(torch.zeros(k, c.ws_dim, c.cell_rank))
 
-        # GNG (Fritzke 1994) local error & CHL topology buffers + metabolic health
         self.register_buffer("gng_error", torch.zeros(k, dtype=torch.float32))
         edges = torch.zeros((k, k), dtype=torch.bool)
         if k > 1:
@@ -248,7 +259,7 @@ class SOMAOrganism(nn.Module):
         input_ids: torch.Tensor,
         pad_id: int = 0,
     ) -> None:
-        """Update GNG local errors and CHL topological edges from a training batch."""
+        """Update GNG local errors and CHL topological edges from a training batch (zero GPU->CPU sync)."""
         if alive_weights is None:
             return
         tok_valid = (input_ids != pad_id).float()
@@ -384,6 +395,7 @@ class SOMAOrganism(nn.Module):
         ep_cache: Optional[EpisodicCache] = None,
         engram_cache: Optional[EngramCache] = None,
         use_cache: bool = False,
+        left_pad_lens: Optional[torch.Tensor] = None,
     ) -> Percept:
         doc_starts = document_starts(input_ids, bos_id) if use_doc_mask else None
         tok_valid = (input_ids != pad_id).float()
@@ -402,14 +414,28 @@ class SOMAOrganism(nn.Module):
 
         all_fox = all(getattr(layer, "_orig_mod", layer).mixer_type == "fox" for layer in self.core_layers)
         block_mask = None
-        if not use_cache and any(getattr(layer, "_orig_mod", layer).mixer_type == "fox" for layer in self.core_layers):
+        if (
+            not use_cache
+            and left_pad_lens is None
+            and any(getattr(layer, "_orig_mod", layer).mixer_type == "fox" for layer in self.core_layers)
+        ):
             block_mask = build_fox_block_mask(doc_starts, x.shape[1], x.device, x.dtype)
         attn_mask = None if (block_mask is not None and all_fox) else document_causal_mask(doc_starts)
+
+        if left_pad_lens is not None and x.shape[1] > 1:
+            seq_len = x.shape[1]
+            pos = torch.arange(seq_len, device=x.device)
+            causal = pos.unsqueeze(0) <= pos.unsqueeze(1)
+            k_ok = pos.view(1, 1, seq_len) >= left_pad_lens.to(x.device).view(-1, 1, 1)
+            diag = torch.eye(seq_len, device=x.device, dtype=torch.bool).unsqueeze(0)
+            pad_causal = ((causal.unsqueeze(0) & k_ok) | diag).unsqueeze(1)
+            attn_mask = pad_causal if attn_mask is None else (attn_mask & pad_causal)
+
         return Percept(
             stream, memory, cos, sin, attn_mask, doc_starts, tok_valid,
             memory.ep_key_bank, memory.ep_val_bank, memory.ep_read_mask,
             memory.ep_bank_pos, memory.ep_tok_pos, memory.ep_bank_valid,
-            block_mask, next_engram_cache, engram_gate,
+            block_mask, next_engram_cache, engram_gate, memory.ep_read_cache,
         )
 
     def _langevin_sigma(self, z: torch.Tensor) -> Optional[torch.Tensor]:
@@ -437,10 +463,7 @@ class SOMAOrganism(nn.Module):
         tok_valid: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
     ) -> SOMAState:
-        """Write post-cortex settled latents `z_latent: (B, T, D)` directly into Temporal Sparsemax Episodic DAM.
-
-        Used by `forward()`, `encode_memory()`, and zero-extra-FLOP multi-turn `ChatSession` updates.
-        """
+        """Write post-cortex settled latents `z_latent: (B, T, D)` directly into Temporal Sparsemax Episodic DAM."""
         base = prev_state or SOMAState()
         if self.memory.episodic is None:
             return base
@@ -457,16 +480,13 @@ class SOMAOrganism(nn.Module):
         pad_id: int = 0,
         bos_id: int = 1,
     ) -> SOMAState:
-        """Absorb tokens into O(d) Conv-DeltaNet + Temporal Asymmetric Latent Episodic DAM.
-
-        Under `ep_write_source='post_cortex'` (SOMA v8.1 default), runs the recurrent cortex (`ep_encode_loops` or
-        `default_loops`, skipping the LM head) and writes the settled fixed-point latents into the Temporal DAM.
-        """
+        """Absorb tokens into O(d) Conv-DeltaNet + Temporal Asymmetric Latent Episodic DAM."""
         if self.cfg.ep_write_source == "post_cortex" and self.memory.episodic is not None:
             enc_loops = self.cfg.ep_encode_loops if self.cfg.ep_encode_loops > 0 else self.cfg.default_loops
             out = self.forward(
                 input_ids, loops=enc_loops, mem_state=mem_state, use_doc_mask=use_doc_mask,
                 pad_id=pad_id, bos_id=bos_id, skip_decode=True, force_phantom_1step=self.training,
+                update_mem_state=True,
             )
             return out.mem_state
         doc_starts = document_starts(input_ids, bos_id) if use_doc_mask else None
@@ -544,6 +564,10 @@ class SOMAOrganism(nn.Module):
         skip_decode: bool = False,
         return_latent: bool = False,
         force_phantom_1step: bool = False,
+        run_dsm: bool = True,
+        run_eqprop: bool = True,
+        update_mem_state: Optional[bool] = None,
+        left_pad_lens: Optional[torch.Tensor] = None,
     ) -> SOMAOutput:
         c = self.cfg
         k_cells = self.num_cells
@@ -562,6 +586,7 @@ class SOMAOrganism(nn.Module):
             ep_cache=None if cache is None else cache.sensory_ep,
             engram_cache=None if cache is None else cache.engram,
             use_cache=caching,
+            left_pad_lens=left_pad_lens,
         )
         stream, tok_valid = percept.stream, percept.tok_valid
         dtype = stream.dtype
@@ -570,7 +595,7 @@ class SOMAOrganism(nn.Module):
         x_stem = stream.unsqueeze(1)  # (B, 1, T, D)
         anc_gain = torch.sigmoid(self.anchor_gate).to(dtype)
         anchors_stem = anc_gain * self.inject_norm(x_stem)
-        gains = F.softplus(self.epigenetic_genes + _SOFTPLUS_ONE).to(dtype)  # (K, 3)
+        gains = F.softplus(self.epigenetic_genes + _SOFTPLUS_ONE).to(dtype)
         step_cap = 0 if self.step_emb is None else max(0, min(self.step_emb.shape[0], c.max_train_loops) - 1)
 
         if init_noise_std is None:
@@ -585,7 +610,6 @@ class SOMAOrganism(nn.Module):
             live_after_lesion[list(ablate_cells)] = False
         lesion_step = (total_loops // 2 - 1 if k_cells > 1 else 0) if ablate_at_step is None else ablate_at_step
 
-        # H-LPT Shared Loop-1 KV is active whenever enabled and every attention layer supports donor_kv
         can_share_kv = c.use_shared_kv and all(
             getattr(layer, "_orig_mod", layer).mixer_type in ("fox", "standard", "deltanet")
             for layer in self.core_layers
@@ -657,12 +681,12 @@ class SOMAOrganism(nn.Module):
                     firing_sum = l_firing if firing_sum is None else (firing_sum + l_firing)
                     firing_cnt += 1
 
-            # Zero-bleed Temporal Asymmetric Sparsemax Episodic readout inside every loop
+            # Zero-bleed Temporal Asymmetric Sparsemax Episodic readout reusing loop-invariant `ep_read_cache`
             if self.memory.episodic is not None and self.ep_loop_gate is not None and percept.ep_key_bank is not None:
                 ep_delta, _ = self.memory.episodic.read_lsr2(
                     h, percept.ep_key_bank, percept.ep_val_bank, percept.ep_read_mask,
                     ep_gain=e_gain, bank_pos=percept.ep_bank_pos, tok_pos=percept.ep_tok_pos,
-                    bank_valid=percept.ep_bank_valid,
+                    bank_valid=percept.ep_bank_valid, precomputed=percept.ep_read_cache,
                 )
                 h = h + torch.tanh(self.ep_loop_gate).to(dtype) * ep_delta
 
@@ -670,7 +694,7 @@ class SOMAOrganism(nn.Module):
             mean_firing = None if firing_sum is None else (firing_sum / float(firing_cnt))
             return z_cand, next_ws, alive_s, null_s, mean_firing, next_caches, out_kvs
 
-        # Optional Fixed-Point Forcing (FRM / Diffusion Curriculum): no-grad perturbed rollout before grad loops
+        # Optional Fixed-Point Forcing (FRM / Diffusion Curriculum)
         if training and fpf_free_loops > 0 and not caching:
             with torch.no_grad():
                 fpf_kvs: Optional[List[Optional[SharedKV]]] = None
@@ -702,7 +726,6 @@ class SOMAOrganism(nn.Module):
         truncate = training and torch.is_grad_enabled() and 0 < eff_bptt < total_loops
         grad_start = total_loops - eff_bptt if truncate else 0
 
-        # Resolve effective Langevin stochasticity temperature (stationary distribution pi_theta(z|x))
         if self._deterministic_mode:
             eff_l_temp: Union[float, torch.Tensor] = 0.0
         elif langevin_temp is not None:
@@ -724,7 +747,6 @@ class SOMAOrganism(nn.Module):
         else:
             needs_ckpt = stream.shape[1] >= 512
         use_ckpt = (not caching) and torch.is_grad_enabled() and c.grad_checkpoint and needs_ckpt
-        # Never checkpoint the loop that produces shared KV tensors; checkpoint subsequent donor loops as needed
         ckpt_start = (grad_start + 1) if (can_share_kv and truncate) else (1 if can_share_kv else grad_start)
 
         knockout = (training if enable_knockout is None else enable_knockout) and (
@@ -740,8 +762,8 @@ class SOMAOrganism(nn.Module):
 
         use_ouro = self.exit_head is not None and c.ouro_weight > 0.0 and total_loops > 1
         use_deep_sup = training and target_ids is not None and c.deep_sup_weight > 0.0 and total_loops > 1 and not use_ouro
-        need_mid = (not training and target_ids is not None and total_loops > 1) or c.eq_loss_weight > 0.0
-        read_every_loop = use_ouro or use_deep_sup
+        need_mid = (not training and target_ids is not None and total_loops > 1) or c.eq_loss_weight > 0.0 or use_deep_sup
+        read_every_loop = use_ouro
 
         survival = torch.ones_like(tok_valid)
         exp_depth = torch.zeros_like(tok_valid)
@@ -765,7 +787,6 @@ class SOMAOrganism(nn.Module):
         stoch_kl_list: List[torch.Tensor] = []
         sigma_diag = tok_valid.new_zeros(())
 
-        # Helper wrapper for checkpointing Loop 1..R-1 with unpacked donor_kv tensors
         def _ckpt_shared_step(
             z_arg: torch.Tensor,
             ws_arg: torch.Tensor,
@@ -811,7 +832,6 @@ class SOMAOrganism(nn.Module):
             last = step == total_loops - 1
             step_cue = None if self.step_emb is None else self.step_emb[min(step, step_cap)].to(dtype)
 
-            # Under H-LPT (`can_share_kv`), only Loop 0 reads/writes SOMACache.loop_caches[0]
             if cache is not None:
                 prev_lc = cache.loop_caches[0] if (can_share_kv and step == 0) else (
                     None if can_share_kv else cache.loop_caches[step]
@@ -822,7 +842,6 @@ class SOMAOrganism(nn.Module):
             want_kv = can_share_kv and (step == 0 or (truncate and step == grad_start))
             use_donor = can_share_kv and (not want_kv) and (shared_kvs is not None)
 
-            # Training-time path noise (EqR / Diffusion Curriculum): perturb loop input while keeping KV & InfiLoop clean
             z_step_in = z
             if training and c.eq_noise_std > 0.0 and step > 0:
                 z_step_in = self.loop_norm(z + torch.randn_like(z) * float(c.eq_noise_std))
@@ -861,7 +880,6 @@ class SOMAOrganism(nn.Module):
                 null_w = null_s
                 ws_slots = next_ws
 
-                # Stochastic Langevin transition: stationary distribution pi_theta(z|x) instead of deterministic point
                 sigma_t = self._langevin_sigma(z_cand)
                 if sigma_t is not None:
                     sigma_diag = (sigma_t.detach().float().mean(dim=-1)[:, 0] * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
@@ -875,7 +893,6 @@ class SOMAOrganism(nn.Module):
                         )
                         z_cand = self.loop_norm(z_cand + (l_scale * sigma_t) * torch.randn_like(z_cand))
 
-                # InfiLoop online attention residual (eliminates carry-last latent overthinking)
                 if infi_state is not None:
                     h_next, infi_state, alpha_t = self._infiloop_update(infi_state, z_cand[:, 0])
                     z_new = h_next.unsqueeze(1)
@@ -883,7 +900,7 @@ class SOMAOrganism(nn.Module):
                     z_new = z_cand
                     alpha_t = z_cand.new_tensor(1.0)
 
-                residual = (z_new - z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()  # (B, 1, T)
+                residual = (z_new - z).float().pow(2).mean(dim=-1).add(1e-8).sqrt()
                 atp_accum = atp_accum + (residual.detach().mean(dim=1) * tok_valid).sum(dim=-1) / n_tok
 
                 if tol > 0.0 and step >= 2:
@@ -896,7 +913,6 @@ class SOMAOrganism(nn.Module):
                     move = None
                 z = z_new if move is None else torch.where(move, z_new, z)
 
-            # Intrinsic GNCA + FPRM escalation halting: tau = H(y)/log|V| + beta * ||dh||
             ent_converged = False
             if ent_tol > 0.0:
                 token_depth = token_depth + active_tokens.float()
@@ -943,9 +959,10 @@ class SOMAOrganism(nn.Module):
         )
         fp_per_sample = (residual.detach()[:, 0] * tok_valid).sum(dim=-1) / n_tok
 
-        # Post-Cortex Latent Episodic Write: store settled fixed-point latents in Temporal Sparsemax DAM
+        # Post-Cortex Latent Episodic Write: skip wasted write_episodes() on main training forward where mem_state is discarded
+        need_mem_write = (caching or skip_decode or (not training)) if update_mem_state is None else bool(update_mem_state)
         next_post_ep: Optional[EpisodicCache] = None
-        if c.ep_write_source == "post_cortex" and self.memory.episodic is not None:
+        if need_mem_write and c.ep_write_source == "post_cortex" and self.memory.episodic is not None:
             init_ep_k = None if mem_state is None else mem_state.ep_keys
             init_ep_v = None if mem_state is None else mem_state.ep_vals
             init_ep_val = None if mem_state is None else mem_state.ep_valid
@@ -992,10 +1009,10 @@ class SOMAOrganism(nn.Module):
             else tok_valid.new_zeros(())
         )
 
-        # Denoising Score Matching (1-step local attractor sculpting reusing detached H-LPT shared KV, checkpointed!)
+        # Denoising Score Matching (cadenceable via `run_dsm`)
         if (
-            training and torch.is_grad_enabled() and not caching and not skip_decode and not self._deterministic_mode
-            and c.dsm_weight > 0.0 and c.dsm_noise_std > 0.0
+            run_dsm and training and torch.is_grad_enabled() and not caching and not skip_decode
+            and not self._deterministic_mode and c.dsm_weight > 0.0 and c.dsm_noise_std > 0.0
         ):
             z_clean = z.detach()
             z_noisy = self.loop_norm(z_clean + torch.randn_like(z_clean) * float(c.dsm_noise_std))
@@ -1024,27 +1041,26 @@ class SOMAOrganism(nn.Module):
         else:
             dsm_l = tok_valid.new_zeros(())
 
-        # Local Symmetric Centered EqProp (+beta / -beta) on Distributed Exponential DAM Helmholtz energy
+        # Zero-sync Local Symmetric Centered EqProp (+beta / -beta) on Distributed Exponential DAM (cadenceable via `run_eqprop`)
         eqprop_l = tok_valid.new_zeros(())
         if (
-            training and torch.is_grad_enabled() and not caching and not skip_decode and not self._deterministic_mode
-            and target_ids is not None and c.eqprop_weight > 0.0
+            run_eqprop and training and torch.is_grad_enabled() and not caching and not skip_decode
+            and not self._deterministic_mode and target_ids is not None and c.eqprop_weight > 0.0
         ):
             dam_mod = self._dist_dam_module()
             if dam_mod is not None:
                 targets_ep = target_ids.masked_fill(target_ids == pad_id, -100)
-                if bool((targets_ep != -100).any()):
-                    y_probe = z_final.detach().requires_grad_(True)
-                    s_det = percept.stream.detach()
-                    g_det = self.out_gate.detach().to(y_probe.dtype)
-                    probe_logits = self.adapter.decode(self.motor(s_det + g_det * (y_probe - s_det)))
-                    probe_ce = token_cross_entropy(probe_logits, targets_ep).sum()
-                    (grad_hint,) = torch.autograd.grad(probe_ce, y_probe, create_graph=False, retain_graph=False)
-                    t_scale_eq, _ = self._route_epigenetic_gains(alive.detach(), gains.detach())
-                    eqprop_l = dam_mod.symmetric_eqprop_loss(
-                        z_final.unsqueeze(1), grad_hint.unsqueeze(1),
-                        tok_valid=tok_valid, beta=c.eqprop_beta, n_steps=c.eqprop_steps, temp_scale=t_scale_eq,
-                    )
+                y_probe = z_final.detach().requires_grad_(True)
+                s_det = percept.stream.detach()
+                g_det = self.out_gate.detach().to(y_probe.dtype)
+                probe_logits = self.adapter.decode(self.motor(s_det + g_det * (y_probe - s_det)))
+                probe_ce = token_cross_entropy(probe_logits, targets_ep).sum()
+                (grad_hint,) = torch.autograd.grad(probe_ce, y_probe, create_graph=False, retain_graph=False)
+                t_scale_eq, _ = self._route_epigenetic_gains(alive.detach(), gains.detach())
+                eqprop_l = dam_mod.symmetric_eqprop_loss(
+                    z_final.unsqueeze(1), grad_hint.unsqueeze(1),
+                    tok_valid=tok_valid, beta=c.eqprop_beta, n_steps=c.eqprop_steps, temp_scale=t_scale_eq,
+                )
 
         if use_ouro:
             eff_loops_t = (exp_depth.detach() * tok_valid).sum() / tok_valid.sum().clamp(min=1.0)
@@ -1159,17 +1175,11 @@ class SOMAOrganism(nn.Module):
                 expected = expected + p * ce
             w = self.cfg.ouro_weight
             out.lm_loss = (1.0 - w) * out.final_lm_loss + w * expected.sum() / n_targets
-        elif use_deep_sup and len(readouts) > 1:
-            # Linear-ramp Deep Supervision across intermediate loops (TRM / Ouro)
-            n_inter = len(readouts) - 1
-            weights = [float(i + 1) for i in range(n_inter)]
-            w_sum = sum(weights)
-            inter_loss = ce_final.new_zeros(())
-            for wi, y_out in zip(weights, readouts[:-1]):
-                ce = checkpoint(depth_loss, y_out, use_reentrant=False) if use_ckpt else depth_loss(y_out)
-                inter_loss = inter_loss + (wi / w_sum) * (ce.sum() / n_targets)
+        elif use_deep_sup and mid_readout is not None:
+            # Fast Mid + Final Deep Supervision: cuts LM-head FLOPs by ~60-70% vs decoding all 4..6 loops
+            ce_mid = checkpoint(depth_loss, mid_readout, use_reentrant=False) if use_ckpt else depth_loss(mid_readout)
             dw = min(0.5, max(0.0, float(self.cfg.deep_sup_weight)))
-            out.lm_loss = (1.0 - dw) * out.final_lm_loss + dw * inter_loss
+            out.lm_loss = (1.0 - dw) * out.final_lm_loss + dw * (ce_mid.sum() / n_targets)
 
         if not self.training and mid_readout is not None:
             out.mid_lm_loss = depth_loss(mid_readout).sum() / n_targets

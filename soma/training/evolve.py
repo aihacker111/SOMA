@@ -16,8 +16,17 @@ from ..corpus.prepare import SFT_TRAIN, SFT_VAL
 from ..corpus.tokenizer import SingleDigitBPETokenizer
 from ..utils import LiveProgressBar, RuntimeDevice, autocast_context
 from .common import (
-    EVAL_SEED, RunRecorder, auxiliary_loss, make_scaler, mean, require_finite, resolve_steps, run_batch,
-    sample_train_loops, wsd_multiplier,
+    EVAL_SEED,
+    RunRecorder,
+    auxiliary_loss,
+    compile_cortex_blocks,
+    make_scaler,
+    mean,
+    require_finite,
+    resolve_steps,
+    run_batch,
+    sample_train_loops,
+    wsd_multiplier,
 )
 from .evolution import CorticalEvolutionEngine
 from .optim import build_optimizer, forget_cell, rebuild_after_mitosis
@@ -28,13 +37,13 @@ _SELECTION_BATCH = 12
 
 
 def _mitosis_steps(births: int, total_steps: int) -> List[int]:
-    """Spread endogenous GNG births across 20%..65% of Stage 2 so the embryo stabilizes before differentiating."""
+    """Spread endogenous GNG births across 15%..45% so every newborn completes nursery BEFORE apoptosis (>55%)."""
     if births <= 0:
         return []
     if total_steps <= births + 1:
         return list(range(1, births + 1))
-    lo = max(1, round(0.20 * total_steps))
-    hi = min(total_steps - 1, max(lo + births - 1, round(0.65 * total_steps)))
+    lo = max(1, round(0.15 * total_steps))
+    hi = min(total_steps - 1, max(lo + births - 1, round(0.45 * total_steps)))
     if births == 1:
         return [lo]
     return [max(1, round(lo + i * (hi - lo) / (births - 1))) for i in range(births)]
@@ -87,6 +96,7 @@ def run_evolution(
     fpf_free_loops: int = 2,
     fpf_noise_std: float = 0.05,
     diff_weight: float = 0.08,
+    dsm_eqprop_every: int = 4,
     target_cells: int = 4,
     tournament_candidates: int = 4,
     es_every: int = 400,
@@ -96,6 +106,7 @@ def run_evolution(
     replay_every: int = 5,
     eval_every: int = 400,
     save_every: int = 400,
+    use_compile: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """Stage 2: Multi-turn chat/reasoning SFT + Fixed-Point Forcing + NCA Replay + Endogenous GNG Mitosis."""
@@ -129,12 +140,17 @@ def run_evolution(
     scaler = make_scaler(runtime)
     engine = CorticalEvolutionEngine(runtime, seed)
     replay = CorticalReplayPool()
+    compile_on = bool(use_compile and runtime.mode == "cuda")
+    if compile_on:
+        compile_cortex_blocks(model, dynamic=True)
+
     print(
-        f"\n[SOMA v8 | Stage 2 Attractor + GNG Mitosis] {runtime.description} | cells {model.num_cells} -> {goal} "
+        f"\n[SOMA v8.1 | Stage 2 Attractor + GNG Mitosis] {runtime.description} | cells {model.num_cells} -> {goal} "
         f"(GNG births@{births}) | params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
         f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} chats | "
         f"bs={batch_size}x{grad_accum} carry={carry_prob:.0%} fpf={fpf_prob:.0%}(free={fpf_free_loops}) "
-        f"replay=1/{max(1, replay_every)}",
+        f"replay=1/{max(1, replay_every)} dsm_eqp=1/{max(1, dsm_eqprop_every)} "
+        f"compile={'ON' if compile_on else 'OFF'} ckpt={'ON' if model.cfg.grad_checkpoint else 'OFF'}",
         flush=True,
     )
     bar = LiveProgressBar("EVOLVE", total=steps)
@@ -146,6 +162,7 @@ def run_evolution(
     scores: Dict[str, float] = {}
     train_lm = 0.0
     commits = 0
+    aux_stride = max(1, int(dsm_eqprop_every))
     model.train()
     for step in range(1, steps + 1):
         step_lr = lr * wsd_multiplier(step, steps, warmup=min(250, max(5, steps // 20)))
@@ -165,6 +182,7 @@ def run_evolution(
                 batch = train.next_batch(batch_size, runtime.device, rng, with_context=rng.random() < carry_prob)
             store = micro == 0 and replayed is None and batch.context is None
             use_fpf = replayed is None and fpf_prob > 0.0 and fpf_free_loops > 0 and rng.random() < fpf_prob
+            do_aux = (aux_stride <= 1) or (micro == 0 and step % aux_stride == 0)
             with autocast_context(runtime):
                 out = run_batch(
                     model, batch,
@@ -173,12 +191,14 @@ def run_evolution(
                     init_streams=None if replayed is None else replayed.streams,
                     fpf_free_loops=fpf_free_loops if use_fpf else 0,
                     fpf_noise_std=fpf_noise_std if use_fpf else 0.0,
+                    run_dsm=do_aux,
+                    run_eqprop=do_aux,
                 )
                 loss = out.lm_loss + diff_weight * out.diff_loss + auxiliary_loss(model, out)
             scaler.scale(loss / grad_accum).backward()
             model.observe_gng(out.alive_weights, out.per_token_ce, batch.inputs, pad_id)
-            if replayed is None:
-                train.observe_batch_output(batch, out.logits)
+            if replayed is None and micro == 0 and (step <= 16 or step % 8 == 0):
+                train.observe_batch_output(batch, per_token_ce=out.per_token_ce)
             lm_values.append(out.final_lm_loss.detach())
             last_out, last_batch = out, batch
             if store and out.streams_out is not None:
@@ -192,7 +212,10 @@ def run_evolution(
         scaler.update()
 
         if model.num_cells > 1 and last_out is not None and last_batch is not None and last_out.alive_weights is not None:
-            in_apoptosis_window = apoptosis_every > 0 and 0.45 * steps < step <= 0.85 * steps
+            # Apoptosis activates only AFTER all births (<=45%) + nursery grace period (>55%)
+            in_apoptosis_window = (
+                apoptosis_every > 0 and model.num_cells == goal and 0.55 * steps < step <= 0.85 * steps
+            )
             if not in_apoptosis_window:
                 model.update_alive_bias_balance(last_out.alive_weights, last_batch.inputs, pad_id)
             engine.metabolize(model, model.alive_shares(last_out.alive_weights, last_batch.inputs, pad_id))

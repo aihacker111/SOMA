@@ -113,6 +113,8 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
     else:
         tokenizer = load_tokenizer(Path(args.data_dir))
         model = SOMAOrganism(model_config(config, tokenizer.vocab_size))
+    if args.no_grad_checkpoint:
+        model.cfg.grad_checkpoint = False
     result = run_pretrain(
         model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
         preload_gpu=args.preload_gpu, use_compile=args.compile, imprint_only=args.imprint_only,
@@ -128,10 +130,12 @@ def cmd_evolve(args: argparse.Namespace) -> None:
     runtime = resolve_device(args.device, use_amp=args.amp)
     set_seed(args.seed)
     model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+    if args.no_grad_checkpoint:
+        model.cfg.grad_checkpoint = False
     tokenizer = load_tokenizer(Path(args.init_from))
     result = run_evolution(
         model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
-        **stage_settings(config, "evolve", args),
+        use_compile=args.compile, **stage_settings(config, "evolve", args),
     )
     print(f"\nStage 2 (Attractor + GNG Mitosis) done: {result}\nBest checkpoint: {args.run_dir}")
 
@@ -143,6 +147,8 @@ def cmd_evolve_rl(args: argparse.Namespace) -> None:
     runtime = resolve_device(args.device, use_amp=args.amp)
     set_seed(args.seed)
     model, _ = load_checkpoint(Path(args.init_from), runtime.device)
+    if args.no_grad_checkpoint:
+        model.cfg.grad_checkpoint = False
     tokenizer = load_tokenizer(Path(args.init_from))
     result = run_evolve_rl(
         model, tokenizer, Path(args.data_dir), Path(args.run_dir), runtime, seed=args.seed,
@@ -247,6 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--imprint-only", action="store_true", help="skip Stage 1A pretraining and run Stage 1B imprinting only")
     p.add_argument("--run-dir", default="runs/v8_stage1")
     p.add_argument("--compile", action="store_true", help="torch.compile the fixed-shape blocks (CUDA)")
+    p.add_argument("--no-grad-checkpoint", action="store_true", help="disable activation checkpointing for ~30% faster steps (needs >=12GB VRAM)")
     p.add_argument("--preload-gpu", action="store_true", help="keep the token file in GPU memory")
     _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, seq_len=int, lr=float,
                    engram_lr_scale=float, warmup_steps=int, carry_prob=float, imprint_steps=int, imprint_lr=float,
@@ -255,8 +262,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = command("evolve", cmd_evolve, "stage 2: attractor shaping (FPF+Replay), multi-turn chat/think SFT & GNG mitosis", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 1 run directory")
     p.add_argument("--run-dir", default="runs/v8_stage2_evolve")
+    p.add_argument("--compile", action="store_true", help="torch.compile cortical blocks with dynamic shapes (CUDA)")
+    p.add_argument("--no-grad-checkpoint", action="store_true", help="disable activation checkpointing for ~30% faster steps (needs >=12GB VRAM)")
     _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, lr=float, growth_lr_scale=float,
-                   fpf_prob=float, fpf_free_loops=int, fpf_noise_std=float, diff_weight=float,
+                   fpf_prob=float, fpf_free_loops=int, fpf_noise_std=float, diff_weight=float, dsm_eqprop_every=int,
                    target_cells=int, tournament_candidates=int, es_every=int, es_pop=int, apoptosis_every=int,
                    replay_every=int, carry_prob=float, task_mix=float, recall_mix=float, eval_every=int, save_every=int)
 
@@ -264,6 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--init-from", required=True, help="stage 1 or stage 2 run directory")
     p.add_argument("--run-dir", default="runs/v8_stage3_sges")
     p.add_argument("--compile", action="store_true", help="torch.compile cortical blocks with dynamic shapes (CUDA)")
+    p.add_argument("--no-grad-checkpoint", action="store_true", help="disable activation checkpointing in GRPO mode")
     _add_overrides(p, rl_method=str, steps=int, sges_pairs=int, sges_sigma=float, sges_lr=float,
                    sges_math_tasks=int, sges_recall_tasks=int, grpo_group=int, lr=float, growth_lr_scale=float,
                    kl_beta=float, dpo_beta=float, dpo_batch_size=int, dpo_micro_batch=int, grpo_micro_batch=int,

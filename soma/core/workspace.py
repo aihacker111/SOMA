@@ -10,7 +10,8 @@ mechanisms from cognitive/self-organizing literature:
      carried across recurrent loops, then broadcast globally back to the cortex in O(K * n_slots) time,
      strictly causal per token (100% <BOS>-isolated and O(1) KV-cache compatible).
   3. Growing Neural Gas Topology (Fritzke, NIPS 1994): Competitive Hebbian Learning (CHL) wires co-winning
-     cells into an adaptive manifold graph with integer edge aging (`a_max`) and error-driven mitosis/apoptosis.
+     cells into an adaptive manifold graph with integer edge aging (`a_max`) and error-driven mitosis/apoptosis,
+     implemented with zero GPU->CPU syncs.
 """
 
 from __future__ import annotations
@@ -96,14 +97,7 @@ class SharedGlobalWorkspace(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Strict-dormancy RIM Top-k_A competition with null-slot abstention.
 
-        Args:
-            q_ws: `(B, T, ws_dim)` token workspace queries.
-            cell_key: `(K, ws_dim)` GNG prototype / routing keys.
-            cell_bias: `(K,)` homeostatic competition biases.
-
-        Returns:
-            `(alive_weights: (B, K, T), null_weight: (B, T), raw_cell_logits: (B, K, T))`.
-            Non-top-k_A cells receive EXACT 0.0 weight (strict dormancy: zero gradient interference).
+        Non-top-k_A cells receive EXACT 0.0 weight (strict dormancy: zero gradient interference).
         """
         bsz, seq_len, _ = q_ws.shape
         k_cells = cell_key.shape[0]
@@ -119,16 +113,14 @@ class SharedGlobalWorkspace(nn.Module):
         q_u = unit_rms(q_ws.float())
         k_u = unit_rms(cell_key.float())
         temp = F.softplus(self.raw_route_temp.float()).clamp(min=0.5, max=12.0)
-        # Cosine-scaled affinity in ~[-temp, +temp]
         logits = (torch.einsum("btd,kd->bkt", q_u, k_u) * (temp / float(self.ws_dim))) + cell_bias.float()[None, :, None]
 
         if live_mask is not None:
             logits = logits.masked_fill(~live_mask[None, :, None], _BLOCKED)
 
-        # Strict dormancy: keep only top-k_A cells active when K > rim_top_k
         k_active = min(k_cells, self.rim_top_k)
         if k_cells > k_active:
-            topk_vals, topk_idx = torch.topk(logits, k=k_active, dim=1)
+            _, topk_idx = torch.topk(logits, k=k_active, dim=1)
             active_mask = torch.zeros_like(logits, dtype=torch.bool).scatter_(1, topk_idx, True)
             if live_mask is not None:
                 active_mask = active_mask & live_mask[None, :, None]
@@ -137,7 +129,6 @@ class SharedGlobalWorkspace(nn.Module):
             active_mask = live_mask[None, :, None].expand_as(logits) if live_mask is not None else torch.ones_like(logits, dtype=torch.bool)
             masked_logits = logits.masked_fill(~active_mask, -1e9)
 
-        # Append learnable null-slot (abstention) so trivial tokens leave specialists dormant
         null_col = self.null_logit.float().view(1, 1, 1).expand(bsz, 1, seq_len)
         all_logits = torch.cat([masked_logits, null_col], dim=1)
         all_probs = F.softmax(all_logits, dim=1)
@@ -161,30 +152,19 @@ class SharedGlobalWorkspace(nn.Module):
         do_knockout: bool = False,
         knockout_prob: float = 0.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run one strictly-causal RIM specialist + Global Workspace write/broadcast step.
-
-        Args:
-            h: `(B, T, D)` cortical hidden stream.
-            ws_slots: `(B, T, n_slots, ws_dim)` persistent bottleneck blackboard.
-            cell_down: `(K, r, D)`, cell_up: `(K, D, r)`, cell_ws_proj: `(K, ws_dim, r)`.
-            ws_write_gain: `(K,)` positive epigenetic gain per cell.
-
-        Returns:
-            `(h_out, next_ws_slots, alive_weights: (B, K, T), null_weight: (B, T), ws_write_activity)`.
-        """
-        bsz, seq_len, dim = h.shape
+        """Run one strictly-causal RIM specialist + Global Workspace write/broadcast step."""
+        bsz, seq_len, _ = h.shape
         k_cells = cell_key.shape[0]
         dtype = h.dtype
 
         hn = self.in_norm(h)
-        q_ws = self.tok_to_ws(hn)  # (B, T, ws_dim)
+        q_ws = self.tok_to_ws(hn)
 
         eff_live = live_mask
         if do_knockout and k_cells >= 3 and knockout_prob > 0.0 and forced_cell is None:
-            # Per-batch stochastic daughter knockout during training for self-healing redundancy
             hit = torch.rand(bsz, device=h.device) < knockout_prob
             victim = torch.randint(1, k_cells, (bsz,), device=h.device)
-            ko_keep = ~(F.one_hot(victim, k_cells).bool() & hit[:, None])  # (B, K)
+            ko_keep = ~(F.one_hot(victim, k_cells).bool() & hit[:, None])
         else:
             ko_keep = None
 
@@ -195,25 +175,21 @@ class SharedGlobalWorkspace(nn.Module):
             alive = alive / denom
             null_w = null_w / denom.squeeze(1)
 
-        # Execute RIM low-rank specialists (strictly weighted by `alive` -> exact 0.0 on dormant cells!)
-        # Single batched projection across K cells: O(B * T * K * r * D) with tiny r=12 -> <2% of cortex FLOPs
-        # `hn`: (B, T, D), `cell_down`: (K, r, D) -> `u`: (B, K, T, r)
         u = F.silu(torch.einsum("btd,krd->bktr", hn, cell_down.to(dtype)))
-        wu = alive.unsqueeze(-1) * u  # (B, K, T, r) — dormant cells are EXACTLY zero!
+        wu = alive.unsqueeze(-1) * u
 
         rim_delta = torch.einsum("bktr,kdr->btd", wu, cell_up.to(dtype))
         ws_prop_cells = torch.einsum("bktr,kwr->bktw", wu, cell_ws_proj.to(dtype))
-        ws_prop = (ws_prop_cells * ws_write_gain.to(dtype)[None, :, None, None]).sum(dim=1)  # (B, T, ws_dim)
+        ws_prop = (ws_prop_cells * ws_write_gain.to(dtype)[None, :, None, None]).sum(dim=1)
 
-        # Competitive write into tight n_slots bottleneck blackboard: candidates = [slots, q_ws, ws_prop]
-        sn = self.slot_norm(ws_slots)  # (B, T, S, ws_dim)
-        write_kv = torch.cat([sn, q_ws.unsqueeze(2), ws_prop.unsqueeze(2)], dim=2)  # (B, T, S+2, ws_dim)
-        wq = self.w_q(sn)                                                            # (B, T, S, ws_dim)
-        wk = self.w_k(write_kv)                                                      # (B, T, S+2, ws_dim)
-        wv = self.w_v(write_kv)                                                      # (B, T, S+2, ws_dim)
+        sn = self.slot_norm(ws_slots)
+        write_kv = torch.cat([sn, q_ws.unsqueeze(2), ws_prop.unsqueeze(2)], dim=2)
+        wq = self.w_q(sn)
+        wk = self.w_k(write_kv)
+        wv = self.w_v(write_kv)
         w_scores = torch.einsum("btsw,btmw->btsm", wq.float(), wk.float()) * self.scale
         w_attn = F.softmax(w_scores, dim=-1).to(dtype)
-        cand = torch.einsum("btsm,btmw->btsw", w_attn, wv)                           # (B, T, S, ws_dim)
+        cand = torch.einsum("btsm,btmw->btsw", w_attn, wv)
 
         gate_in = torch.cat([sn, cand], dim=-1)
         i_gate = torch.sigmoid(self.input_gate(gate_in).float()).to(dtype)
@@ -221,13 +197,12 @@ class SharedGlobalWorkspace(nn.Module):
         prior = self.init_slots.to(dtype).expand(bsz, seq_len, -1, -1)
         next_ws = self.slot_norm(f_gate * ws_slots + (1.0 - f_gate) * prior + i_gate * cand)
 
-        # Global broadcast from tight blackboard back to cortical stream
-        rq = self.r_q(q_ws)                                                          # (B, T, ws_dim)
-        rk = self.r_k(next_ws)                                                       # (B, T, S, ws_dim)
-        rv = self.r_v(next_ws)                                                       # (B, T, S, ws_dim)
+        rq = self.r_q(q_ws)
+        rk = self.r_k(next_ws)
+        rv = self.r_v(next_ws)
         r_scores = torch.einsum("btw,btsw->bts", rq.float(), rk.float()) * self.scale
         r_attn = F.softmax(r_scores, dim=-1).to(dtype)
-        bcast = torch.einsum("bts,btsw->btw", r_attn, rv)                            # (B, T, ws_dim)
+        bcast = torch.einsum("bts,btsw->btw", r_attn, rv)
 
         h_out = h + rim_delta + torch.tanh(self.bcast_gate).to(dtype) * self.ws_to_tok(bcast)
         ws_activity = i_gate.detach().float().mean()
@@ -247,11 +222,9 @@ def update_gng_topology(
     max_age: int = 50,
     error_decay: float = 0.985,
 ) -> None:
-    """Update Fritzke (1994) Growing Neural Gas local error counters and Competitive Hebbian Learning (CHL) edges.
+    """Zero-sync Fritzke (1994) Growing Neural Gas local error and Competitive Hebbian Learning (CHL) updates.
 
-    - Accumulates responsibility-weighted loss into `gng_error[c]` for every cell `c` (decayed by `error_decay`).
-    - Connects the batch's top-1 (`s1`) and top-2 (`s2`) winning cells on each valid token with age-0 CHL edges.
-    - Increments ages of edges touching active winners and prunes stale edges exceeding `max_age`.
+    Uses fixed-size `scatter_add_` over `K` and `K*K` (<= 36 entries) with zero boolean masking and zero CUDA syncs.
     """
     k_cells = gng_error.shape[0]
     w = alive_weights.detach().float()  # (B, K, T)
@@ -265,7 +238,7 @@ def update_gng_topology(
     gng_error.mul_(error_decay)
     if per_token_loss is not None:
         loss_bt = per_token_loss.detach().float() * valid  # (B, T)
-        cell_mass = (w * valid.unsqueeze(1)).sum(dim=(0, 2))  # (K,)
+        cell_mass = (w * valid.unsqueeze(1)).sum(dim=(0, 2))
         cell_err = (w * loss_bt.unsqueeze(1)).sum(dim=(0, 2)) / cell_mass.clamp(min=1.0)
         has_mass = cell_mass > 1e-3
         gng_error.add_(torch.where(has_mass, (1.0 - error_decay) * cell_err, torch.zeros_like(cell_err)).to(gng_error))
@@ -273,35 +246,31 @@ def update_gng_topology(
     if k_cells < 2:
         return
 
-    # 2. Competitive Hebbian Learning (CHL) on (s1, s2) winners + edge aging (Fritzke Steps 2, 5, 6)
+    # 2. Vectorized zero-sync CHL on (s1, s2) winners + edge aging (Fritzke Steps 2, 5, 6)
+    dev = gng_edges.device
+    w_btk = w.permute(0, 2, 1)  # (B, T, K)
+    top2 = torch.topk(w_btk, k=2, dim=-1)
+    s1 = top2.indices[..., 0]
+    s2 = top2.indices[..., 1]
     valid_b = valid > 0.5
-    if not bool(valid_b.any()):
-        return
+    co_active = (top2.values[..., 1] > 1e-4) & valid_b
 
-    w_valid = w.permute(0, 2, 1)[valid_b]  # (N_tok, K)
-    top2 = torch.topk(w_valid, k=2, dim=-1)
-    s1 = top2.indices[:, 0]
-    s2 = top2.indices[:, 1]
-    # Only count tokens where s2 actually competed (nonzero routing weight)
-    co_active = top2.values[:, 1] > 1e-4
-
-    # Age edges emanating from any cell that won at least one token in this batch
-    won_any = torch.zeros(k_cells, dtype=torch.bool, device=gng_edges.device)
-    won_any.scatter_(0, s1.to(gng_edges.device), True)
+    won_counts = torch.zeros(k_cells, dtype=torch.int32, device=dev)
+    won_counts.scatter_add_(0, s1.reshape(-1).to(dev), valid_b.to(torch.int32).reshape(-1).to(dev))
+    won_any = won_counts > 0
     touch = (won_any[:, None] | won_any[None, :]) & gng_edges
     gng_edge_age.add_(touch.to(gng_edge_age.dtype))
 
-    # Connect co-winning pairs (s1, s2) and reset their edge age to 0
-    if bool(co_active.any()):
-        u = s1[co_active].to(gng_edges.device)
-        v = s2[co_active].to(gng_edges.device)
-        gng_edges[u, v] = True
-        gng_edges[v, u] = True
-        gng_edge_age[u, v] = 0
-        gng_edge_age[v, u] = 0
+    pair_idx = (s1 * k_cells + s2).reshape(-1).to(dev)
+    pair_counts = torch.zeros(k_cells * k_cells, dtype=torch.int32, device=dev)
+    pair_counts.scatter_add_(0, pair_idx, co_active.to(torch.int32).reshape(-1).to(dev))
+    co_mat = pair_counts.view(k_cells, k_cells) > 0
+    co_sym = co_mat | co_mat.t()
+    gng_edges.logical_or_(co_sym)
+    gng_edge_age.masked_fill_(co_sym, 0)
 
     # Zero self-loops and prune edges older than max_age
-    eye = torch.eye(k_cells, dtype=torch.bool, device=gng_edges.device)
+    eye = torch.eye(k_cells, dtype=torch.bool, device=dev)
     gng_edges.masked_fill_(eye, False)
     stale = gng_edge_age > int(max_age)
     gng_edges.masked_fill_(stale, False)
