@@ -44,11 +44,15 @@ _SOURCE_TO_DOMAIN: Dict[str, str] = {
     "smoltalk2-system-think": "dialogue",
     "dolphin-r1-flash": "dialogue",
     "smol-smoltalk": "dialogue",
+    "synthetic-persona-chat": "dialogue",
     "soda-social": "dialogue",
     "soda": "dialogue",
     "tinychat": "dialogue",
     "no_robots": "dialogue",
     "oasst2": "dialogue",
+    "convomem": "memory",
+    "convomem-change": "memory",
+    "convomem-abstain": "memory",
     "scienceqa-qa": "qa_logic",
     "ecqa": "qa_logic",
     "strategyqa": "qa_logic",
@@ -325,7 +329,6 @@ def encode_conversation_with_niches(
     max_len: int = 512,
     context: str = "",
 ) -> Optional[Tuple[List[int], List[int], List[int]]]:
-    """Encode a multi-turn conversation with per-message niche IDs aligned 1-to-1 with `inputs` (`ids[:-1]`)."""
     if len(messages) != len(turn_niches):
         raise ValueError(f"messages ({len(messages)}) and turn_niches ({len(turn_niches)}) must match in length.")
     roles = [_ROLES.get(str(m.get("role", "")).strip().lower()) for m in messages]
@@ -353,7 +356,7 @@ def encode_conversation_with_niches(
 
 
 class ChatLoader:
-    """Homeostatically balanced, length-bucketed chat & reasoning loader with SODA cleanup & cross-niche stitching."""
+    """Clean, length-bucketed chat/memory/reasoning loader (zero SODA persona drift, unbiased stitching)."""
 
     _BUCKETS = (64, 128, 192, 256, 384, 512, 768)
     _LEN_BUCKETS = (192, 384, 640, 1024)
@@ -363,9 +366,9 @@ class ChatLoader:
         records: Sequence[Dict[str, Any]],
         tokenizer: SingleDigitBPETokenizer,
         max_seq_len: int,
-        task_mix: float = 0.15,
-        recall_mix: float = 0.30,
-        stitch_mix: float = 0.28,
+        task_mix: float = 0.12,
+        recall_mix: float = 0.25,
+        stitch_mix: float = 0.06,
         use_length_buckets: bool = True,
     ) -> None:
         self.tokenizer = tokenizer
@@ -378,7 +381,7 @@ class ChatLoader:
         all_encoded: List[Encoded] = []
         by_domain: Dict[str, List[Encoded]] = {}
         msgs_by_domain: Dict[str, List[List[Dict[str, str]]]] = {}
-        multi_convs: List[List[Dict[str, str]]] = []
+        multi_convs: List[Tuple[List[Dict[str, str]], bool]] = []
         soda_encoded: List[Encoded] = []
         soda_msgs: List[List[Dict[str, str]]] = []
         clean_dialogue_count = 0
@@ -391,33 +394,40 @@ class ChatLoader:
             msgs = _clean_soda_messages(raw_msgs, src)
             dom = map_source_to_domain(src)
             is_soda = src in ("soda-social", "soda")
+            is_mem_qa = src.startswith("convomem")
             enc = tokenizer.encode_conversation(msgs, max_len=max_seq_len)
-            if enc is None:
-                continue
+
             if is_soda:
-                soda_encoded.append(enc)
-                soda_msgs.append(msgs)
+                if enc is not None:
+                    soda_encoded.append(enc)
+                    soda_msgs.append(msgs)
                 continue
+
+            if enc is None:
+                # Keep long multi-turn / ConvoMem dialogues if they fit cleanly as a cross-window memory split
+                if len(msgs) >= 4 and msgs[-2]["role"] == "user":
+                    if (
+                        len(tokenizer.encode_history(msgs[:-2])) <= max_seq_len
+                        and tokenizer.encode_conversation(msgs[-2:], max_len=max_seq_len) is not None
+                    ):
+                        multi_convs.append((msgs, is_mem_qa))
+                continue
+
             all_encoded.append(enc)
             by_domain.setdefault(dom, []).append(enc)
             msgs_by_domain.setdefault(dom, []).append(msgs)
             if dom == "dialogue":
                 clean_dialogue_count += 1
             if len(msgs) >= 4:
-                multi_convs.append(msgs)
+                multi_convs.append((msgs, is_mem_qa))
 
-        if soda_encoded:
-            if clean_dialogue_count > 0:
-                max_soda = max(1, int(clean_dialogue_count * 0.18))
-                step = max(1, len(soda_encoded) // max_soda)
-                kept_idx = list(range(0, len(soda_encoded), step))[:max_soda]
-            else:
-                kept_idx = list(range(len(soda_encoded)))
-            for idx in kept_idx:
-                all_encoded.append(soda_encoded[idx])
-                by_domain.setdefault("dialogue", []).append(soda_encoded[idx])
-                if len(soda_msgs[idx]) >= 4:
-                    multi_convs.append(soda_msgs[idx])
+        # Drop SODA completely whenever clean dialogue exists (eliminates fictional names like "Lani"!)
+        if soda_encoded and clean_dialogue_count == 0:
+            for enc, msgs in zip(soda_encoded, soda_msgs):
+                all_encoded.append(enc)
+                by_domain.setdefault("dialogue", []).append(enc)
+                if len(msgs) >= 4:
+                    multi_convs.append((msgs, False))
 
         if not all_encoded:
             raise ValueError("No conversation fits the context window.")
@@ -431,7 +441,6 @@ class ChatLoader:
         }
         self.balancer = HomeostaticDomainBalancer({d: len(s) for d, s in self._domain_samplers.items()}, alpha=0.45)
 
-        # Zero-waste length-bucketed queues: keep exact domain & length distribution while slashing PAD tokens ~50%
         self._win_buffers: Dict[int, List[Tuple[str, Encoded]]] = {b: [] for b in self._LEN_BUCKETS}
         self._mem_buffers: Dict[int, List[Tuple[str, List[int], Encoded]]] = {b: [] for b in self._LEN_BUCKETS}
 
@@ -449,10 +458,10 @@ class ChatLoader:
         return self._LEN_BUCKETS[-1]
 
     def _draw_domain_turn(self, domain: str, rng: random.Random) -> Optional[List[Dict[str, str]]]:
-        if domain in self._domain_msgs and rng.random() < 0.70:
+        if domain in self._domain_msgs and rng.random() < 0.75:
             for _ in range(4):
                 msgs = self._domain_msgs[domain].draw(rng)
-                if len(msgs) <= 4 and sum(len(m.get("content", "")) for m in msgs) <= 1400:
+                if len(msgs) <= 4 and sum(len(m.get("content", "")) for m in msgs) <= 1300:
                     return list(msgs)
         if domain == "dialogue":
             return generate_casual_think_dialogue(rng)
@@ -464,34 +473,51 @@ class ChatLoader:
             return [*task.messages, {"role": "assistant", "content": task.reference_reply}]
         return None
 
+    def _real_casual_prefix(self, rng: random.Random) -> List[Dict[str, str]]:
+        """Draw 1-2 natural opening exchanges mostly from real dialogues (avoiding 11-template overfitting)."""
+        if "dialogue" in self._domain_msgs and rng.random() < 0.75:
+            for _ in range(4):
+                msgs = self._domain_msgs["dialogue"].draw(rng)
+                if len(msgs) >= 2 and len(msgs[0]["content"]) <= 220 and len(msgs[1]["content"]) <= 280:
+                    take = 4 if (len(msgs) >= 4 and len(msgs[2]["content"]) <= 220 and rng.random() < 0.45) else 2
+                    return list(msgs[:take])
+        return generate_casual_warmup(rng, max_turns=2)
+
     def _stitched_sample(self, rng: random.Random) -> Optional[Tuple[str, Encoded]]:
-        """Stitch a realistic multi-turn conversation switching topics/domains smoothly."""
+        """Balanced multi-turn stitching (including memory switches & casual->casual to prevent math shortcuts)."""
         u = rng.random()
         if u < 0.35:
-            prefix = generate_casual_warmup(rng, max_turns=2)
-            tail = self._draw_domain_turn("math", rng)
-            if not tail:
-                return None
-            msgs = [*prefix, *tail]
-            dom = "math"
+            # Multi-fact + Contrastive sequential memory switch
+            msgs, _ = generate_in_window_memory_switch(rng)
+            dom = "memory"
         elif u < 0.60:
-            prefix = generate_casual_warmup(rng, max_turns=2)
-            tail = self._draw_domain_turn("qa_logic", rng)
+            # Casual -> Casual continuation (prevents "[greeting + turn 2] -> random math" shortcut!)
+            prefix = self._real_casual_prefix(rng)
+            tail = self._draw_domain_turn("dialogue", rng)
             if not tail:
                 return None
             msgs = [*prefix, *tail]
-            dom = "qa_logic"
+            dom = "dialogue"
         elif u < 0.80:
-            first_dom = "math" if rng.random() < 0.65 else "qa_logic"
+            # Casual -> Math or Logic
+            prefix = self._real_casual_prefix(rng)
+            target_dom = "math" if rng.random() < 0.55 else "qa_logic"
+            tail = self._draw_domain_turn(target_dom, rng)
+            if not tail:
+                return None
+            msgs = [*prefix, *tail]
+            dom = target_dom
+        else:
+            # Math/QA -> Casual return
+            first_dom = "math" if rng.random() < 0.60 else "qa_logic"
             first = self._draw_domain_turn(first_dom, rng)
             if not first:
                 return None
-            tail = generate_casual_think_dialogue(rng)
+            tail = self._draw_domain_turn("dialogue", rng)
+            if not tail:
+                return None
             msgs = [*first, *tail]
             dom = "dialogue"
-        else:
-            msgs, _ = generate_in_window_memory_switch(rng)
-            dom = "memory"
 
         enc = self.tokenizer.encode_conversation(msgs, max_len=self.max_seq_len)
         return None if enc is None else (dom, enc)
@@ -509,7 +535,7 @@ class ChatLoader:
             stitched = self._stitched_sample(rng)
             if stitched is not None:
                 return stitched
-        if rng.random() < self.task_mix:
+        if self.task_mix > 0.0 and rng.random() < self.task_mix:
             sample = synthetic_chat_sample(rng, self.tokenizer, self.max_seq_len)
             if sample is not None:
                 return sample[0], sample[1]
@@ -517,10 +543,18 @@ class ChatLoader:
         return dom, self._domain_samplers[dom].draw(rng)
 
     def _split_conversation(self, rng: random.Random) -> Optional[Tuple[List[int], Encoded]]:
-        messages = self.multi.draw(rng)
+        """Cut a multi-turn conversation before a user turn (cutting right before the QA turn for ConvoMem!)."""
+        messages, is_mem_qa = self.multi.draw(rng)
         cuts = [i for i in range(2, len(messages) - 1) if messages[i]["role"] == "user"]
-        rng.shuffle(cuts)
-        for cut in cuts:
+        if not cuts:
+            return None
+        if is_mem_qa and (len(messages) - 2) in cuts and rng.random() < 0.80:
+            # Put ALL evidence turns into cross-window memory, keep final multi-fact recall QA in active window!
+            ordered_cuts = [len(messages) - 2] + [c for c in cuts if c != len(messages) - 2]
+        else:
+            rng.shuffle(cuts)
+            ordered_cuts = cuts
+        for cut in ordered_cuts:
             past = self.tokenizer.encode_history(messages[:cut])
             window = self.tokenizer.encode_conversation(messages[cut:], max_len=self.max_seq_len)
             if window is not None and len(past) <= self.max_seq_len:
@@ -529,7 +563,7 @@ class ChatLoader:
 
     def _recall_sample(self, rng: random.Random) -> Tuple[List[int], Encoded]:
         while True:
-            dialogue = generate_recall_dialogue(rng, n_facts=rng.randint(1, 4), n_filler=rng.randint(0, 4))
+            dialogue = generate_recall_dialogue(rng, n_facts=rng.randint(2, 4), n_filler=rng.randint(0, 3))
             past = self.tokenizer.encode_history(dialogue.past)
             window = self.tokenizer.encode_conversation(
                 [dialogue.question, {"role": "assistant", "content": dialogue.reply}], max_len=self.max_seq_len
@@ -622,7 +656,6 @@ class ChatLoader:
         logits: Optional[torch.Tensor] = None,
         per_token_ce: Optional[torch.Tensor] = None,
     ) -> None:
-        """Update per-domain EMA losses, reusing already-computed `out.per_token_ce` when available (+0 FLOPs)."""
         if not batch.domains or len(self._domain_samplers) < 2:
             return
         targets = batch.targets

@@ -29,7 +29,7 @@ _PLACES = [
 
 _ELEMENTARY_REPLY_TEMPLATES: Tuple[str, ...] = (
     "That comes out to {answer}!",
-    "Easy enough — it works out to {answer}.",
+    "Easy enough - it works out to {answer}.",
     "Quick math: that gives {answer}!",
     "Working that out, you get {answer}.",
     "Nice and simple, that lands on {answer}!",
@@ -42,7 +42,7 @@ _MATH_REPLY_TEMPLATES: Tuple[str, ...] = (
     "Putting all the steps together, we get {answer}!",
     "That works out cleanly to {answer}.",
     "Following the math through, the result is {answer}.",
-    "Pretty neat — once you work it out, you get {answer}!",
+    "Once you work it out, you get {answer}!",
     "So after running the numbers, it lands on {answer}.",
     "Nice and clean: that gives {answer}!",
     "In the end, that brings us to {answer}.",
@@ -54,7 +54,7 @@ _MATH_REPLY_TEMPLATES: Tuple[str, ...] = (
 # Logic / Yes-No templates MUST keep strictly one polarity word (`yes` xor `no`) for exact verification.
 _YES_REPLY_TEMPLATES: Tuple[str, ...] = (
     "Yes, that follows directly from the facts!",
-    "Yes — everything lines up to support it.",
+    "Yes, everything lines up to support it.",
     "Yes, based on what we have here, that holds true.",
     "Yes! Tracing the clues leads right there.",
     "Yes, it checks out step by step.",
@@ -62,11 +62,11 @@ _YES_REPLY_TEMPLATES: Tuple[str, ...] = (
 )
 _NO_REPLY_TEMPLATES: Tuple[str, ...] = (
     "No, the facts point the other way.",
-    "No — that doesn't follow from what we're given.",
+    "No, that doesn't follow from what we're given.",
     "No, tracing it through shows it doesn't hold.",
     "No, looking closely at the clues rules that out.",
     "No, it doesn't line up with the facts here.",
-    "No — the evidence just isn't there to support it.",
+    "No, the evidence just isn't there to support it.",
 )
 _CODE_REPLY_TEMPLATES: Tuple[str, ...] = (
     "Tracing the links through, the project code is {answer}.",
@@ -97,7 +97,6 @@ def _pick_variant(seed_key: str, templates: Sequence[str]) -> str:
 
 
 def _extract_math_conclusion(thought: str, answer: str) -> Optional[str]:
-    """Reuse an authentic contextual closing sentence from a worked solution when it ends cleanly with `answer`."""
     ans_nums = _NUMBER_RE.findall(re.sub(r"(?<=\d),(?=\d{3})", "", answer))
     if len(ans_nums) != 1:
         return None
@@ -123,7 +122,6 @@ def _extract_math_conclusion(thought: str, answer: str) -> Optional[str]:
 
 
 def format_natural_math_reply(question: str, thought: str, answer: str, category: str = "gsm8k") -> str:
-    """Build a varied, human-sounding numeric reply whose final number always matches `answer`."""
     ans_clean = answer.strip().rstrip(".") or answer.strip()
     extracted = _extract_math_conclusion(thought, ans_clean)
     if extracted is not None:
@@ -133,25 +131,21 @@ def format_natural_math_reply(question: str, thought: str, answer: str, category
 
 
 def format_natural_yesno_reply(question: str, is_yes: bool) -> str:
-    """Build a varied natural Yes/No conclusion while keeping strictly one polarity word for exact verification."""
     templates = _YES_REPLY_TEMPLATES if is_yes else _NO_REPLY_TEMPLATES
     return _pick_variant(f"logic|{question}|{int(is_yes)}", templates)
 
 
 def format_natural_code_reply(question: str, code: str) -> str:
-    """Build a varied natural reply naming a single project code."""
     clean_code = code.strip().rstrip(".") or code.strip()
     return _pick_variant(f"code|{question}|{clean_code}", _CODE_REPLY_TEMPLATES).format(answer=clean_code)
 
 
 def format_natural_qa_reply(question: str, answer: str) -> str:
-    """Build a varied, conversational QA reply clearly naming the chosen answer."""
     ans_clean = answer.strip().rstrip(".") or answer.strip()
     return _pick_variant(f"qa|{question}|{ans_clean}", _QA_REPLY_TEMPLATES).format(answer=ans_clean)
 
 
 def format_task_reply(category: str, question: str, trace: str, answer: str) -> str:
-    """Category-aware natural reply guaranteed to pass `verify_reasoning_answer`."""
     if category in _NUMERIC:
         return format_natural_math_reply(question, trace, answer, category=category)
     if category == "logic":
@@ -179,7 +173,6 @@ class VerifiableTask:
 
 
 def _elementary(rng: random.Random, depth: int) -> VerifiableTask:
-    """One everyday sum, asked the way people ask it."""
     op, word = rng.choice([("+", "plus"), ("+", "plus"), ("-", "minus"), ("*", "times")])
     top = 10 if op == "*" or rng.random() < 0.7 else 50
     a, b = rng.randint(0, top), rng.randint(0, top)
@@ -188,7 +181,7 @@ def _elementary(rng: random.Random, depth: int) -> VerifiableTask:
     result = {"+": a + b, "-": a - b, "*": a * b}[op]
     expr = rng.choice([f"{a} {op} {b}", f"{a} {op} {b}", f"{a}{op}{b}", f"{a} {word} {b}"])
     template = rng.choice(
-        ["What's {}?", "What is {}?", "{} = ?", "{}", "Calculate {}.", "How much is {}?", "Can you work out {}?"]
+        ["What's {}?", "What is {}?", "{} = ?", "{}", "Calculate {}.", "Compute {}", "How much is {}?", "Can you work out {}?"]
     )
     question = template.format(expr)
     if rng.random() < 0.35:
@@ -212,7 +205,6 @@ def _arithmetic(rng: random.Random, depth: int) -> VerifiableTask:
 
 
 def _word_math(rng: random.Random, depth: int) -> VerifiableTask:
-    """Multi-step word problem with an irrelevant distractor and explicit planning trace."""
     person, friend = rng.sample(_PEOPLE, k=2)
     item = rng.choice(_ITEMS)
     distractor = rng.choice(_DISTRACTORS)
@@ -269,7 +261,6 @@ def _var_track(rng: random.Random, depth: int) -> VerifiableTask:
 
 
 def _logic(rng: random.Random, depth: int) -> VerifiableTask:
-    """Two implication chains; the question ends one of them, so no single word gives the answer away."""
     subject, other = rng.sample(_PEOPLE, k=2)
     props = rng.sample(_PROPERTIES, k=min(depth + 4, len(_PROPERTIES)))
     n_rules = min(depth, len(props) - 3)
@@ -338,45 +329,67 @@ def generate_verifiable_task(
     max_depth: int = 4,
     categories: Sequence[str] = REASONING_CATEGORIES,
 ) -> VerifiableTask:
-    """Sample a task. Training uses depth 2..4; depth 5..7 is reserved for out-of-distribution tests."""
     return _GENERATORS[category or rng.choice(categories)](rng, rng.randint(min_depth, max_depth))
 
 
-# ---------------------------------------------------------------------- memory recall
+# ---------------------------------------------------------------------- Multi-Fact & Contrastive Memory Recall
 
 _FACTS: Dict[str, Tuple[List[str], List[str], List[str], List[str]]] = {
-    # fact -> (how the user states it, how they ask later, varied natural replies, possible values)
     "name": (
         ["My name is {}.", "I'm {}.", "You can call me {}."],
         ["What's my name?", "Do you remember my name?", "What is my name?"],
-        ["Your name is {}!", "Of course — you're {}.", "You told me your name is {}."],
-        ["Minh", "Lan", "Anna", "Ben", "Tikael", "Sara", "David", "Linh", "Omar", "Yuki", "Elena", "Tom"],
+        ["Your name is {}!", "Of course, you're {}.", "You told me your name is {}."],
+        ["Minh", "Lan", "Anna", "Ben", "Sara", "David", "Linh", "Omar", "Yuki", "Elena", "Tom", "Huy", "Mai", "Noah"],
     ),
     "pet": (
         ["I have a {}.", "I live with my {}."],
-        ["What pet do I have?", "Do you remember my pet?"],
-        ["You have a {}!", "I remember — you live with a {}.", "You mentioned having a {}."],
+        ["What pet do I have?", "Do you remember my pet?", "Which pet do I have?"],
+        ["You have a {}!", "I remember, you live with a {}.", "You mentioned having a {}."],
         ["cat", "dog", "rabbit", "parrot", "turtle", "hamster", "goldfish", "pony"],
     ),
     "color": (
         ["My favorite color is {}.", "I really love the color {}."],
-        ["What's my favorite color?", "Which color do I like most?"],
+        ["What's my favorite color?", "Which color do I like most?", "What is my favorite color?"],
         ["Your favorite color is {}!", "You told me you really like {}.", "I remember it's {}."],
         ["red", "blue", "green", "yellow", "purple", "orange", "pink", "black"],
     ),
     "city": (
         ["I live in {}.", "I just moved to {}."],
-        ["Where do I live?", "Which city do I live in?"],
-        ["You live in {}!", "I remember — you're in {}.", "You told me you live in {}."],
-        ["Hanoi", "Paris", "Tokyo", "Lima", "Cairo", "Oslo", "Rome", "Delhi"],
+        ["Where do I live?", "Which city do I live in?", "Do you remember where I live?"],
+        ["You live in {}!", "I remember, you're in {}.", "You told me you live in {}."],
+        ["Hanoi", "Paris", "Tokyo", "Lima", "Cairo", "Oslo", "Rome", "Delhi", "Seoul", "Vienna"],
     ),
     "number": (
         ["My lucky number is {}.", "Please remember the number {}."],
-        ["What's my lucky number?", "Which number did I tell you?"],
-        ["It's {}!", "I've got it remembered — your number is {}.", "You asked me to remember {}."],
+        ["What's my lucky number?", "Which number did I tell you?", "What is my lucky number?"],
+        ["Your lucky number is {}!", "I've got it remembered: {}.", "You asked me to remember {}."],
         [str(n) for n in range(10, 100)],
     ),
 }
+
+_FACT_STMT_CLAUSE: Dict[str, str] = {
+    "name": "my name is {}",
+    "pet": "I have a {}",
+    "color": "my favorite color is {}",
+    "city": "I live in {}",
+    "number": "my lucky number is {}",
+}
+_FACT_Q_CLAUSE: Dict[str, str] = {
+    "name": "what is my name",
+    "pet": "what pet do I have",
+    "color": "what is my favorite color",
+    "city": "where do I live",
+    "number": "what is my lucky number",
+}
+_FACT_A_CLAUSE: Dict[str, str] = {
+    "name": "your name is {}",
+    "pet": "you have a {}",
+    "color": "your favorite color is {}",
+    "city": "you live in {}",
+    "number": "your lucky number is {}",
+}
+_ACKS = ("Got it!", "Nice, I will remember that.", "Okay, I'll keep that in mind.", "Noted!")
+
 _FILLER = [
     ("It is a nice day today.", "It really is! Do you have any plans?"),
     ("I had soup for lunch.", "That sounds warm and tasty."),
@@ -388,21 +401,64 @@ _FILLER = [
 ]
 
 
+def _maybe_casual_q(text: str, rng: random.Random) -> str:
+    """~35% of questions use natural lowercase / no-question-mark chat style (`what is my name`)."""
+    if rng.random() < 0.35:
+        return text.lower().rstrip("? ")
+    return text
+
+
+def _combine_statement(k1: str, v1: str, k2: str, v2: str) -> str:
+    s1 = _FACT_STMT_CLAUSE[k1].format(v1)
+    s2 = _FACT_STMT_CLAUSE[k2].format(v2)
+    return f"{s1[0].upper()}{s1[1:]} and {s2}."
+
+
+def _combine_question(k1: str, k2: str, rng: random.Random) -> str:
+    q1, q2 = _FACT_Q_CLAUSE[k1], _FACT_Q_CLAUSE[k2]
+    q = f"{q1[0].upper()}{q1[1:]} and {q2}?"
+    return _maybe_casual_q(q, rng)
+
+
+def _combine_reply(k1: str, v1: str, k2: str, v2: str, rng: random.Random) -> str:
+    a1 = _FACT_A_CLAUSE[k1].format(v1)
+    a2 = _FACT_A_CLAUSE[k2].format(v2)
+    lead = rng.choice(["", "I remember: ", "You shared that "])
+    if lead:
+        return f"{lead}{a1}, and {a2}."
+    return f"{a1[0].upper()}{a1[1:]} and {a2}!"
+
+
 @dataclass
 class RecallDialogue:
-    past: List[Dict[str, str]]     # only available through memory
+    past: List[Dict[str, str]]
     question: Dict[str, str]
     answer: str
     reply: str
+    answers: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.answers:
+            self.answers = (self.answer,)
 
 
-def generate_recall_dialogue(rng: random.Random, n_facts: int = 3, n_filler: int = 2) -> RecallDialogue:
-    """A conversation that states facts, moves on, and later asks for one of them."""
-    values = {kind: rng.choice(_FACTS[kind][3]) for kind in rng.sample(list(_FACTS), k=min(n_facts, len(_FACTS)))}
-    turns = [
-        (rng.choice(_FACTS[kind][0]).format(value), rng.choice(["Got it!", "Nice!", "Okay, I will remember that."]))
-        for kind, value in values.items()
-    ]
+def generate_recall_dialogue(
+    rng: random.Random, n_facts: int = 3, n_filler: int = 2, multi_fact_prob: float = 0.40
+) -> RecallDialogue:
+    """Conversation that states facts (individually or combined), moves on, and asks for 1 or 2 of them."""
+    kinds = rng.sample(list(_FACTS), k=min(max(1, n_facts), len(_FACTS)))
+    values = {kind: rng.choice(_FACTS[kind][3]) for kind in kinds}
+
+    turns: List[Tuple[str, str]] = []
+    idx = 0
+    # ~45% chance to bundle the first two facts into one sentence ("My name is Minh and I have a cat.")
+    if len(kinds) >= 2 and rng.random() < 0.45:
+        k1, k2 = kinds[0], kinds[1]
+        turns.append((_combine_statement(k1, values[k1], k2, values[k2]), rng.choice(_ACKS)))
+        idx = 2
+    for kind in kinds[idx:]:
+        turns.append((rng.choice(_FACTS[kind][0]).format(values[kind]), rng.choice(_ACKS)))
+
     turns += rng.sample(_FILLER, k=min(n_filler, len(_FILLER)))
     first, rest = turns[0], turns[1:]
     rng.shuffle(rest)
@@ -411,96 +467,104 @@ def generate_recall_dialogue(rng: random.Random, n_facts: int = 3, n_filler: int
         for turn in (first, *rest)
         for role, text in zip(("user", "assistant"), turn)
     ]
-    kind = rng.choice(list(values))
+
+    if len(kinds) >= 2 and rng.random() < multi_fact_prob:
+        k1, k2 = rng.sample(kinds, k=2)
+        v1, v2 = values[k1], values[k2]
+        q_text = _combine_question(k1, k2, rng)
+        r_text = _combine_reply(k1, v1, k2, v2, rng)
+        return RecallDialogue(
+            past=past,
+            question={"role": "user", "content": q_text},
+            answer=f"{v1} {v2}",
+            reply=r_text,
+            answers=(v1, v2),
+        )
+
+    kind = rng.choice(kinds)
+    q_text = _maybe_casual_q(rng.choice(_FACTS[kind][1]), rng)
+    val = values[kind]
     return RecallDialogue(
         past=past,
-        question={"role": "user", "content": rng.choice(_FACTS[kind][1])},
-        answer=values[kind],
-        reply=rng.choice(_FACTS[kind][2]).format(values[kind]),
+        question={"role": "user", "content": q_text},
+        answer=val,
+        reply=rng.choice(_FACTS[kind][2]).format(val),
+        answers=(val,),
     )
 
 
-# ---------------------------------------------------------------------- casual conversational <THINK> dialogues
+# ---------------------------------------------------------------------- casual conversational dialogues
 
 _CASUAL_GREETINGS = [
-    ("hi", "Hey there! Good to hear from you — how's your day going?"),
-    ("hi!", "Hi! Great to see you. What's on your mind today?"),
-    ("hello", "Hello! Nice to see you. What's on your mind today?"),
-    ("hello!", "Hello! Glad you're here — how can I help or what should we chat about?"),
-    ("hey", "Hey! How's everything going on your end?"),
-    ("hey there", "Hey there! Hope you're having a good one."),
-    ("good morning", "Good morning! Hope your day is off to a great start."),
+    ("hi", "Hey! How is your day going?"),
+    ("hi!", "Hi there! What's on your mind today?"),
+    ("hello", "Hello! Nice to chat with you. How are things?"),
+    ("hello!", "Hello! Good to see you. How's everything going?"),
+    ("hey", "Hey! What have you been up to today?"),
+    ("hey there", "Hey there! Hope you're having a great day."),
+    ("good morning", "Good morning! Hope your day is off to a good start."),
     ("good evening!", "Good evening! Winding down for the night, or still busy?"),
-    ("yo", "Hey! What's up?"),
-    ("hi there", "Hi! Glad you stopped by — what would you like to chat about?"),
-    ("hello there", "Hello! Lovely to chat with you today. How are things?"),
+    ("yo", "Hey! What's new with you?"),
+    ("hi there", "Hi! Glad you stopped by. What would you like to talk about?"),
+    ("hello there", "Hello! How is everything going on your end?"),
 ]
 _CASUAL_CHECKINS = [
-    ("how are you", "I'm doing great, thanks for asking! How are you feeling today?"),
-    ("how are you?", "I'm doing really well! How's your day going so far?"),
-    ("how are you doing today?", "Doing well and feeling sharp! What have you been up to?"),
-    ("what's up", "Not much, just ready to chat or solve something together! What's new with you?"),
-    ("what's up?", "Not much, just ready to chat or work through something together. What's new with you?"),
-    ("how's it going?", "Going smoothly! How's your day treating you so far?"),
-    ("you good?", "All good over here! How about you?"),
+    ("how are you", "I'm doing well, thanks for asking! How about you?"),
+    ("how are you?", "Doing great over here! How is your day going so far?"),
+    ("how are you doing today?", "I'm doing really well! What have you been up to?"),
+    ("I'm good, how about you", "Glad to hear you're doing well! I'm doing great too. Anything fun planned today?"),
+    ("I'm fine, how about you", "Good to hear! I'm doing well too. What would you like to chat about?"),
+    ("what's up", "Not much, just ready to chat or help out! What's new with you?"),
+    ("how's it going?", "Going smoothly! How is your day treating you so far?"),
 ]
 _CASUAL_GRATITUDE = [
     ("thanks!", "You're very welcome! Glad that helped."),
     ("thank you so much", "Anytime! Let me know if anything else comes up."),
-    ("appreciate it", "Happy to help — always glad to jump in!"),
+    ("appreciate it", "Happy to help!"),
     ("thx", "No problem at all!"),
 ]
 _CASUAL_FAREWELLS = [
     ("bye", "See you later! Take care."),
-    ("see you later!", "Catch you later — have a wonderful rest of your day!"),
+    ("see you later!", "Catch you later, have a wonderful rest of your day!"),
     ("good night", "Good night! Get some good rest."),
     ("talk later", "Sounds good! Catch up with you next time."),
 ]
 _CASUAL_MOODS = [
     ("I am a bit tired today.", "Long day? It sounds like you could really use a breather and some rest."),
     ("I'm feeling really happy today!", "That's awesome to hear! What made today such a good one?"),
-    ("I'm bored.", "Happens to the best of us — want to brainstorm something fun, chat, or try a quick puzzle?"),
-    ("Work has been stressful lately.", "That wears you down fast. Make sure you carve out a little quiet time for yourself too."),
+    ("I'm bored.", "Want to chat about a topic you like, brainstorm something fun, or try a quick puzzle?"),
+    ("Work has been stressful lately.", "That wears you down fast. Make sure you carve out a little quiet time too."),
     ("It's raining outside.", "Cozy weather, at least! Great excuse for a warm drink and staying indoors."),
+    ("I want to have a short conversation.", "I'd love to! What's on your mind right now?"),
+    ("Let's just chat for a bit.", "Sure thing! Tell me what you've been up to lately."),
 ]
 _CASUAL_FOLLOWUPS = [
-    ("Pretty good, just relaxing.", "Nice, nothing beats some solid downtime. Reading or watching anything good?"),
+    ("Pretty good, just relaxing.", "Nice! Are you reading, watching, or listening to anything good?"),
     ("A bit busy with work.", "Hang in there! Hopefully things lighten up soon so you can catch a break."),
-    ("Just wanted to say hi.", "Always nice to hear a quick hello! Hope the rest of your day goes smoothly."),
-    ("I'm thinking about grabbing some food.", "Good call — anything specific you're craving right now?"),
+    ("Just wanted to say hi.", "Always nice to hear a quick hello! Hope your day goes smoothly."),
+    ("I'm thinking about grabbing some food.", "Good call, anything specific you're craving right now?"),
+    ("Not much, just hanging out.", "Sounds peaceful. Any fun plans for the rest of the day?"),
+    ("I'm learning something new today.", "That sounds exciting! What are you diving into?"),
 ]
 _CASUAL_THOUGHTS = {
     "greet": [
-        "The user is giving a short, friendly greeting. Respond warmly and invite natural conversation.",
-        "They are just saying hello. Keep it casual, warm, and human without overthinking it.",
-        "Friendly greeting — mirror their warmth and ask a light, natural question back.",
+        "The user is saying hello. Respond warmly and naturally.",
+        "Friendly greeting: match their tone and invite conversation.",
     ],
     "checkin": [
-        "The user is checking in on how I'm doing. Answer warmly and turn the conversation back to them.",
-        "Casual check-in. Give an upbeat, natural reply and ask how their day is going.",
+        "The user is asking how I'm doing. Answer warmly and ask about their day.",
+        "Casual check-in: give a friendly reply and keep the chat flowing.",
     ],
-    "thanks": [
-        "The user is thanking me. Acknowledge warmly and naturally.",
-        "They appreciated the help — keep the reply friendly and brief.",
-    ],
-    "bye": [
-        "The user is saying goodbye. Wrap up warmly and wish them well.",
-        "Short farewell — send them off on a friendly note.",
-    ],
-    "mood": [
-        "The user is sharing how they feel. Show genuine empathy and respond naturally like a good listener.",
-        "Understand their mood first, validate it warmly, and keep the tone conversational.",
-    ],
-    "followup": [
-        "Follow up naturally on what they just shared without sounding stiff or repetitive.",
-        "Keep the chat flowing smoothly by responding directly to their update.",
-    ],
+    "thanks": ["The user is thanking me. Acknowledge warmly."],
+    "bye": ["The user is saying goodbye. Wish them well."],
+    "mood": ["The user is sharing how they feel or what they want to do. Respond empathetically and naturally."],
+    "followup": ["Respond directly and naturally to what they just shared."],
 }
 
 
 def generate_casual_think_dialogue(rng: random.Random) -> List[Dict[str, str]]:
-    """Short natural everyday conversations WITH brief `<THINK>` traces (teaches C0 warm short-prompt thinking)."""
-    kind = rng.choice(["greet", "greet", "checkin", "checkin", "thanks", "bye", "mood"])
+    """Short everyday conversations (mostly direct natural replies, occasionally with concise `<THINK>`)."""
+    kind = rng.choice(["greet", "checkin", "checkin", "thanks", "bye", "mood", "mood"])
     pools = {
         "greet": _CASUAL_GREETINGS,
         "checkin": _CASUAL_CHECKINS,
@@ -509,48 +573,65 @@ def generate_casual_think_dialogue(rng: random.Random) -> List[Dict[str, str]]:
         "mood": _CASUAL_MOODS,
     }
     user_msg, reply = rng.choice(pools[kind])
-    thought = rng.choice(_CASUAL_THOUGHTS[kind])
+    use_think = rng.random() < 0.35
     if kind == "greet" and rng.random() < 0.45:
         u2, r2 = rng.choice(_CASUAL_CHECKINS)
-        t2 = rng.choice(_CASUAL_THOUGHTS["checkin"])
+        a2 = f"<THINK>{rng.choice(_CASUAL_THOUGHTS['checkin'])}</THINK>{r2}" if use_think else r2
         return [
             {"role": "user", "content": user_msg},
             {"role": "assistant", "content": reply},
             {"role": "user", "content": u2},
-            {"role": "assistant", "content": f"<THINK>{t2}</THINK>{r2}"},
+            {"role": "assistant", "content": a2},
         ]
     if kind in ("greet", "checkin") and rng.random() < 0.40:
         u2, r2 = rng.choice(_CASUAL_FOLLOWUPS)
-        t2 = rng.choice(_CASUAL_THOUGHTS["followup"])
+        a2 = f"<THINK>{rng.choice(_CASUAL_THOUGHTS['followup'])}</THINK>{r2}" if use_think else r2
         return [
             {"role": "user", "content": user_msg},
             {"role": "assistant", "content": reply},
             {"role": "user", "content": u2},
-            {"role": "assistant", "content": f"<THINK>{t2}</THINK>{r2}"},
+            {"role": "assistant", "content": a2},
         ]
-    return [
-        {"role": "user", "content": user_msg},
-        {"role": "assistant", "content": f"<THINK>{thought}</THINK>{reply}"},
-    ]
+    a1 = f"<THINK>{rng.choice(_CASUAL_THOUGHTS[kind])}</THINK>{reply}" if use_think else reply
+    return [{"role": "user", "content": user_msg}, {"role": "assistant", "content": a1}]
 
 
 def generate_casual_warmup(rng: random.Random, max_turns: int = 2) -> List[Dict[str, str]]:
-    """1-2 short natural opening turns (`hi` -> `how are you`) used as realistic prefix for cross-niche stitching."""
     u1, r1 = rng.choice(_CASUAL_GREETINGS if rng.random() < 0.65 else _CASUAL_CHECKINS)
     msgs = [{"role": "user", "content": u1}, {"role": "assistant", "content": r1}]
-    if max_turns >= 2 and rng.random() < 0.55:
+    if max_turns >= 2 and rng.random() < 0.45:
         u2, r2 = rng.choice(_CASUAL_CHECKINS if rng.random() < 0.60 else _CASUAL_FOLLOWUPS)
         msgs += [{"role": "user", "content": u2}, {"role": "assistant", "content": r2}]
     return msgs
 
 
 def generate_in_window_memory_switch(rng: random.Random) -> Tuple[List[Dict[str, str]], List[int]]:
-    """Multi-turn in-window conversation: share personal fact (C0) -> topic switch (C1 math / C0 chat) -> recall (C3)."""
-    dlg = generate_recall_dialogue(rng, n_facts=rng.randint(1, 2), n_filler=0)
-    msgs: List[Dict[str, str]] = list(dlg.past)
-    niches: List[int] = [0] * len(msgs)
+    """Multi-turn in-window memory training:
+      - 40% Contrastive Sequential Recall (ask Fact #1 -> ask Fact #2 right after, curing recency-copying!)
+      - 35% Multi-Fact Combined Recall (state 2 facts together -> distraction -> ask BOTH!)
+      - 25% Single-Fact Recall (state 2 facts -> distraction -> ask 1 fact!)
+    """
+    kinds = rng.sample(list(_FACTS), k=2)
+    k1, k2 = kinds[0], kinds[1]
+    v1, v2 = rng.choice(_FACTS[k1][3]), rng.choice(_FACTS[k2][3])
+
     if rng.random() < 0.65:
-        # Interleave a quick math distraction turn (C1) before recalling the earlier fact (C3)
+        msgs: List[Dict[str, str]] = [
+            {"role": "user", "content": _combine_statement(k1, v1, k2, v2)},
+            {"role": "assistant", "content": rng.choice(_ACKS)},
+        ]
+        niches: List[int] = [0, 0]
+    else:
+        msgs = [
+            {"role": "user", "content": rng.choice(_FACTS[k1][0]).format(v1)},
+            {"role": "assistant", "content": rng.choice(_ACKS)},
+            {"role": "user", "content": rng.choice(_FACTS[k2][0]).format(v2)},
+            {"role": "assistant", "content": rng.choice(_ACKS)},
+        ]
+        niches = [0, 0, 0, 0]
+
+    # Interleave distraction turn (math or casual chat)
+    if rng.random() < 0.55:
         task = generate_verifiable_task(rng, categories=("elementary", "arithmetic", "var_track"), max_depth=2)
         ans_clean = re.sub(r"<THINK>.*?</THINK>", "", task.reference_reply, flags=re.DOTALL).strip()
         msgs += [*task.messages, {"role": "assistant", "content": ans_clean or task.answer}]
@@ -559,18 +640,53 @@ def generate_in_window_memory_switch(rng: random.Random) -> Tuple[List[Dict[str,
         u_mid, r_mid = rng.choice(_CASUAL_CHECKINS + _CASUAL_MOODS)
         msgs += [{"role": "user", "content": u_mid}, {"role": "assistant", "content": r_mid}]
         niches += [0, 0]
-    recall_think = (
-        f"<THINK>Plan: look back at what the user shared earlier in this chat. "
-        f"They mentioned {dlg.answer}.</THINK>{dlg.reply}"
-    )
-    msgs += [dlg.question, {"role": "assistant", "content": recall_think}]
-    niches += [3, 3]
+
+    mode = rng.random()
+    if mode < 0.40:
+        # Contrastive Sequential Recall: answer Fact #1 first, then switch cleanly to Fact #2!
+        q1 = _maybe_casual_q(rng.choice(_FACTS[k1][1]), rng)
+        r1 = rng.choice(_FACTS[k1][2]).format(v1)
+        q2 = _maybe_casual_q(rng.choice(_FACTS[k2][1]), rng)
+        r2 = rng.choice(_FACTS[k2][2]).format(v2)
+        think2 = (
+            f"<THINK>Plan: earlier I answered {k1} ({v1}), and now they are asking for {k2}. "
+            f"From earlier in this chat, {k2} is {v2}.</THINK>{r2}"
+        )
+        msgs += [
+            {"role": "user", "content": q1},
+            {"role": "assistant", "content": r1},
+            {"role": "user", "content": q2},
+            {"role": "assistant", "content": think2 if rng.random() < 0.65 else r2},
+        ]
+        niches += [3, 3, 3, 3]
+    elif mode < 0.75:
+        # Multi-Fact Combined Recall: answer BOTH facts cleanly
+        q_both = _combine_question(k1, k2, rng)
+        r_both = _combine_reply(k1, v1, k2, v2, rng)
+        think_both = (
+            f"<THINK>Plan: recall both details the user shared earlier: {k1} is {v1} and {k2} is {v2}.</THINK>{r_both}"
+        )
+        msgs += [
+            {"role": "user", "content": q_both},
+            {"role": "assistant", "content": think_both if rng.random() < 0.65 else r_both},
+        ]
+        niches += [3, 3]
+    else:
+        # Single-Fact Recall extracted from a 2-fact context
+        pick_k, pick_v = (k1, v1) if rng.random() < 0.5 else (k2, v2)
+        q_one = _maybe_casual_q(rng.choice(_FACTS[pick_k][1]), rng)
+        r_one = rng.choice(_FACTS[pick_k][2]).format(pick_v)
+        think_one = f"<THINK>Plan: look back at what the user shared for {pick_k}: {pick_v}.</THINK>{r_one}"
+        msgs += [
+            {"role": "user", "content": q_one},
+            {"role": "assistant", "content": think_one if rng.random() < 0.60 else r_one},
+        ]
+        niches += [3, 3]
     return msgs, niches
 
 
 # ---------------------------------------------------------------------- verification
 
-# A minus sign belongs to the number only when it does not follow another number ("5-3=2" -> 5, 3, 2)
 _NUMBER_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?")
 
 
@@ -582,10 +698,7 @@ def _normalize_number(text: str) -> str:
 
 
 def verify_reasoning_answer(pred_text: str, task: VerifiableTask) -> Tuple[bool, float]:
-    """Return `(correct, score)`, judging the final answer only and ignoring `<THINK>` text.
-
-    Numeric tasks give 0.25 when the right number is present but is not the conclusion.
-    """
+    """Return `(correct, score)`, judging the final answer only and ignoring `<THINK>` text."""
     pred = SingleDigitBPETokenizer.strip_think_tags(pred_text)
     gold = task.answer.strip()
     if not pred or not gold:
@@ -601,7 +714,7 @@ def verify_reasoning_answer(pred_text: str, task: VerifiableTask) -> Tuple[bool,
     if task.category == "logic":
         said = set(re.findall(r"\b(yes|no)\b", pred.lower()))
         correct = said == {gold.lower()}
-    else:  # a project code: quoting several codes is not an answer
+    else:
         codes = {c.upper() for c in re.findall(r"\b[A-Za-z]{2}-\d{2}\b", pred)}
         correct = codes == {gold.upper()}
     return correct, float(correct)

@@ -28,7 +28,7 @@ def _format_gng(edges: Optional[List[Tuple[int, int]]], top_k: int = 5) -> str:
 
 
 class ReplyPrinter:
-    """Receives tokens and types them: header, then `Thinking`, then `SOMA Says`."""
+    """Receives tokens and types them: header, then `Thinking`, then `SOMA Says` (UTF-8 boundary safe)."""
 
     def __init__(self, session: ChatSession, type_delay: float) -> None:
         self.session = session
@@ -36,23 +36,56 @@ class ReplyPrinter:
         self._tok = session.tokenizer
         self._ids: List[int] = []
         self._shown = ""
+        self._utf8_hold = 0
         self._section: Optional[str] = None
         self._header_done = False
         self._thinking = False
+
+    def _flush_pending(self, drop_broken: bool = True) -> None:
+        if not self._ids:
+            return
+        text = self._tok.decode(self._ids).lstrip()
+        if len(text) > len(self._shown):
+            new = text[len(self._shown) :]
+            if drop_broken:
+                new = new.replace("\ufffd", "")
+            self._shown = text
+            if new:
+                self._open("think" if self._thinking else "answer")
+                self._type(new)
+        self._utf8_hold = 0
 
     def on_token(self, token: int, telemetry: Telemetry) -> None:
         if not self._header_done and telemetry.loop_trace:
             self._print_header(telemetry)
         if token in (self._tok.THINK_ID, self._tok.END_THINK_ID):
+            self._flush_pending(drop_broken=True)
             self._thinking = token == self._tok.THINK_ID
-            self._ids, self._shown = [], ""
+            self._ids, self._shown, self._utf8_hold = [], "", 0
             return
+
         self._ids.append(token)
-        text = self._tok.decode(self._ids).lstrip().rstrip("")
-        new, self._shown = text[len(self._shown) :], text
-        if new:
-            self._open("think" if self._thinking else "answer")
-            self._type(new)
+        text = self._tok.decode(self._ids).lstrip()
+        if text.endswith("\ufffd") and self._utf8_hold < 4:
+            self._utf8_hold += 1
+            stable = text.rstrip("\ufffd")
+            if len(stable) > len(self._shown):
+                new = stable[len(self._shown) :].replace("\ufffd", "")
+                self._shown = stable
+                if new:
+                    self._open("think" if self._thinking else "answer")
+                    self._type(new)
+            return
+
+        self._utf8_hold = 0
+        if len(text) > len(self._shown):
+            new = text[len(self._shown) :].replace("\ufffd", "")
+            self._shown = text
+            if new:
+                self._open("think" if self._thinking else "answer")
+                self._type(new)
+        elif len(text) < len(self._shown):
+            self._shown = text
 
     def _print_header(self, t: Telemetry) -> None:
         self._header_done = True
@@ -73,7 +106,9 @@ class ReplyPrinter:
         ]
         if s.context:
             rows.append(("Context", f"{DIM}{s.context[:80]}{RESET}"))
-        print(f"\n{CYAN}┌─ SOMA v8.1 | K={s.model.num_cells} | breadth={s.settings.breadth}{RESET}")
+        b_label = f"{t.chosen_breadth}({t.breadth_reason})" if t.breadth_reason else f"{t.chosen_breadth}"
+        t_label = t.temp_mode or str(s.settings.temperature)
+        print(f"\n{CYAN}┌─ SOMA v8.1 | K={s.model.num_cells} | breadth={b_label} | temp={t_label}{RESET}")
         for name, value in rows:
             print(f"{CYAN}│{RESET}  {name:9s}: {value}")
         sys.stdout.flush()
@@ -97,6 +132,7 @@ class ReplyPrinter:
                 time.sleep(self.type_delay)
 
     def finish(self, note: str = "") -> None:
+        self._flush_pending(drop_broken=True)
         if self._section != "answer":
             self._open("answer")
             sys.stdout.write("...")
@@ -111,7 +147,8 @@ class TerminalChat:
         self.commands: Dict[str, Callable[[str], None]] = {
             "/talk": self._cmd_talk,
             "/loops": lambda a: self._set_int("loops", a, 1, 128),
-            "/breadth": lambda a: self._set_int("breadth", a, 1, 8),
+            "/breadth": self._cmd_breadth,
+            "/temp": self._cmd_temp,
             "/langevin": self._cmd_langevin,
             "/think": self._cmd_think,
             "/ctx": self._cmd_ctx,
@@ -127,9 +164,38 @@ class TerminalChat:
     def _help(self) -> None:
         last = self.session.model.num_cells - 1
         print(
-            f"  /talk <0..{last}|all>   /loops <n>   /breadth <n>   /langevin <0..2>   /think <auto|on|off>\n"
-            "  /ctx <text|clear>   /clear   /stats   /help   /quit      Ctrl+C stops a reply"
+            f"  /talk <0..{last}|all>   /loops <n>   /breadth <auto|1..8>   /temp <auto|0..1.5>\n"
+            "  /langevin <0..2>   /think <auto|on|off>   /ctx <text|clear>   /clear   /stats   /help   /quit\n"
+            "  Ctrl+C stops a reply"
         )
+
+    def _cmd_breadth(self, arg: str) -> None:
+        low = arg.strip().lower()
+        if low == "auto":
+            self.session.settings.breadth = "auto"
+            self._note("breadth = auto")
+            return
+        if not low.isdigit():
+            self._note("Usage: /breadth <auto|1..8>")
+            return
+        val = max(1, min(8, int(low)))
+        self.session.settings.breadth = val
+        self._note(f"breadth = {val}")
+
+    def _cmd_temp(self, arg: str) -> None:
+        low = arg.strip().lower()
+        if low == "auto":
+            self.session.settings.temperature = "auto"
+            self._note("temperature = auto")
+            return
+        try:
+            val = float(low)
+        except ValueError:
+            self._note("Usage: /temp <auto|0.0..1.5>")
+            return
+        val = max(0.0, min(1.5, val))
+        self.session.settings.temperature = val
+        self._note(f"temperature = {val:.2f}")
 
     def _cmd_langevin(self, arg: str) -> None:
         try:

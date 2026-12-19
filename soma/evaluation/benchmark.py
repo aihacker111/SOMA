@@ -105,10 +105,11 @@ class Benchmark:
             with torch.no_grad(), autocast_context(self.runtime):
                 state = self.model.encode_memory(past)
             prompt = self.tokenizer.encode_prompt([dialogue.question])
+            patterns = [re.compile(rf"\b{re.escape(ans.lower())}\b") for ans in dialogue.answers]
             for name, mem_state in (("with_memory", state), ("without_memory", None)):
                 _, text = self._answer(prompt, mem_state=mem_state)
                 reply = self.tokenizer.strip_think_tags(text).lower()
-                hits[name].append(float(re.search(rf"\b{re.escape(dialogue.answer.lower())}\b", reply) is not None))
+                hits[name].append(float(all(p.search(reply) is not None for p in patterns)))
         return {name: round(mean(values), 4) for name, values in hits.items()}
 
     def temporal_memory(self, num_tasks: int, seed: int = 654) -> Dict[str, float]:

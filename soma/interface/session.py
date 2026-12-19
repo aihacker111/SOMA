@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 import torch
 
@@ -20,8 +20,8 @@ from ..corpus.tokenizer import SingleDigitBPETokenizer
 @dataclass
 class ChatSettings:
     loops: int = 4
-    breadth: int = 1
-    temperature: float = 0.65
+    breadth: Union[int, str] = "auto"
+    temperature: Union[float, str] = "auto"
     top_p: float = 0.90
     max_new_tokens: int = 192
     think_mode: str = "auto"
@@ -60,7 +60,6 @@ class ChatSession:
         return max(16, self.model.cfg.max_seq_len - self.settings.max_new_tokens)
 
     def _prompt_for(self, message: Dict[str, str]) -> List[int]:
-        """Build the prompt, first moving the oldest exchanges to memory if the window is full."""
         budget = self.prompt_budget
 
         def prompt() -> List[int]:
@@ -68,7 +67,6 @@ class ChatSession:
 
         if len(prompt()) > budget:
             evicted: List[Dict[str, str]] = []
-            # Free half of the window at once: memory then sees whole stretches of dialogue, as in training
             while self.window and len(prompt()) > budget // 2:
                 evicted += self.window[:2]
                 del self.window[:2]
@@ -88,7 +86,6 @@ class ChatSession:
         self.memorized_turns += len(messages) // 2
 
     def reply(self, text: str, on_token: Optional[TokenCallback] = None) -> Reply:
-        """Answer one message. If generation is interrupted, the unanswered message is not kept."""
         message = {"role": "user", "content": text}
         s = self.settings
         gen = generate(
@@ -101,7 +98,6 @@ class ChatSession:
         thought = re.search(r"<THINK>(.*?)(?:</THINK>|$)", raw, flags=re.DOTALL)
         answer = self.tokenizer.strip_think_tags(raw) if "</THINK>" in raw or thought is None else ""
         if answer:
-            # Strip U+FFFD replacement chars from broken byte-level UTF-8 tokens so re-encoding does not bloat history 3x
             clean = answer.replace("\ufffd", "").strip()
             answer = clean or "..."
             self.window += [message, {"role": "assistant", "content": answer}]

@@ -1,10 +1,10 @@
 """Stage 3 / Unified RL+Evolution (SOMA v8): Forward-Only Self-Guided ES (SGES) or Compact H-LPT GRPO + GNG Mitosis.
 
-Two clean evolutionary RL engines sharing one multi-objective reward (Math + Recall + Chat Fluency + Anti-Repetition):
+Two clean evolutionary RL engines sharing one multi-objective reward (Math + Multi-Fact Recall + Chat + Anti-Loop):
   - `rl_method == "sges"` (SOMA v8 default): 100% forward-only Self-Guided ES (Liu et al., IJCAI 2020) over the
     compact evolutionary subspace (~120K-190K params) with precomputed per-step frozen reference logits, batched
-    multi-prompt CUDA-Graph rollouts, zero redundant 19th telemetry pass, and active ZPD curriculum updates.
-  - `rl_method == "grpo"`: Compact micro-batched GRPO + Length-Normalized DPO-Positive + Multi-Turn SFT +
+    multi-prompt CUDA-Graph rollouts, multi-answer recall verifier, and active ZPD curriculum updates.
+  - `rl_method == "grpo"`: Compact micro-batched GRPO + Anti-Repetition Contrastive DPO + Multi-Turn SFT +
     endogenous GNG mitosis & apoptosis (benefiting from H-LPT Shared Loop-1 KV's ~75% KV VRAM reduction).
 """
 
@@ -15,7 +15,7 @@ import math
 import random
 import re
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -26,6 +26,7 @@ from ..core.generation import clear_decode_graphs, generate_batch, generate_mult
 from ..corpus.loaders import (
     Batch,
     ChatLoader,
+    PreferenceBatch,
     PreferenceLoader,
     ReasoningTaskPool,
     pad_rows,
@@ -80,7 +81,20 @@ class _PreparedMathItem(NamedTuple):
 class _PreparedRecallItem(NamedTuple):
     past_ids: List[int]
     prompt: List[int]
-    pattern: re.Pattern
+    patterns: Tuple[re.Pattern, ...]
+
+
+def _recall_patterns(dlg: Any) -> Tuple[re.Pattern, ...]:
+    ans_list = getattr(dlg, "answers", None) or (dlg.answer,)
+    return tuple(re.compile(rf"\b{re.escape(str(ans).lower())}\b") for ans in ans_list)
+
+
+def _score_recall_reply(reply: str, patterns: Sequence[re.Pattern]) -> Tuple[bool, float]:
+    hits = sum(1 for pat in patterns if pat.search(reply) is not None)
+    total = max(1, len(patterns))
+    if hits == total:
+        return True, 1.0
+    return False, (0.35 * hits / float(total)) if hits > 0 else 0.0
 
 
 def _expression_fitness(raw_text: str, ended_naturally: bool, tokenizer: SingleDigitBPETokenizer) -> float:
@@ -124,6 +138,35 @@ def _expression_fitness(raw_text: str, ended_naturally: bool, tokenizer: SingleD
     return 0.035 * diversity + 0.025 * conciseness + closure
 
 
+def _repetition_penalty(raw_text: str, ended_naturally: bool, tokenizer: SingleDigitBPETokenizer) -> float:
+    """Keyword-free anti-loop penalty in [0.0, 0.30], applied to EVERY rollout (correct or wrong)."""
+    reply = tokenizer.strip_think_tags(raw_text)
+    reply_words = _WORD_RE.findall(reply.lower())
+    all_words = _WORD_RE.findall(_CONTROL_TAG_RE.sub(" ", raw_text).lower())
+
+    pen = 0.0
+    worst_uniq = 1.0
+    for seq in (all_words, reply_words):
+        if len(seq) >= 6:
+            bg = list(zip(seq, seq[1:]))
+            worst_uniq = min(worst_uniq, len(set(bg)) / float(len(bg)))
+    if worst_uniq < 0.55:
+        pen += min(0.22, 0.45 * (0.55 - worst_uniq))
+
+    for seq in (all_words, reply_words):
+        if len(seq) >= 5:
+            tri = list(zip(seq, seq[1:], seq[2:]))
+            if len(tri) >= 3:
+                tri_uniq = len(set(tri)) / float(len(tri))
+                if tri_uniq < 0.65:
+                    pen += min(0.15, 0.35 * (0.65 - tri_uniq))
+                    break
+
+    if (not ended_naturally) and len(all_words) >= 24:
+        pen += 0.05
+    return min(0.30, pen)
+
+
 def _rl_mitosis_steps(births: int, total_steps: int) -> List[int]:
     """Spread endogenous GNG births across 15%..45% so every newborn finishes nursery before apoptosis (>55%)."""
     if births <= 0:
@@ -160,6 +203,77 @@ def _trim_pad_len(ids: torch.Tensor, pad_id: int) -> int:
 
 def _trim_pad(ids: torch.Tensor, pad_id: int) -> torch.Tensor:
     return ids[:, : _trim_pad_len(ids, pad_id)]
+
+
+def _inject_antiloop_dpo(
+    batch: PreferenceBatch,
+    tokenizer: SingleDigitBPETokenizer,
+    max_seq_len: int,
+    rng: random.Random,
+    prob: float = 0.25,
+) -> Tuple[PreferenceBatch, torch.Tensor]:
+    """Replace ~25% of rejected rows with a synthetically looped continuation of `chosen` (no <END>/<EOS>).
+
+    Teaches DPO directly to down-weight autoregressive word/phrase repetition loops relative to the frozen
+    reference, while `orig_mask` tracks untouched rows from `dpo_pairs.jsonl` for honest `dpo_acc` logging.
+    """
+    n_total = batch.chosen.shape[0]
+    pad_id = tokenizer.PAD_ID
+    device = batch.chosen.device
+    orig_mask = torch.ones(n_total, dtype=torch.bool, device=device)
+    if n_total == 0:
+        return batch, orig_mask
+
+    n_corrupt = max(1, round(n_total * prob)) if n_total >= 4 else (1 if rng.random() < prob else 0)
+    if n_corrupt == 0:
+        return batch, orig_mask
+
+    def _trim_row(row: List[int]) -> List[int]:
+        end = len(row)
+        while end > 1 and row[end - 1] == pad_id:
+            end -= 1
+        return row[:end]
+
+    r_rows = [_trim_row(batch.rejected[i].tolist()) for i in range(n_total)]
+    chosen_indices = list(range(n_total))
+    rng.shuffle(chosen_indices)
+    applied = 0
+
+    for idx in chosen_indices:
+        if applied >= n_corrupt:
+            break
+        c_row = _trim_row(batch.chosen[idx].tolist())
+        pl = int(batch.prompt_lens[idx].item())
+        resp_end = len(c_row)
+        while resp_end > pl and c_row[resp_end - 1] in (tokenizer.EOS_ID, tokenizer.END_ID):
+            resp_end -= 1
+
+        zone_start = pl
+        if tokenizer.END_THINK_ID in c_row[pl:resp_end]:
+            et_idx = pl + c_row[pl:resp_end].index(tokenizer.END_THINK_ID)
+            if resp_end - (et_idx + 1) >= 6:
+                zone_start = et_idx + 1
+        if resp_end - zone_start < 6:
+            continue
+
+        cut = rng.randint(zone_start + 3, resp_end - 1)
+        m_len = rng.randint(2, min(5, cut - zone_start))
+        motif = [t for t in c_row[cut - m_len : cut] if t not in tokenizer.special_ids]
+        if len(motif) < 2:
+            continue
+
+        target_len = min(max_seq_len, max(len(c_row), cut + 24))
+        corrupted = list(c_row[:cut])
+        while len(corrupted) < target_len:
+            corrupted.extend(motif)
+        r_rows[idx] = corrupted[:target_len]
+        orig_mask[idx] = False
+        applied += 1
+
+    if applied == 0:
+        return batch, orig_mask
+    new_rej = pad_rows(r_rows, pad_id, device)
+    return PreferenceBatch(batch.prompt_lens, batch.chosen, new_rej), orig_mask
 
 
 def _synthetic_selection_batch(
@@ -230,7 +344,8 @@ def _rollout_reasoning(
             if correct
             else 0.0
         )
-        rewards.append(score + bonus)
+        rep_pen = _repetition_penalty(raw_text, gen.ended_naturally, tokenizer)
+        rewards.append(score + bonus - rep_pen)
         sequences.append([*prompt, *gen.gen_ids, *([tokenizer.END_ID] if gen.ended_naturally else [])])
     return prompt, sequences, rewards, passed, None
 
@@ -268,12 +383,12 @@ def _rollout_recall(
     finally:
         model.train(was_training)
 
-    pattern = re.compile(rf"\b{re.escape(dlg.answer.lower())}\b")
+    patterns = _recall_patterns(dlg)
     sequences, rewards, passed = [], [], 0
     for gen in gens:
         raw_text = tokenizer.decode(gen.gen_ids, skip_special=False)
         reply = tokenizer.strip_think_tags(raw_text).lower()
-        correct = pattern.search(reply) is not None
+        correct, base_score = _score_recall_reply(reply, patterns)
         passed += int(correct)
         bonus = (
             0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10)
@@ -281,7 +396,8 @@ def _rollout_recall(
             if correct
             else 0.0
         )
-        rewards.append(float(correct) + bonus)
+        rep_pen = _repetition_penalty(raw_text, gen.ended_naturally, tokenizer)
+        rewards.append(base_score + bonus - rep_pen)
         sequences.append([*prompt, *gen.gen_ids, *([tokenizer.END_ID] if gen.ended_naturally else [])])
     return prompt, sequences, rewards, passed, past_ids
 
@@ -368,8 +484,7 @@ def _prepare_sges_step_items(
         past_list = tokenizer.encode_history(dlg.past)
         prompt = tokenizer.encode_prompt([dlg.question])
         if len(past_list) <= max_seq_len and len(prompt) + 4 <= max_seq_len:
-            pat = re.compile(rf"\b{re.escape(dlg.answer.lower())}\b")
-            recall_items.append(_PreparedRecallItem(past_list, prompt, pat))
+            recall_items.append(_PreparedRecallItem(past_list, prompt, _recall_patterns(dlg)))
     return math_items, recall_items
 
 
@@ -388,7 +503,7 @@ def _sges_evaluate_suite(
     kl_beta: float,
     dpo_beta: float,
 ) -> Tuple[float, Dict[str, Any]]:
-    """100% forward-only batched multi-objective scalar fitness: Math + Recall + Chat Fluency + DPO - KL."""
+    """100% forward-only batched multi-objective scalar fitness: Math + Multi-Fact Recall + Chat + DPO - KL."""
     model.eval()
     pad_id = tokenizer.PAD_ID
     bos_id = tokenizer.BOS_ID
@@ -420,12 +535,13 @@ def _sges_evaluate_suite(
                 if correct
                 else 0.0
             )
-            math_scores.append(score + bonus)
+            rep_pen = _repetition_penalty(raw_text, gen.ended_naturally, tokenizer)
+            math_scores.append(score + bonus - rep_pen)
     math_reward = mean(math_scores) if math_scores else 0.0
     math_acc = math_pass / max(len(math_scores), 1)
     per_dom_pass = {d: mean(v) for d, v in per_dom_hits.items()}
 
-    # 2. Batched cross-window memory recall rollouts (1 encode_memory + 1 generate_multi_prompt pass!)
+    # 2. Batched cross-window multi-fact memory recall rollouts
     rec_scores: List[float] = []
     if recall_items and recall_past_tensor is not None:
         prompts_r = [it.prompt for it in recall_items]
@@ -443,14 +559,15 @@ def _sges_evaluate_suite(
         for it, gen in zip(recall_items, gens_r):
             raw_text = tokenizer.decode(gen.gen_ids, skip_special=False)
             reply = tokenizer.strip_think_tags(raw_text).lower()
-            correct = it.pattern.search(reply) is not None
+            correct, base_score = _score_recall_reply(reply, it.patterns)
             bonus = (
                 0.05 * max(0.0, 1.0 - gen.fp_residual / 0.10)
                 + _expression_fitness(raw_text, gen.ended_naturally, tokenizer)
                 if correct
                 else 0.0
             )
-            rec_scores.append(float(correct) + bonus)
+            rep_pen = _repetition_penalty(raw_text, gen.ended_naturally, tokenizer)
+            rec_scores.append(base_score + bonus - rep_pen)
     rec_reward = mean(rec_scores) if rec_scores else 0.0
 
     # 3. Chat NLL + KL preservation against precomputed frozen reference (ZERO extra reference pass!)
@@ -682,7 +799,7 @@ def _run_sges_rl(
     }
 
 
-# ---------------------------------------------------------------------- Mode 2: Compact H-LPT GRPO + DPO + SFT + GNG
+# ---------------------------------------------------------------------- Mode 2: Compact H-LPT GRPO + Anti-Loop DPO + SFT + GNG
 
 def _grpo_step(
     model: SOMAOrganism,
@@ -783,8 +900,8 @@ def _dpo_step(
     optimizer: Any,
     scaler: torch.amp.GradScaler,
     engine: CorticalEvolutionEngine,
-    batch: Any,
-    pad_id: int,
+    batch: PreferenceBatch,
+    tokenizer: SingleDigitBPETokenizer,
     n_loops: int,
     dpo_beta: float,
     diff_weight: float,
@@ -792,7 +909,10 @@ def _dpo_step(
     in_nursery: bool,
     step: int,
     runtime: RuntimeDevice,
-) -> float:
+    rng: random.Random,
+) -> Optional[float]:
+    pad_id = tokenizer.PAD_ID
+    batch, orig_mask = _inject_antiloop_dpo(batch, tokenizer, model.cfg.max_seq_len, rng)
     n_total = batch.chosen.shape[0]
     mb = max(1, min(n_total, dpo_micro_batch))
     if max(batch.chosen.shape[1], batch.rejected.shape[1]) <= 384:
@@ -800,7 +920,8 @@ def _dpo_step(
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    hits = 0.0
+    orig_hits = 0.0
+    orig_cnt = 0
     share_accum: Optional[torch.Tensor] = None
 
     for s in range(0, n_total, mb):
@@ -809,6 +930,7 @@ def _dpo_step(
         c_mb = _trim_pad(batch.chosen[s:e], pad_id)
         r_mb = _trim_pad(batch.rejected[s:e], pad_id)
         pl_mb = batch.prompt_lens[s:e]
+        om_mb = orig_mask[s:e]
         with autocast_context(runtime):
             with torch.no_grad():
                 ref_c = score_responses(reference, c_mb, pl_mb, pad_id, n_loops, compute_entropy=False).mean_logprob
@@ -827,7 +949,9 @@ def _dpo_step(
         require_finite(float(mb_loss.detach().item()), step)
         scaler.scale(scaled_loss).backward()
         model.observe_gng(chosen.alive_weights, chosen.per_token_ce, c_mb[:, :-1], pad_id)
-        hits += float((margin.detach() > 0).float().sum().item())
+        if bool(om_mb.any()):
+            orig_hits += float(((margin.detach() > 0) & om_mb).float().sum().item())
+            orig_cnt += int(om_mb.sum().item())
         if model.num_cells > 1 and chosen.alive_weights is not None:
             mb_shares = model.alive_shares(chosen.alive_weights, c_mb[:, :-1], pad_id) * (mb_n / float(n_total))
             share_accum = mb_shares if share_accum is None else (share_accum + mb_shares)
@@ -843,7 +967,7 @@ def _dpo_step(
 
     if model.num_cells > 1 and share_accum is not None:
         engine.metabolize(model, share_accum)
-    return hits / max(n_total, 1)
+    return (orig_hits / orig_cnt) if orig_cnt > 0 else None
 
 
 def _sft_step(
@@ -973,7 +1097,7 @@ def run_evolve_rl(
         else None
     )
     val_chat = (
-        ChatLoader(read_jsonl(data_dir / SFT_VAL), tokenizer, max_len, task_mix=0.15, recall_mix=0.25)
+        ChatLoader(read_jsonl(data_dir / SFT_VAL), tokenizer, max_len, task_mix=0.0, recall_mix=0.15, stitch_mix=0.0)
         if (data_dir / SFT_VAL).exists()
         else None
     )
@@ -1000,7 +1124,7 @@ def run_evolve_rl(
                 target_cells, tournament_candidates, apoptosis_every, eval_every, save_every, use_compile, rng,
             )
 
-        # Compact H-LPT GRPO + DPO-Positive + Multi-Turn SFT + Endogenous GNG Mitosis
+        # Compact H-LPT GRPO + Anti-Loop DPO + Multi-Turn SFT + Endogenous GNG Mitosis
         goal = min(max(target_cells, model.num_cells), model.cfg.max_cells)
         births = _rl_mitosis_steps(goal - model.num_cells, steps)
         optim_args: Dict[str, Any] = dict(
@@ -1021,7 +1145,7 @@ def run_evolve_rl(
             compile_cortex_blocks(model, dynamic=True)
 
         print(
-            f"\n[SOMA v8.1 | Stage 3 Compact H-LPT GRPO+DPO+GNG] {runtime.description} | "
+            f"\n[SOMA v8.1 | Stage 3 Compact H-LPT GRPO+AntiLoop-DPO+GNG] {runtime.description} | "
             f"cells {model.num_cells} -> {goal} (GNG births@{births})\n"
             f"  {steps:,} steps | GRPO group={grpo_group} (mb={grpo_micro_batch}, tok<={rollout_tokens}) | "
             f"DPO bs={dpo_batch_size}/mb={dpo_micro_batch} | lr={lr:.1e} | loops={n_loops} | "
@@ -1066,7 +1190,8 @@ def run_evolve_rl(
                         tasks.observe(dom, correct / grpo_group)
                     passed_tot += correct
                     rolled_tot += grpo_group
-                    if 0 < correct < grpo_group:
+                    spread = (max(rewards) - min(rewards)) if rewards else 0.0
+                    if (0 < correct < grpo_group) or (spread >= 0.15):
                         r_t = torch.tensor(rewards, device=runtime.device, dtype=torch.float32)
                         adv = ((r_t - r_t.mean()) / (r_t.std(unbiased=False) + 1e-4)).clamp(-2.5, 2.5)
                         ids = pad_rows(sequences, pad_id, runtime.device)
@@ -1083,11 +1208,12 @@ def run_evolve_rl(
                 assert pairs is not None
                 dpo_b = pairs.next_batch(dpo_batch_size, runtime.device, rng)
                 acc = _dpo_step(
-                    model, reference, optimizer, scaler, engine, dpo_b, pad_id, n_loops,
-                    dpo_beta, diff_weight, dpo_micro_batch, in_nursery, step, runtime,
+                    model, reference, optimizer, scaler, engine, dpo_b, tokenizer, n_loops,
+                    dpo_beta, diff_weight, dpo_micro_batch, in_nursery, step, runtime, rng,
                 )
                 dpo_updates += 1
-                dpo_accs.append(acc)
+                if acc is not None:
+                    dpo_accs.append(acc)
 
             while births and step >= births[0]:
                 births.pop(0)

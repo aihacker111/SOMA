@@ -1,4 +1,4 @@
-"""Stage 2 (SOMA v8): Attractor Shaping (FPF + Noise + Replay), Multi-Turn Chat/Think SFT, and Endogenous GNG Mitosis."""
+"""Stage 2 (SOMA v8): Attractor Shaping (FPF + Noise + Replay), Clean Multi-Turn Chat/Memory SFT & GNG Mitosis."""
 
 from __future__ import annotations
 
@@ -53,18 +53,24 @@ def _mitosis_steps(births: int, total_steps: int) -> List[int]:
 def evaluate_chat(
     model: SOMAOrganism, loader: ChatLoader, runtime: RuntimeDevice, batch_size: int
 ) -> Dict[str, float]:
-    """Held-out loss on ordinary windows and on windows whose past is only available through memory."""
+    """Held-out loss on pure real conversations and on cross-window memory splits (with mem_gain & ep_act)."""
     was_training = model.training
     model.eval()
     scores: Dict[str, float] = {}
     for prefix, with_context in (("val_lm", False), ("val_lm_memory", True)):
         rng = random.Random(EVAL_SEED)
         outs = []
+        no_mem_losses = []
         for _ in range(_EVAL_BATCHES):
             batch = loader.next_batch(batch_size, runtime.device, rng, with_context)
             with autocast_context(runtime):
                 outs.append(run_batch(model, batch))
+                if with_context:
+                    no_mem_losses.append(float(model(batch.inputs, target_ids=batch.targets).final_lm_loss))
         scores[prefix] = mean(float(o.final_lm_loss) for o in outs)
+        if with_context and no_mem_losses:
+            scores["mem_gain"] = mean(no_mem_losses) - scores[prefix]
+            scores["ep_act"] = mean(o.slot_write for o in outs)
         if not with_context:
             scores["val_mid_lm"] = mean(float(o.mid_lm_loss) for o in outs if o.mid_lm_loss is not None)
             scores["fp_residual"] = mean(o.fp_residual for o in outs)
@@ -90,8 +96,9 @@ def run_evolution(
     memory_lr_scale: float = 0.85,
     growth_lr_scale: float = 2.0,
     carry_prob: float = 0.30,
-    task_mix: float = 0.15,
-    recall_mix: float = 0.30,
+    task_mix: float = 0.12,
+    recall_mix: float = 0.25,
+    stitch_mix: float = 0.06,
     fpf_prob: float = 0.25,
     fpf_free_loops: int = 2,
     fpf_noise_std: float = 0.05,
@@ -109,16 +116,24 @@ def run_evolution(
     use_compile: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Stage 2: Multi-turn chat/reasoning SFT + Fixed-Point Forcing + NCA Replay + Endogenous GNG Mitosis."""
+    """Stage 2: Clean Multi-Turn Chat/Memory/Reasoning SFT + Fixed-Point Forcing + NCA Replay + GNG Mitosis."""
     rng = random.Random(seed)
     model.to(runtime.device)
     pad_id = tokenizer.PAD_ID
     max_len = model.cfg.max_seq_len
 
-    train = ChatLoader(read_jsonl(Path(data_dir) / SFT_TRAIN), tokenizer, max_len, task_mix, recall_mix)
+    train = ChatLoader(
+        read_jsonl(Path(data_dir) / SFT_TRAIN), tokenizer, max_len,
+        task_mix=task_mix, recall_mix=recall_mix, stitch_mix=stitch_mix,
+    )
     held_out = read_jsonl(Path(data_dir) / SFT_VAL)
-    selection = ChatLoader(held_out[::2], tokenizer, max_len, task_mix, recall_mix)
-    val = ChatLoader(held_out[1::2], tokenizer, max_len, task_mix, recall_mix)
+    # Pure real held-out evaluation (stitch_mix=0, task_mix=0, fixed-order no length-bucket skew)
+    selection = ChatLoader(
+        held_out[::2], tokenizer, max_len, task_mix=0.0, recall_mix=0.15, stitch_mix=0.0, use_length_buckets=False
+    )
+    val = ChatLoader(
+        held_out[1::2], tokenizer, max_len, task_mix=0.0, recall_mix=0.15, stitch_mix=0.0, use_length_buckets=False
+    )
 
     steps_per_epoch = max(1, len(train) // (batch_size * grad_accum))
     steps = resolve_steps(steps, epochs, steps_per_epoch)
@@ -145,12 +160,13 @@ def run_evolution(
         compile_cortex_blocks(model, dynamic=True)
 
     print(
-        f"\n[SOMA v8.1 | Stage 2 Attractor + GNG Mitosis] {runtime.description} | cells {model.num_cells} -> {goal} "
+        f"\n[SOMA v8.1 | Stage 2 Clean Attractor + GNG Mitosis] {runtime.description} | cells {model.num_cells} -> {goal} "
         f"(GNG births@{births}) | params {model.count_parameters():,} -> {model.projected_parameters_at(goal):,}\n"
-        f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} chats | "
-        f"bs={batch_size}x{grad_accum} carry={carry_prob:.0%} fpf={fpf_prob:.0%}(free={fpf_free_loops}) "
-        f"replay=1/{max(1, replay_every)} dsm_eqp=1/{max(1, dsm_eqprop_every)} "
-        f"compile={'ON' if compile_on else 'OFF'} ckpt={'ON' if model.cfg.grad_checkpoint else 'OFF'}",
+        f"  {steps:,} steps = {steps / steps_per_epoch:.2f} epochs of {len(train):,} clean chats | "
+        f"bs={batch_size}x{grad_accum} carry={carry_prob:.0%} stitch={stitch_mix:.0%} task={task_mix:.0%} "
+        f"fpf={fpf_prob:.0%}(free={fpf_free_loops}) dsm_eqp=1/{max(1, dsm_eqprop_every)} "
+        f"compile={'ON' if compile_on else 'OFF'} ckpt={'ON' if model.cfg.grad_checkpoint else 'OFF'}\n"
+        f"  domains={train.domain_weights}",
         flush=True,
     )
     bar = LiveProgressBar("EVOLVE", total=steps)
@@ -212,7 +228,6 @@ def run_evolution(
         scaler.update()
 
         if model.num_cells > 1 and last_out is not None and last_batch is not None and last_out.alive_weights is not None:
-            # Apoptosis activates only AFTER all births (<=45%) + nursery grace period (>55%)
             in_apoptosis_window = (
                 apoptosis_every > 0 and model.num_cells == goal and 0.55 * steps < step <= 0.85 * steps
             )
@@ -259,7 +274,8 @@ def run_evolution(
             )
             recorder.say(
                 f"step {step:5d}/{steps} | K={model.num_cells} | lm={train_lm:.4f} | val={scores['val_lm']:.4f} "
-                f"(mid={scores['val_mid_lm']:.4f}) | mem_val={scores['val_lm_memory']:.4f} | "
+                f"(mid={scores['val_mid_lm']:.4f}) | mem_val={scores['val_lm_memory']:.4f} "
+                f"(gain={scores.get('mem_gain', 0.0):+.4f}, ep={scores.get('ep_act', 0.0):.3f}) | "
                 f"fp={scores['fp_residual']:.4f} | I(X;C)={scores['mi_xc']:.3f} | alive={shares} | err={gng_err}"
             )
             if model.num_cells == goal:

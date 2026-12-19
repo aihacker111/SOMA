@@ -1,7 +1,8 @@
-"""Autoregressive decoding, H-LPT CUDA Graph stepping, multi-prompt batching & 2-axis breadth search."""
+"""Autoregressive decoding, H-LPT CUDA Graph stepping, Auto-Breadth & Auto-Temperature, and multi-prompt batching."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 import weakref
@@ -17,10 +18,8 @@ from .organism import SOMAOrganism, _SOFTPLUS_ONE
 THINK_MODES = ("auto", "on", "off")
 DEFAULT_STOP_IDS = (Tok.EOS_ID, Tok.END_ID)
 
-# Structural tags an assistant reply can never contain. <END>/<EOS> must stay sampleable, or replies never stop.
 _STRUCTURAL_IDS = (Tok.PAD_ID, Tok.BOS_ID, Tok.UNK_ID, Tok.SYS_ID, Tok.USER_ID, Tok.ASST_ID, Tok.CTX_ID, Tok.END_CTX_ID)
 
-# Branch score weights, see `_Branch.score`
 _W_VARENTROPY = 0.10
 _W_RESIDUAL = 1.0
 _W_BREVITY = 1.0
@@ -41,6 +40,9 @@ class Telemetry:
     alive_shares: List[float] = field(default_factory=lambda: [1.0])
     loop_trace: List[LoopTraceStep] = field(default_factory=list)
     gng_edges: Optional[List[Tuple[int, int]]] = None
+    chosen_breadth: int = 1
+    breadth_reason: str = ""
+    temp_mode: str = ""
 
 
 @dataclass
@@ -74,7 +76,6 @@ class _Branch:
         self.steps += 1
 
     def score(self, typical_length: float) -> float:
-        """Calibrated intrinsic verifier score (EqR + InfiLoop + brevity): likely, low-varentropy, converged, finished."""
         n = max(self.steps, 1)
         brevity = max(0.0, typical_length / max(len(self.ids), 1) - 1.0)
         return (
@@ -87,7 +88,6 @@ class _Branch:
 
 
 def _niche_capped_prune(branches: List[_Branch], max_per_niche: int = 1, keep_min: int = 2) -> None:
-    """Niche-Capped Diversity Pruning (Reasoning with Neural Cellular Automata, Sep 2026)."""
     active = [i for i, b in enumerate(branches) if not b.finished and not b.pruned and len(b.ids) >= 6]
     if len(active) <= keep_min:
         return
@@ -113,15 +113,59 @@ def _niche_capped_prune(branches: List[_Branch], max_per_niche: int = 1, keep_mi
 
 class _Uncertainty(NamedTuple):
     log_probs: torch.Tensor
+    entropy: torch.Tensor
     varentropy: torch.Tensor
 
 
 def _uncertainty(logits: torch.Tensor) -> _Uncertainty:
-    """Log-probabilities and varentropy (variance of surprisal) of `(B, V)` logits."""
+    """Log-probabilities, Shannon entropy, and varentropy (variance of surprisal) of `(B, V)` logits."""
     log_p = F.log_softmax(logits, dim=-1)
     p = log_p.exp()
     entropy = -(p * log_p).sum(dim=-1, keepdim=True)
-    return _Uncertainty(log_p, (p * (-log_p - entropy).pow(2)).sum(dim=-1))
+    varentropy = (p * (-log_p - entropy).pow(2)).sum(dim=-1)
+    return _Uncertainty(log_p, entropy.squeeze(-1), varentropy)
+
+
+def _adaptive_temperature(
+    norm_entropy: float,
+    varentropy: float,
+    thinking: bool,
+    after_think: bool,
+    branch_idx: int,
+    n_branches: int,
+) -> float:
+    """Entropix-style + `<THINK>`-aware dynamic per-token temperature in [0.0, 0.85].
+
+    - Branch 0 of multi-branch search stays sharp MAP (`0.0` during/after `<THINK>`, low in chat).
+    - Confident post-`<THINK>` tokens (numbers, recalled names/codes) snap to ~0.10 so answers never flip.
+    - Open-ended casual chat smoothly rises to ~0.55..0.78 for natural human-like variety.
+    """
+    if n_branches > 1 and branch_idx == 0:
+        if thinking or after_think:
+            return 0.0
+        return max(0.0, min(0.35, 1.2 * (norm_entropy - 0.10)))
+
+    if thinking:
+        if n_branches == 1:
+            t = 0.10 + 0.65 * norm_entropy + (0.06 if varentropy >= 1.5 else 0.0)
+            return max(0.10, min(0.35, t))
+        t = 0.35 + 0.10 * (branch_idx - 1) + 0.45 * norm_entropy
+        return max(0.35, min(0.75, t))
+
+    if after_think:
+        if norm_entropy < 0.14 and varentropy < 0.9:
+            return 0.10 if branch_idx == 0 else min(0.30, 0.15 + 0.05 * branch_idx)
+        t = 0.15 + 1.25 * norm_entropy + (0.06 * branch_idx if n_branches > 1 else 0.0)
+        return max(0.15, min(0.60, t))
+
+    # Everyday open-ended chat outside <THINK>
+    if norm_entropy < 0.10 and varentropy < 0.8:
+        base = 0.18
+    else:
+        base = 0.18 + 1.85 * norm_entropy
+    if n_branches > 1 and branch_idx >= 1:
+        base += 0.07 * branch_idx + (0.06 if varentropy >= 2.0 else 0.0)
+    return max(0.15, min(0.82, base))
 
 
 def _penalize_repetition(logits: torch.Tensor, recent: Sequence[int], penalty: float) -> None:
@@ -130,6 +174,23 @@ def _penalize_repetition(logits: torch.Tensor, recent: Sequence[int], penalty: f
     idx = torch.tensor(sorted(set(recent)), device=logits.device)
     chosen = logits[idx]
     logits[idx] = torch.where(chosen > 0, chosen / penalty, chosen * penalty)
+
+
+def _block_repeat_ngrams(logits: torch.Tensor, seq: Sequence[int], n: int = 4) -> None:
+    """Block repeated n-grams in the final reply (`n=4` stops loops like 'reasonable reasonable...' while allowing 10000)."""
+    if n < 2 or len(seq) < n - 1:
+        return
+    prefix = tuple(seq[-(n - 1) :])
+    banned = set()
+    for i in range(len(seq) - n + 1):
+        if tuple(seq[i : i + n - 1]) == prefix:
+            banned.add(seq[i + n - 1])
+    if not banned:
+        return
+    finite_cnt = int((logits > float("-inf")).sum().item())
+    if finite_cnt <= len(banned):
+        return
+    logits[sorted(banned)] = float("-inf")
 
 
 def _sample(logits: torch.Tensor, temperature: float, top_p: float) -> int:
@@ -141,7 +202,13 @@ def _sample(logits: torch.Tensor, temperature: float, top_p: float) -> int:
     return int(order[torch.multinomial(probs, 1)])
 
 
-def _telemetry(model: SOMAOrganism, out: SOMAOutput) -> Telemetry:
+def _telemetry(
+    model: SOMAOrganism,
+    out: SOMAOutput,
+    chosen_breadth: int = 1,
+    breadth_reason: str = "",
+    temp_mode: str = "",
+) -> Telemetry:
     edges: List[Tuple[int, int]] = []
     if model.num_cells > 1:
         k = model.num_cells
@@ -161,18 +228,19 @@ def _telemetry(model: SOMAOrganism, out: SOMAOutput) -> Telemetry:
         alive_shares=[round(v, 3) for v in out.alive_weights[0].float().mean(dim=-1).tolist()],
         loop_trace=out.loop_trace,
         gng_edges=edges if edges else None,
+        chosen_breadth=chosen_breadth,
+        breadth_reason=breadth_reason,
+        temp_mode=temp_mode,
     )
 
 
 _STATIC_RUNNERS: "weakref.WeakKeyDictionary[SOMAOrganism, Dict[Tuple[Any, ...], _CortexStaticStepRunner]]" = (
     weakref.WeakKeyDictionary()
 )
-# Enough slots to cache all 3 sequence buckets (256, 512, 1024) x multiple batch sizes without thrashing re-captures
 _MAX_CACHED_RUNNERS = 6
 
 
 def clear_decode_graphs(model: SOMAOrganism) -> None:
-    """Release cached CUDA Graph single-token decode runners (e.g. right after mitosis)."""
     cache = _STATIC_RUNNERS.get(model)
     if cache is not None:
         cache.clear()
@@ -207,10 +275,7 @@ def _can_use_static_runner(
 
 
 class _CortexStaticStepRunner:
-    """Zero-allocation, fixed-shape single-token SOMA v8 cortex runner with automatic CUDA Graph replay.
-
-    Supports both single-prompt replicated batches and left-padded multi-prompt batches via `in_kv_start`.
-    """
+    """Zero-allocation, fixed-shape single-token SOMA v8 cortex runner with automatic CUDA Graph replay."""
 
     def __init__(
         self,
@@ -484,7 +549,7 @@ def _decode_branches_fast(
     think_budget: int,
     stop_ids: Sequence[int],
 ) -> List[_Branch]:
-    """Zero-sync-per-token vectorized GPU decoder supporting both single-prompt replicas and multi-prompt batches."""
+    """Zero-sync-per-token vectorized GPU decoder (resets repetition penalty right at `</THINK>`)."""
     device = next(model.parameters()).device
     n_branches = len(temperatures)
     stop_set = set(stop_ids)
@@ -647,6 +712,8 @@ def _decode_branches_fast(
             rec_pos += 1
 
             hit_end_think = emit & (tokens == Tok.END_THINK_ID)
+            # Clear repetition window right after </THINK> so copied answers/numbers/names are NEVER penalized!
+            recent = torch.where(hit_end_think.unsqueeze(1), neg1_t, recent)
             hit_think = emit & (tokens == Tok.THINK_ID)
             closed_think = closed_think | hit_end_think
             in_think = (~closed_think) & (in_think | hit_think)
@@ -680,13 +747,14 @@ def _decode_branches_fast(
 def _decode_branches(
     model: SOMAOrganism,
     prompt_ids: Sequence[int],
-    temperatures: Sequence[float],
+    temperatures: Sequence[Optional[float]],
     noise: Union[float, torch.Tensor] = 0.0,
     max_new_tokens: int = 192,
     mem_state: Optional[SOMAState] = None,
     loops: Optional[int] = None,
     top_p: float = 0.90,
-    repetition_penalty: float = 1.08,
+    repetition_penalty: float = 1.12,
+    no_repeat_ngram: int = 4,
     forced_cell: Optional[int] = None,
     think_mode: str = "auto",
     max_think_tokens: Optional[int] = None,
@@ -696,6 +764,8 @@ def _decode_branches(
     fast_rollout: bool = False,
     diversity_prune: bool = False,
     langevin_temp: Optional[Union[float, torch.Tensor]] = None,
+    prefill_out: Optional[SOMAOutput] = None,
+    breadth_reason: str = "",
 ) -> Tuple[List[_Branch], Telemetry]:
     if think_mode not in THINK_MODES:
         raise ValueError(f"think_mode must be one of {THINK_MODES}, got {think_mode!r}.")
@@ -705,16 +775,25 @@ def _decode_branches(
     max_new_tokens = min(max_new_tokens, room)
     think_budget = max_new_tokens // 2 if max_think_tokens is None else max_think_tokens
 
+    has_auto_temp = any(t is None for t in temperatures)
     kv_cached = (
         use_cache
         and "forward" not in model.__dict__
         and model.cfg.core_arch != "all_selective"
         and not model.cfg.use_slots
     )
-    if fast_rollout and kv_cached and on_token is None and not diversity_prune and langevin_temp is None:
+    if (
+        fast_rollout
+        and kv_cached
+        and not has_auto_temp
+        and on_token is None
+        and not diversity_prune
+        and langevin_temp is None
+    ):
+        fixed_temps = [float(t) for t in temperatures if t is not None]
         return (
             _decode_branches_fast(
-                model, [prompt_ids] * len(temperatures), temperatures, noise, max_new_tokens, mem_state, loops,
+                model, [prompt_ids] * len(fixed_temps), fixed_temps, noise, max_new_tokens, mem_state, loops,
                 top_p, repetition_penalty, forced_cell, think_mode, think_budget, stop_ids,
             ),
             Telemetry(),
@@ -731,12 +810,14 @@ def _decode_branches(
     if think_mode == "off":
         forbidden += [Tok.THINK_ID, Tok.END_THINK_ID]
     n_forced = len(branches[0].ids)
+    log_vocab = math.log(max(2, model.cfg.vocab_size))
+    temp_mode_str = "auto" if has_auto_temp else f"{float(temperatures[0] or 0.0):.2f}"
 
     if mem_state is not None:
         mem_state = mem_state.detach().to(device).expand(n_branches)
 
     cache = None
-    telemetry = Telemetry()
+    telemetry = Telemetry(chosen_breadth=n_branches, breadth_reason=breadth_reason, temp_mode=temp_mode_str)
     prune_step = max(8, max_new_tokens // 3)
     was_training = model.training
     model.eval()
@@ -754,12 +835,15 @@ def _decode_branches(
 
             if kv_cached:
                 if step == 0:
-                    inp = torch.tensor([[*prompt_ids, *b.ids] for b in branches], device=device)
-                    out = model(
-                        inp, loops=loops, mem_state=mem_state, forced_cell=forced_cell,
-                        init_noise_std=noise, enable_knockout=False, record_trace=True, use_cache=True,
-                        langevin_temp=langevin_temp,
-                    )
+                    if prefill_out is not None and n_branches == 1 and n_forced == 0 and prefill_out.cache is not None:
+                        out = prefill_out
+                    else:
+                        inp = torch.tensor([[*prompt_ids, *b.ids] for b in branches], device=device)
+                        out = model(
+                            inp, loops=loops, mem_state=mem_state, forced_cell=forced_cell,
+                            init_noise_std=noise, enable_knockout=False, record_trace=True, use_cache=True,
+                            langevin_temp=langevin_temp,
+                        )
                     cache = out.cache
                     all_logits = out.logits[:, -1].float()
                 else:
@@ -787,9 +871,9 @@ def _decode_branches(
                 all_logits = out.logits[torch.arange(n_branches, device=device), last].float()
 
             if step == 0:
-                telemetry = _telemetry(model, out)
+                telemetry = _telemetry(model, out, n_branches, breadth_reason, temp_mode_str)
 
-            log_probs, varentropy = _uncertainty(all_logits)
+            log_probs, entropies, varentropy = _uncertainty(all_logits)
             residuals = out.fp_residual_per_sample.tolist()
             atp_costs = (
                 out.atp_cost_per_sample.tolist() if out.atp_cost_per_sample is not None else [0.0] * n_branches
@@ -798,19 +882,40 @@ def _decode_branches(
             for i, b in enumerate(branches):
                 if b.finished:
                     continue
-                thinking = Tok.THINK_ID in b.ids and Tok.END_THINK_ID not in b.ids
+                after_think = Tok.END_THINK_ID in b.ids
+                thinking = (Tok.THINK_ID in b.ids) and (not after_think)
                 just_closed_think = bool(b.ids) and b.ids[-1] == Tok.END_THINK_ID
+
                 logits = all_logits[i].clone()
                 logits[forbidden] = float("-inf")
                 if step == 0 or thinking or just_closed_think:
                     logits[list(stop_set)] = float("-inf")
                 if not thinking:
                     logits[Tok.END_THINK_ID] = float("-inf")
-                _penalize_repetition(logits, b.ids[-48:], repetition_penalty)
+
+                # Reset repetition penalty window right after </THINK> so copied answers are NEVER penalized!
+                recent_seq = b.ids[b.ids.index(Tok.END_THINK_ID) + 1 :] if after_think else b.ids
+                _penalize_repetition(logits, recent_seq[-48:], repetition_penalty)
+                if no_repeat_ngram >= 2 and not thinking:
+                    _block_repeat_ngrams(logits, recent_seq, no_repeat_ngram)
+
                 if thinking and len(b.ids) - b.ids.index(Tok.THINK_ID) > think_budget:
                     token = Tok.END_THINK_ID
                 else:
-                    token = _sample(logits, temperatures[i], top_p)
+                    t_spec = temperatures[i]
+                    if t_spec is None:
+                        step_temp = _adaptive_temperature(
+                            float(entropies[i]) / log_vocab,
+                            float(varentropy[i]),
+                            thinking=thinking,
+                            after_think=after_think,
+                            branch_idx=i,
+                            n_branches=n_branches,
+                        )
+                    else:
+                        step_temp = float(t_spec)
+                    token = _sample(logits, step_temp, top_p)
+
                 b.record(float(log_probs[i, token]), float(varentropy[i]), residuals[i], atp_costs[i])
                 if token in stop_set:
                     b.finished = True
@@ -821,6 +926,69 @@ def _decode_branches(
     finally:
         model.train(was_training)
     return branches, telemetry
+
+
+@torch.no_grad()
+def _probe_auto_breadth(
+    model: SOMAOrganism,
+    prompt_ids: Sequence[int],
+    mem_state: Optional[SOMAState],
+    loops: Optional[int],
+    forced_cell: Optional[int],
+    think_mode: str,
+    use_cache: bool,
+) -> Tuple[int, str, Optional[SOMAOutput]]:
+    """Run 1 fast prefill probe (~5ms) to choose breadth in {1, 2, 4} from SOMA's own intrinsic signals.
+
+    When `chosen_breadth == 1`, returns the prefill `SOMAOutput` so `_decode_branches` reuses it with 0ms waste!
+    """
+    if think_mode == "on":
+        return 4, "auto:think=on", None
+
+    device = next(model.parameters()).device
+    kv_cached = (
+        use_cache
+        and "forward" not in model.__dict__
+        and model.cfg.core_arch != "all_selective"
+        and not model.cfg.use_slots
+    )
+    was_training = model.training
+    model.eval()
+    try:
+        inp = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+        ms = None if mem_state is None else mem_state.detach().to(device)
+        out = model(
+            inp, loops=loops, mem_state=ms, forced_cell=forced_cell,
+            init_noise_std=0.0, enable_knockout=False, record_trace=True, use_cache=kv_cached,
+            langevin_temp=0.0,
+        )
+    finally:
+        model.train(was_training)
+
+    last_logits = out.logits[:, -1].float()
+    log_p, _, ve = _uncertainty(last_logits)
+    p_think = 0.0 if think_mode == "off" else float(log_p[0, Tok.THINK_ID].exp().item())
+    ve_0 = float(ve[0].item())
+    fp_0 = float(out.fp_residual_per_sample[0].item())
+    sig_0 = float(out.langevin_sigma)
+
+    if p_think >= 0.50:
+        return 4, f"auto:think={p_think:.0%}", None
+    if ve_0 >= 2.8:
+        return 4, f"auto:ve={ve_0:.1f}", None
+    if fp_0 >= 0.08:
+        return 4, f"auto:fp={fp_0:.3f}", None
+    if sig_0 >= 0.015:
+        return 4, f"auto:sig={sig_0:.3f}", None
+
+    if p_think >= 0.20:
+        return 2, f"auto:think={p_think:.0%}", None
+    if ve_0 >= 1.5:
+        return 2, f"auto:ve={ve_0:.1f}", None
+    if fp_0 >= 0.04:
+        return 2, f"auto:fp={fp_0:.3f}", None
+
+    return 1, f"auto:fast(ve={ve_0:.1f})", (out if kv_cached else None)
 
 
 @torch.no_grad()
@@ -840,12 +1008,11 @@ def generate_batch(
     use_cache: bool = True,
     fast_rollout: bool = True,
 ) -> List[Generation]:
-    """Sample `len(temperatures)` independent replies for the same prompt in one batched cached pass."""
     if not temperatures:
         return []
     branches, telemetry = _decode_branches(
-        model, prompt_ids, temperatures, 0.0, max_new_tokens, mem_state, loops, top_p,
-        repetition_penalty, forced_cell, think_mode, max_think_tokens, stop_ids, None,
+        model, prompt_ids, list(temperatures), 0.0, max_new_tokens, mem_state, loops, top_p,
+        repetition_penalty, 0, forced_cell, think_mode, max_think_tokens, stop_ids, None,
         use_cache=use_cache, fast_rollout=fast_rollout,
     )
     typical = float(torch.tensor([len(b.ids) for b in branches], dtype=torch.float32).median())
@@ -947,10 +1114,11 @@ def generate(
     max_new_tokens: int = 192,
     mem_state: Optional[SOMAState] = None,
     loops: Optional[int] = None,
-    breadth: int = 1,
-    temperature: float = 0.65,
+    breadth: Union[int, str] = "auto",
+    temperature: Union[float, str, None] = "auto",
     top_p: float = 0.90,
-    repetition_penalty: float = 1.08,
+    repetition_penalty: float = 1.12,
+    no_repeat_ngram: int = 4,
     forced_cell: Optional[int] = None,
     think_mode: str = "auto",
     max_think_tokens: Optional[int] = None,
@@ -959,22 +1127,45 @@ def generate(
     use_cache: bool = True,
     langevin_temp: Optional[float] = None,
 ) -> Generation:
-    """Generate one reply with H-LPT Shared-KV cache and optional 2-axis Breadth + Stationary Distribution sampling."""
+    """Generate one reply with Auto-Breadth escalation, Auto-Temperature, and 4-gram anti-repetition."""
     device = next(model.parameters()).device
-    breadth = max(1, min(int(breadth), 8))
+
+    prefill_out: Optional[SOMAOutput] = None
+    breadth_reason = ""
+    if isinstance(breadth, str):
+        is_auto_b = breadth.strip().lower() == "auto"
+        n_breadth = 0 if is_auto_b else int(breadth)
+    else:
+        n_breadth = int(breadth)
+        is_auto_b = n_breadth <= 0
+
+    if is_auto_b:
+        n_breadth, breadth_reason, prefill_out = _probe_auto_breadth(
+            model, prompt_ids, mem_state, loops, forced_cell, think_mode, use_cache
+        )
+    else:
+        n_breadth = max(1, min(n_breadth, 8))
+
+    if temperature is None or (isinstance(temperature, str) and temperature.strip().lower() == "auto"):
+        temp_list: List[Optional[float]] = [None] * n_breadth
+    else:
+        t_val = float(temperature)
+        temp_list = [None] * n_breadth if t_val < 0.0 else [t_val] * n_breadth
+
     noise: Union[float, torch.Tensor] = 0.0
     l_temp: Optional[Union[float, torch.Tensor]] = langevin_temp
-    if breadth > 1:
-        noise = torch.full((breadth,), _BREADTH_NOISE, device=device)
+    if n_breadth > 1:
+        noise = torch.full((n_breadth,), _BREADTH_NOISE, device=device)
         noise[0] = 0.0
         if l_temp is None and model.cfg.use_stochastic_loops:
-            l_temp = torch.ones((breadth,), device=device)
+            l_temp = torch.ones((n_breadth,), device=device)
             l_temp[0] = 0.0
+
     branches, telemetry = _decode_branches(
-        model, prompt_ids, [temperature] * breadth, noise, max_new_tokens, mem_state, loops, top_p,
-        repetition_penalty, forced_cell, think_mode, max_think_tokens, stop_ids,
-        on_token if breadth == 1 else None, use_cache=use_cache, diversity_prune=(breadth >= 4),
-        langevin_temp=l_temp,
+        model, prompt_ids, temp_list, noise, max_new_tokens, mem_state, loops, top_p,
+        repetition_penalty, no_repeat_ngram, forced_cell, think_mode, max_think_tokens, stop_ids,
+        on_token if n_breadth == 1 else None, use_cache=use_cache, diversity_prune=(n_breadth >= 4),
+        langevin_temp=l_temp, prefill_out=prefill_out, breadth_reason=breadth_reason,
     )
 
     candidates = [b for b in branches if not b.pruned] or branches
@@ -982,7 +1173,7 @@ def generate(
     scores = [b.score(typical) for b in candidates]
     best = max(range(len(candidates)), key=scores.__getitem__)
     winner = candidates[best]
-    if breadth > 1 and on_token is not None:
+    if n_breadth > 1 and on_token is not None:
         for t in winner.ids:
             on_token(t, telemetry)
     return Generation(
@@ -996,12 +1187,12 @@ def generate(
 
 
 class ResponseScore(NamedTuple):
-    mean_logprob: torch.Tensor                   # (B,)
-    sum_logprob: torch.Tensor                    # (B,)
-    entropy: torch.Tensor                        # scalar
-    token_logprob: torch.Tensor                  # (B, T-1)
-    mask: torch.Tensor                           # (B, T-1), 1 on response tokens
-    alive_weights: Optional[torch.Tensor] = None # (B, K, T-1)
+    mean_logprob: torch.Tensor
+    sum_logprob: torch.Tensor
+    entropy: torch.Tensor
+    token_logprob: torch.Tensor
+    mask: torch.Tensor
+    alive_weights: Optional[torch.Tensor] = None
     diff_loss: Optional[torch.Tensor] = None
     dam_sparsity_loss: Optional[torch.Tensor] = None
     per_token_ce: Optional[torch.Tensor] = None
@@ -1016,7 +1207,6 @@ def score_responses(
     mem_state: Optional[SOMAState] = None,
     compute_entropy: bool = True,
 ) -> ResponseScore:
-    """Log-probabilities of the response part of `prompt + response` sequences (used by SGES, GRPO, and DPO)."""
     inputs, targets = full_ids[:, :-1], full_ids[:, 1:]
     out = model(
         inputs, loops=loops, mem_state=mem_state, init_noise_std=0.0, enable_knockout=False, pad_id=pad_id,

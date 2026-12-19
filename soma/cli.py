@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 import yaml
@@ -39,6 +39,30 @@ def model_config(config: Dict[str, Any], vocab_size: Optional[int] = None) -> SO
     if vocab_size is not None:
         values["vocab_size"] = vocab_size
     return SOMAConfig.from_dict(values)
+
+
+def _parse_breadth(raw: Union[int, str]) -> Union[int, str]:
+    if isinstance(raw, int):
+        return max(1, min(8, raw))
+    text = str(raw).strip().lower()
+    if text == "auto":
+        return "auto"
+    try:
+        return max(1, min(8, int(text)))
+    except ValueError as exc:
+        raise SystemExit(f"Invalid --breadth {raw!r}: expected 'auto' or an integer 1..8.") from exc
+
+
+def _parse_temperature(raw: Union[float, str]) -> Union[float, str]:
+    if isinstance(raw, (int, float)):
+        return max(0.0, min(2.0, float(raw)))
+    text = str(raw).strip().lower()
+    if text == "auto":
+        return "auto"
+    try:
+        return max(0.0, min(2.0, float(text)))
+    except ValueError as exc:
+        raise SystemExit(f"Invalid --temperature {raw!r}: expected 'auto' or a float 0.0..2.0.") from exc
 
 
 # ---------------------------------------------------------------------- commands
@@ -206,8 +230,12 @@ def cmd_chat(args: argparse.Namespace) -> None:
     set_seed(args.seed)
     model, _ = load_checkpoint(Path(args.run_dir), runtime.device)
     settings = ChatSettings(
-        loops=args.loops or model.cfg.default_loops, breadth=args.breadth, temperature=args.temperature,
-        top_p=args.top_p, max_new_tokens=args.max_new_tokens, think_mode=args.think,
+        loops=args.loops or model.cfg.default_loops,
+        breadth=_parse_breadth(args.breadth),
+        temperature=_parse_temperature(args.temperature),
+        top_p=args.top_p,
+        max_new_tokens=args.max_new_tokens,
+        think_mode=args.think,
     )
     run_terminal_chat(model, load_tokenizer(Path(args.run_dir)), settings, args.type_delay)
 
@@ -267,7 +295,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_overrides(p, steps=int, epochs=float, batch_size=int, grad_accum=int, lr=float, growth_lr_scale=float,
                    fpf_prob=float, fpf_free_loops=int, fpf_noise_std=float, diff_weight=float, dsm_eqprop_every=int,
                    target_cells=int, tournament_candidates=int, es_every=int, es_pop=int, apoptosis_every=int,
-                   replay_every=int, carry_prob=float, task_mix=float, recall_mix=float, eval_every=int, save_every=int)
+                   replay_every=int, carry_prob=float, task_mix=float, recall_mix=float, stitch_mix=float,
+                   eval_every=int, save_every=int)
 
     p = command("evolve-rl", cmd_evolve_rl, "stage 3: forward-only SGES RL (or compact H-LPT GRPO) + GNG evolution", config=True, data=True)
     p.add_argument("--init-from", required=True, help="stage 1 or stage 2 run directory")
@@ -306,8 +335,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = command("chat", cmd_chat, "talk to a trained SOMA v8 model", amp=False)
     p.add_argument("--run-dir", required=True)
     p.add_argument("--loops", type=int, default=0)
-    p.add_argument("--breadth", type=int, default=1, help="parallel replies explored (4+ enables Niche-Capped Pruning)")
-    p.add_argument("--temperature", type=float, default=0.65)
+    p.add_argument("--breadth", default="auto", help="auto or 1..8 parallel replies explored (4+ enables Niche-Capped Pruning)")
+    p.add_argument("--temperature", default="auto", help="auto or sampling temperature (e.g. 0.0..1.5)")
     p.add_argument("--top-p", type=float, default=0.90)
     p.add_argument("--max-new-tokens", type=int, default=192)
     p.add_argument("--think", choices=THINK_MODES, default="auto")
