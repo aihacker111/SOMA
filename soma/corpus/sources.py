@@ -687,16 +687,17 @@ def synthetic_chat_sample(
     max_len: int,
     domain: Optional[str] = None,
 ) -> Optional[Tuple[str, Tuple[List[int], List[int]]]]:
-    """Domain-tagged synthetic chat sample across all 4 niches (`dialogue`, `math`, `qa_logic`, `memory`)."""
+    """Domain-tagged synthetic chat sample focused on verifiable math, logic & memory."""
     if domain is None:
         u = rng.random()
-        domain = "dialogue" if u < 0.30 else ("math" if u < 0.72 else ("qa_logic" if u < 0.86 else "memory"))
+        domain = "dialogue" if u < 0.02 else ("math" if u < 0.60 else ("qa_logic" if u < 0.80 else "memory"))
     if domain == "dialogue":
         enc = tokenizer.encode_conversation(generate_casual_think_dialogue(rng), max_len=max_len)
         return ("dialogue", enc) if enc is not None else None
     max_d = 3 if max_len < 256 else 4
     if domain == "math":
-        task = generate_verifiable_task(rng, categories=_MATH_SYN_CATEGORIES, max_depth=max_d)
+        cats = ("elementary",) if rng.random() < 0.30 else _MATH_SYN_CATEGORIES
+        task = generate_verifiable_task(rng, categories=cats, max_depth=max_d)
     elif domain == "qa_logic":
         task = generate_verifiable_task(rng, category="logic", max_depth=max_d)
     elif domain == "memory":

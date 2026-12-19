@@ -127,8 +127,9 @@ evolve:
   memory_lr_scale: 0.85
   growth_lr_scale: 2.0
   carry_prob: 0.30
-  task_mix: 0.15
-  recall_mix: 0.30
+  task_mix: 0.10
+  recall_mix: 0.15
+  stitch_mix: 0.05
   fpf_prob: 0.25
   fpf_free_loops: 2
   fpf_noise_std: 0.05

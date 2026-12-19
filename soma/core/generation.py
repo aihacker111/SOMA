@@ -819,6 +819,7 @@ def _decode_branches(
     cache = None
     telemetry = Telemetry(chosen_breadth=n_branches, breadth_reason=breadth_reason, temp_mode=temp_mode_str)
     prune_step = max(8, max_new_tokens // 3)
+    p_think_0 = 0.0
     was_training = model.training
     model.eval()
     try:
@@ -874,6 +875,8 @@ def _decode_branches(
                 telemetry = _telemetry(model, out, n_branches, breadth_reason, temp_mode_str)
 
             log_probs, entropies, varentropy = _uncertainty(all_logits)
+            if step == 0:
+                p_think_0 = 0.0 if think_mode == "off" else float(log_probs[0, Tok.THINK_ID].exp().item())
             residuals = out.fp_residual_per_sample.tolist()
             atp_costs = (
                 out.atp_cost_per_sample.tolist() if out.atp_cost_per_sample is not None else [0.0] * n_branches
@@ -892,6 +895,8 @@ def _decode_branches(
                     logits[list(stop_set)] = float("-inf")
                 if not thinking:
                     logits[Tok.END_THINK_ID] = float("-inf")
+                if step == 0 and think_mode == "auto" and i > 0 and p_think_0 < 0.15:
+                    logits[Tok.THINK_ID] = float("-inf")
 
                 # Reset repetition penalty window right after </THINK> so copied answers are NEVER penalized!
                 recent_seq = b.ids[b.ids.index(Tok.END_THINK_ID) + 1 :] if after_think else b.ids
@@ -942,6 +947,8 @@ def _probe_auto_breadth(
 
     When `chosen_breadth == 1`, returns the prefill `SOMAOutput` so `_decode_branches` reuses it with 0ms waste!
     """
+    if model.cfg.max_seq_len - len(prompt_ids) < 2:
+        return 1, "", None
     if think_mode == "on":
         return 4, "auto:think=on", None
 
@@ -972,21 +979,21 @@ def _probe_auto_breadth(
     fp_0 = float(out.fp_residual_per_sample[0].item())
     sig_0 = float(out.langevin_sigma)
 
-    if p_think >= 0.50:
+    if p_think >= 0.45:
         return 4, f"auto:think={p_think:.0%}", None
-    if ve_0 >= 2.8:
-        return 4, f"auto:ve={ve_0:.1f}", None
     if fp_0 >= 0.08:
         return 4, f"auto:fp={fp_0:.3f}", None
-    if sig_0 >= 0.015:
+    if sig_0 >= 0.020:
         return 4, f"auto:sig={sig_0:.3f}", None
+    if p_think >= 0.15 and ve_0 >= 2.8:
+        return 4, f"auto:think+ve={ve_0:.1f}", None
 
-    if p_think >= 0.20:
+    if p_think >= 0.15:
         return 2, f"auto:think={p_think:.0%}", None
-    if ve_0 >= 1.5:
-        return 2, f"auto:ve={ve_0:.1f}", None
-    if fp_0 >= 0.04:
+    if fp_0 >= 0.045:
         return 2, f"auto:fp={fp_0:.3f}", None
+    if p_think >= 0.05 and ve_0 >= 3.2:
+        return 2, f"auto:ve={ve_0:.1f}", None
 
     return 1, f"auto:fast(ve={ve_0:.1f})", (out if kv_cached else None)
 

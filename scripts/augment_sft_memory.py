@@ -49,6 +49,43 @@ _CONVOMEM_TARGET_SUBPATHS = (
     "core_benchmark/evidence_questions/abstention_evidence/",
 )
 
+_CONVOMEM_STOPWORDS = frozenset({
+    "what", "when", "where", "which", "who", "whom", "whose", "how", "why",
+    "does", "did", "was", "were", "are", "have", "has", "had", "the", "and",
+    "for", "with", "that", "this", "from", "about", "they", "you", "your",
+    "can", "could", "would", "should", "will", "there", "here", "been",
+})
+
+
+def _convomem_thought(question: str, src_name: str, rng: random.Random) -> str:
+    q_words = [
+        w for w in re.findall(r"[A-Za-z0-9]{3,}", question.lower())
+        if w not in _CONVOMEM_STOPWORDS
+    ]
+    topic = " ".join(q_words[:3]) if q_words else "those details"
+    if src_name == "convomem-change":
+        templates = (
+            f"Let me check how {topic} changed in our earlier turns.",
+            f"Looking at the updates about {topic}, I need the latest value.",
+            f"Tracing earlier mentions of {topic} to see what was updated last.",
+            f"Comparing older and newer messages about {topic} to get the current answer.",
+        )
+    elif src_name == "convomem-abstain":
+        templates = (
+            f"Checking our earlier chat to see if {topic} was ever mentioned.",
+            f"Let me verify whether {topic} actually came up earlier.",
+            f"Scanning past messages for {topic}; if absent, I shouldn't guess.",
+            f"Looking back through our conversation to see if {topic} was shared.",
+        )
+    else:
+        templates = (
+            f"Recalling what came up earlier about {topic}.",
+            f"Let me gather the earlier details regarding {topic}.",
+            f"Checking back through our chat for {topic}.",
+            f"Looking over what was mentioned earlier about {topic}.",
+        )
+    return rng.choice(templates)
+
 
 def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
     if not path.exists():
@@ -249,15 +286,9 @@ def collect_convomem(
             if len(history) < 2:
                 continue
 
-            # Mix natural direct replies (55%) with concise <THINK> recall plans (45%)
-            if rng.random() < 0.45:
-                if src_name == "convomem-change":
-                    thought = "Plan: check the earlier turns in order and use the most recent updated information."
-                elif src_name == "convomem-abstain":
-                    thought = "Plan: check our conversation history carefully to see if this detail was ever shared."
-                else:
-                    thought = "Plan: gather all relevant details the user mentioned earlier before answering."
-                final_reply = f"<THINK>{thought}</THINK>{answer}"
+            # 88% direct natural recall; 12% diverse question-grounded <THINK> (never a single static string!)
+            if rng.random() < 0.12:
+                final_reply = f"<THINK>{_convomem_thought(question, src_name, rng)}</THINK>{answer}"
             else:
                 final_reply = answer
 
@@ -348,7 +379,7 @@ def main() -> None:
     p.add_argument("--data-dir", default="data/soma_v6_3k_v2")
     p.add_argument("--max-seq-len", type=int, default=1024)
     p.add_argument("--max-convomem", type=int, default=8000)
-    p.add_argument("--max-persona", type=int, default=6000)
+    p.add_argument("--max-persona", type=int, default=10000)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
 

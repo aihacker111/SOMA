@@ -356,7 +356,7 @@ def encode_conversation_with_niches(
 
 
 class ChatLoader:
-    """Clean, length-bucketed chat/memory/reasoning loader (zero SODA persona drift, unbiased stitching)."""
+    """Clean, length-bucketed chat/memory/reasoning loader (zero SODA persona drift, balanced dialogue/think)."""
 
     _BUCKETS = (64, 128, 192, 256, 384, 512, 768)
     _LEN_BUCKETS = (192, 384, 640, 1024)
@@ -439,7 +439,7 @@ class ChatLoader:
         self._domain_msgs: Dict[str, EpochSampler[List[Dict[str, str]]]] = {
             d: EpochSampler(items) for d, items in msgs_by_domain.items() if items
         }
-        self.balancer = HomeostaticDomainBalancer({d: len(s) for d, s in self._domain_samplers.items()}, alpha=0.45)
+        self.balancer = HomeostaticDomainBalancer({d: len(s) for d, s in self._domain_samplers.items()}, alpha=0.62)
 
         self._win_buffers: Dict[int, List[Tuple[str, Encoded]]] = {b: [] for b in self._LEN_BUCKETS}
         self._mem_buffers: Dict[int, List[Tuple[str, List[int], Encoded]]] = {b: [] for b in self._LEN_BUCKETS}
@@ -466,7 +466,8 @@ class ChatLoader:
         if domain == "dialogue":
             return generate_casual_think_dialogue(rng)
         if domain == "math":
-            task = generate_verifiable_task(rng, categories=("elementary", "arithmetic", "word_math", "var_track"), max_depth=3)
+            cats = ("elementary",) if rng.random() < 0.35 else ("arithmetic", "word_math", "var_track")
+            task = generate_verifiable_task(rng, categories=cats, max_depth=3)
             return [*task.messages, {"role": "assistant", "content": task.reference_reply}]
         if domain == "qa_logic":
             task = generate_verifiable_task(rng, category="logic", max_depth=3)
@@ -475,7 +476,7 @@ class ChatLoader:
 
     def _real_casual_prefix(self, rng: random.Random) -> List[Dict[str, str]]:
         """Draw 1-2 natural opening exchanges mostly from real dialogues (avoiding 11-template overfitting)."""
-        if "dialogue" in self._domain_msgs and rng.random() < 0.75:
+        if "dialogue" in self._domain_msgs and rng.random() < 0.95:
             for _ in range(4):
                 msgs = self._domain_msgs["dialogue"].draw(rng)
                 if len(msgs) >= 2 and len(msgs[0]["content"]) <= 220 and len(msgs[1]["content"]) <= 280:
@@ -484,24 +485,24 @@ class ChatLoader:
         return generate_casual_warmup(rng, max_turns=2)
 
     def _stitched_sample(self, rng: random.Random) -> Optional[Tuple[str, Encoded]]:
-        """Balanced multi-turn stitching (including memory switches & casual->casual to prevent math shortcuts)."""
+        """Balanced multi-turn stitching (45% casual->casual so greetings never trigger <THINK> shortcuts)."""
         u = rng.random()
-        if u < 0.35:
+        if u < 0.22:
             # Multi-fact + Contrastive sequential memory switch
             msgs, _ = generate_in_window_memory_switch(rng)
             dom = "memory"
-        elif u < 0.60:
-            # Casual -> Casual continuation (prevents "[greeting + turn 2] -> random math" shortcut!)
+        elif u < 0.67:
+            # Casual -> Casual continuation (prevents greeting -> hallucinated math/recall!)
             prefix = self._real_casual_prefix(rng)
             tail = self._draw_domain_turn("dialogue", rng)
             if not tail:
                 return None
             msgs = [*prefix, *tail]
             dom = "dialogue"
-        elif u < 0.80:
+        elif u < 0.85:
             # Casual -> Math or Logic
             prefix = self._real_casual_prefix(rng)
-            target_dom = "math" if rng.random() < 0.55 else "qa_logic"
+            target_dom = "math" if rng.random() < 0.60 else "qa_logic"
             tail = self._draw_domain_turn(target_dom, rng)
             if not tail:
                 return None
