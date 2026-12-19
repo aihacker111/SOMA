@@ -138,7 +138,7 @@ def unwrap_compiled_blocks(model: SOMAOrganism) -> None:
 
 
 def compile_cortex_blocks(model: SOMAOrganism, dynamic: bool = True) -> None:
-    """Compile fixed-module cortical blocks and pure-tensor memory kernels with headroom for K=1..max_cells."""
+    """Compile fixed-module cortical blocks and pure-tensor memory kernels with headroom for bucketed shapes."""
     from ..core.memory import enable_compiled_memory_kernels
 
     unwrap_compiled_blocks(model)
@@ -146,7 +146,9 @@ def compile_cortex_blocks(model: SOMAOrganism, dynamic: bool = True) -> None:
     try:
         import torch._dynamo as dynamo
 
-        dynamo.config.cache_size_limit = max(int(dynamo.config.cache_size_limit), 64)
+        dynamo.config.cache_size_limit = max(int(dynamo.config.cache_size_limit), 128)
+        if hasattr(dynamo.config, "accumulated_cache_size_limit"):
+            dynamo.config.accumulated_cache_size_limit = max(int(dynamo.config.accumulated_cache_size_limit), 512)
     except Exception:
         pass
     enable_compiled_memory_kernels(dynamic=dynamic)

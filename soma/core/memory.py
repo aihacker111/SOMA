@@ -41,10 +41,14 @@ def disable_compiled_memory_kernels() -> None:
 
 
 def enable_compiled_memory_kernels(dynamic: bool = True) -> None:
-    """Compile pure-tensor DeltaNet recurrence & Episodic LSR2 kernels (avoids `state is None` recompile churn)."""
+    """Compile pure-tensor DeltaNet recurrence & Episodic LSR2 kernels.
+
+    `_delta_chunk_recurrence` always uses `dynamic=False` because symbolic `chunk_size` triggers SymPy
+    RecursionError on `(-seq_len) % chunk_size` inside the 2x2 Schur inversion loop.
+    """
     global _COMPILED_DELTA_REC, _COMPILED_LSR2_KERNEL, _COMPILED_MEM_DYNAMIC
     if _COMPILED_DELTA_REC is None or _COMPILED_MEM_DYNAMIC != dynamic:
-        _COMPILED_DELTA_REC = torch.compile(_delta_chunk_recurrence, dynamic=dynamic)
+        _COMPILED_DELTA_REC = torch.compile(_delta_chunk_recurrence, dynamic=False)
         _COMPILED_LSR2_KERNEL = torch.compile(_lsr2_retrieve_kernel, dynamic=dynamic)
         _COMPILED_MEM_DYNAMIC = dynamic
 
@@ -465,7 +469,12 @@ class GatedDeltaFastWeights(nn.Module):
         beta: torch.Tensor,
         state: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        fn = _COMPILED_DELTA_REC if (_COMPILED_DELTA_REC is not None and q.is_cuda) else _delta_chunk_recurrence
+        use_compiled = (
+            _COMPILED_DELTA_REC is not None
+            and q.is_cuda
+            and (not _COMPILED_MEM_DYNAMIC or (q.shape[2] % self.chunk_size) == 0)
+        )
+        fn = _COMPILED_DELTA_REC if use_compiled else _delta_chunk_recurrence
         return fn(q, k, v, log_alpha, beta, state, self.chunk_size, self._tril_mask, self._strict_tril_mask)
 
 
