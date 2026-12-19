@@ -2,14 +2,11 @@
 
 Four non-overlapping biological/mathematical organs in one strictly causal single-stream pipeline:
   1. Sensory Reflex (Prelude):  Thalamus LanguageAdapter + O(d) Conv-DeltaNet + O(1) Engram Conditional Memory
-                                (DeepSeek-AI, Jul 2026) + Temporal Asymmetric Zero-Bleed Sparsemax Episodic DAM.
-  2. Stochastic Cortex:         4-Layer Monarch H-LPT Shared-KV FoX (Loop 0 writes KV; Loops 1..R-1 read Loop 0 KV
-                                -> 75% less KV VRAM) + Kafraj 2026 Distributed Exponential DAM (O(2^N_h) capacity
-                                + Local Symmetric Centered EqProp) + Langevin Stationary Distribution pi(z|x) +
-                                Denoising Score Matching + InfiLoop Online Attention Residuals + FPRM Scaling.
-  3. Conscious Workspace (RIM): Tight 4-slot persistent Shared Global Workspace (Goyal et al., ICLR 2022) +
-                                Strict-Dormancy Top-k_A RIM specialist cells (null-slot abstention, exact 0.0 on
-                                dormant cells) + Fritzke (1994) GNG error-driven mitosis & edge-aging apoptosis.
+                                + Low-VRAM Temporal Asymmetric Zero-Bleed Sparsemax Episodic DAM.
+  2. Stochastic Cortex:         4-Layer Monarch H-LPT Shared-KV FoX + Kafraj 2026 Distributed Exponential DAM
+                                + Langevin Stationary Distribution pi(z|x) + DSM + Local EqProp + InfiLoop + FPRM.
+  3. Conscious Workspace (RIM): Tight 4-slot persistent Shared Global Workspace + Strict-Dormancy Top-k_A RIM
+                                specialists + Fritzke (1994) GNG error-driven mitosis & edge-aging apoptosis.
   4. Motor Readout (Coda):      Untied MotorBlock + weight-tied LM head with Mid+Final Deep Supervision / 1-Step
                                 Equilibrium, Post-Cortex Latent Episodic Commit, and GNCA/FPRM escalation halting.
 """
@@ -56,9 +53,8 @@ from .memory import (
 from .primitives import RMSNorm, build_fox_block_mask, build_rope_cache, document_causal_mask, document_starts, unit_rms
 from .workspace import SharedGlobalWorkspace, make_orthogonal_keys, update_gng_topology
 
-# Epigenetic genes per RIM cell: [dam_temp_shift, ep_gain, ws_write_gain]
 NUM_GENES = 3
-_SOFTPLUS_ONE = 0.5413  # softplus(0.5413) == 1.0, so a zero gene means "unit gain"
+_SOFTPLUS_ONE = 0.5413
 
 
 class Percept(NamedTuple):
@@ -85,11 +81,9 @@ class Percept(NamedTuple):
 
 @dataclass
 class _InfiLoopState:
-    """Exact O(1)-memory online log-sum-exp state for InfiLoop Attention Residuals (Li et al., Oct 2026)."""
-
-    m: torch.Tensor  # (B, T, 1) float32 running max log-weight
-    n: torch.Tensor  # (B, T, D) float32 running weighted numerator
-    d: torch.Tensor  # (B, T, 1) float32 running weighted denominator
+    m: torch.Tensor
+    n: torch.Tensor
+    d: torch.Tensor
 
     def detach(self) -> "_InfiLoopState":
         return _InfiLoopState(self.m.detach(), self.n.detach(), self.d.detach())
@@ -105,7 +99,6 @@ class SOMAOrganism(nn.Module):
         self.head_dim = d // c.n_heads
         self.kv_dim = c.n_kv_heads * self.head_dim
 
-        # Organ 1: Thalamus Adapter + Dual-Tier Sensory Memory + O(1) Engram Static Conditional Memory
         self.adapter = adapter or LanguageAdapter(c.vocab_size, d, thalamus_dim=c.thalamus_dim)
         self.memory = PlasticWorkingMemory(
             d, c.mem_heads, c.mem_slots, c.mem_slot_dim, c.mem_chunk_size,
@@ -121,13 +114,10 @@ class SOMAOrganism(nn.Module):
             if c.use_engram
             else None
         )
-
-        # Organ 4: Untied Coda Motor Readout
         self.motor = MotorBlock(
             d, c.motor_mlp, n_columns=c.n_columns, tract_rank=c.tract_rank, use_column_mix=c.use_column_mix
         )
 
-        # Organ 2: Recurrent Cortex (H-LPT Shared-KV FoX + Distributed Exponential DAM + InfiLoop + FPRM)
         mid = c.core_layers // 2
 
         def _layer_mixer(idx: int) -> str:
@@ -209,7 +199,6 @@ class SOMAOrganism(nn.Module):
         else:
             self.exit_head = None
 
-        # Organ 3: Tight Shared Global Workspace + Strict-Dormancy RIM Specialist Cells + GNG Buffers
         self.workspace: Optional[SharedGlobalWorkspace] = (
             SharedGlobalWorkspace(d, ws_dim=c.ws_dim, n_slots=c.ws_slots, rim_top_k=c.rim_top_k)
             if c.use_workspace
@@ -226,8 +215,6 @@ class SOMAOrganism(nn.Module):
                 f"param_cap={c.param_cap:,}. Check vocab_size ({c.vocab_size}), core_mlp ({c.core_mlp}), "
                 f"or engram_table_size ({c.engram_table_size})."
             )
-
-    # ------------------------------------------------------------------ population & GNG state
 
     def _init_population(self, k: int) -> None:
         c, d = self.cfg, self.d_model
@@ -259,7 +246,6 @@ class SOMAOrganism(nn.Module):
         input_ids: torch.Tensor,
         pad_id: int = 0,
     ) -> None:
-        """Update GNG local errors and CHL topological edges from a training batch (zero GPU->CPU sync)."""
         if alive_weights is None:
             return
         tok_valid = (input_ids != pad_id).float()
@@ -295,8 +281,6 @@ class SOMAOrganism(nn.Module):
         w = alive_weights.float()
         denom = (w * valid.unsqueeze(1)).sum().clamp(min=1.0)
         return (w * valid.unsqueeze(1)).sum(dim=(0, 2)) / denom
-
-    # ------------------------------------------------------------------ parameter accounting
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -339,8 +323,6 @@ class SOMAOrganism(nn.Module):
             "projected_capped_params": self.projected_capped_parameters_at(self.cfg.max_cells),
         }
 
-    # ------------------------------------------------------------------ InfiLoop online attention residual
-
     def _infiloop_init(self, z0: torch.Tensor) -> Optional[_InfiLoopState]:
         if self.infiloop_q is None:
             return None
@@ -368,8 +350,6 @@ class SOMAOrganism(nn.Module):
         h_out = (n_new / d_new).to(z_cand.dtype)
         alpha_t = (g_new / d_new).detach().mean()
         return h_out, _InfiLoopState(m=m_new, n=n_new, d=d_new), alpha_t
-
-    # ------------------------------------------------------------------ perception & memory
 
     def _get_rope(
         self, seq_len: int, device: torch.device, dtype: torch.dtype, offset: int = 0
@@ -439,7 +419,6 @@ class SOMAOrganism(nn.Module):
         )
 
     def _langevin_sigma(self, z: torch.Tensor) -> Optional[torch.Tensor]:
-        """Learned per-token Langevin diffusion scale `sigma_theta(z)` in `(0, langevin_max_sigma)`."""
         if self.sigma_down is None or self.sigma_up is None or not self.cfg.use_stochastic_loops:
             return None
         h = F.silu(self.sigma_down(z))
@@ -463,14 +442,17 @@ class SOMAOrganism(nn.Module):
         tok_valid: Optional[torch.Tensor] = None,
         doc_starts: Optional[torch.Tensor] = None,
     ) -> SOMAState:
-        """Write post-cortex settled latents `z_latent: (B, T, D)` directly into Temporal Sparsemax Episodic DAM."""
         base = prev_state or SOMAState()
         if self.memory.episodic is None:
             return base
-        ep_k, ep_v, ep_val, ep_pos, ep_step = self.memory.episodic.write_episodes(
+        ep = self.memory.episodic
+        ep_k, ep_v, ep_val, ep_pos, ep_step = ep.write_episodes(
             z_latent, base.ep_keys, base.ep_vals, base.ep_valid, base.ep_pos, base.ep_step, tok_valid, doc_starts
         )
-        return SOMAState(base.fast_weights, base.slots, ep_k, ep_v, ep_val, ep_pos, ep_step)
+        n_chunks = (z_latent.shape[1] + ep.chunk_size - 1) // ep.chunk_size
+        prev_cnt = 0 if base.ep_keys is None else (base.ep_max_valid or ep.capacity)
+        next_max = min(ep.capacity, prev_cnt + n_chunks)
+        return SOMAState(base.fast_weights, base.slots, ep_k, ep_v, ep_val, ep_pos, ep_step, next_max)
 
     def encode_memory(
         self,
@@ -480,7 +462,6 @@ class SOMAOrganism(nn.Module):
         pad_id: int = 0,
         bos_id: int = 1,
     ) -> SOMAState:
-        """Absorb tokens into O(d) Conv-DeltaNet + Temporal Asymmetric Latent Episodic DAM."""
         if self.cfg.ep_write_source == "post_cortex" and self.memory.episodic is not None:
             enc_loops = self.cfg.ep_encode_loops if self.cfg.ep_encode_loops > 0 else self.cfg.default_loops
             out = self.forward(
@@ -493,8 +474,6 @@ class SOMAOrganism(nn.Module):
         tok_valid = (input_ids != pad_id).float()
         x = self.adapter.encode(input_ids)
         return self.memory(x, mem_state, tok_valid, doc_starts).state
-
-    # ------------------------------------------------------------------ recurrent cortex forward
 
     def _init_latent(
         self,
@@ -527,7 +506,6 @@ class SOMAOrganism(nn.Module):
     def _route_epigenetic_gains(
         self, alive: torch.Tensor, gains: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Map per-token RIM routing weights `(B, K, T)` and `gains: (K, 3)` -> `(dam_temp_scale, ep_gain)`."""
         if self.num_cells == 1:
             return gains[0, 0].view(1, 1, 1, 1), gains[0, 1].view(1, 1, 1, 1)
         w = alive.float()
@@ -592,7 +570,7 @@ class SOMAOrganism(nn.Module):
         dtype = stream.dtype
         bsz, seq_len, _ = stream.shape
 
-        x_stem = stream.unsqueeze(1)  # (B, 1, T, D)
+        x_stem = stream.unsqueeze(1)
         anc_gain = torch.sigmoid(self.anchor_gate).to(dtype)
         anchors_stem = anc_gain * self.inject_norm(x_stem)
         gains = F.softplus(self.epigenetic_genes + _SOFTPLUS_ONE).to(dtype)
@@ -681,7 +659,6 @@ class SOMAOrganism(nn.Module):
                     firing_sum = l_firing if firing_sum is None else (firing_sum + l_firing)
                     firing_cnt += 1
 
-            # Zero-bleed Temporal Asymmetric Sparsemax Episodic readout reusing loop-invariant `ep_read_cache`
             if self.memory.episodic is not None and self.ep_loop_gate is not None and percept.ep_key_bank is not None:
                 ep_delta, _ = self.memory.episodic.read_lsr2(
                     h, percept.ep_key_bank, percept.ep_val_bank, percept.ep_read_mask,
@@ -694,7 +671,6 @@ class SOMAOrganism(nn.Module):
             mean_firing = None if firing_sum is None else (firing_sum / float(firing_cnt))
             return z_cand, next_ws, alive_s, null_s, mean_firing, next_caches, out_kvs
 
-        # Optional Fixed-Point Forcing (FRM / Diffusion Curriculum)
         if training and fpf_free_loops > 0 and not caching:
             with torch.no_grad():
                 fpf_kvs: Optional[List[Optional[SharedKV]]] = None
@@ -742,8 +718,9 @@ class SOMAOrganism(nn.Module):
             and (isinstance(eff_l_temp, torch.Tensor) or float(eff_l_temp) > 0.0)
         )
 
+        # Smart adaptive checkpointing: skips short/medium batches for speed, checkpoints heavy long-loop passes
         if stream.is_cuda:
-            needs_ckpt = bsz * seq_len >= 8192
+            needs_ckpt = (bsz * seq_len * max(1, total_loops - grad_start)) >= 36864
         else:
             needs_ckpt = stream.shape[1] >= 512
         use_ckpt = (not caching) and torch.is_grad_enabled() and c.grad_checkpoint and needs_ckpt
@@ -959,17 +936,17 @@ class SOMAOrganism(nn.Module):
         )
         fp_per_sample = (residual.detach()[:, 0] * tok_valid).sum(dim=-1) / n_tok
 
-        # Post-Cortex Latent Episodic Write: skip wasted write_episodes() on main training forward where mem_state is discarded
         need_mem_write = (caching or skip_decode or (not training)) if update_mem_state is None else bool(update_mem_state)
         next_post_ep: Optional[EpisodicCache] = None
         if need_mem_write and c.ep_write_source == "post_cortex" and self.memory.episodic is not None:
+            ep = self.memory.episodic
             init_ep_k = None if mem_state is None else mem_state.ep_keys
             init_ep_v = None if mem_state is None else mem_state.ep_vals
             init_ep_val = None if mem_state is None else mem_state.ep_valid
             init_ep_pos = None if mem_state is None else mem_state.ep_pos
             init_ep_step = None if mem_state is None else mem_state.ep_step
             if caching:
-                next_post_ep = self.memory.episodic.write_episodes_cached(
+                next_post_ep = ep.write_episodes_cached(
                     z_final,
                     cache=None if cache is None else cache.post_ep,
                     init_keys=init_ep_k, init_vals=init_ep_v, init_valid=init_ep_val,
@@ -978,16 +955,21 @@ class SOMAOrganism(nn.Module):
                 out_mem_state = SOMAState(
                     percept.memory.state.fast_weights, percept.memory.state.slots,
                     next_post_ep.ep_keys, next_post_ep.ep_vals, next_post_ep.ep_valid,
-                    next_post_ep.ep_pos, next_post_ep.ep_step,
+                    next_post_ep.ep_pos, next_post_ep.ep_step, None,
                 )
             else:
-                ep_k, ep_v, ep_val, ep_pos, ep_step = self.memory.episodic.write_episodes(
+                ep_k, ep_v, ep_val, ep_pos, ep_step = ep.write_episodes(
                     z_final, init_ep_k, init_ep_v, init_ep_val, init_ep_pos, init_ep_step,
                     tok_valid=tok_valid, doc_starts=percept.doc_starts,
                 )
+                n_chunks = (z_final.shape[1] + ep.chunk_size - 1) // ep.chunk_size
+                prev_cnt = 0 if (mem_state is None or mem_state.ep_keys is None) else (
+                    mem_state.ep_max_valid or ep.capacity
+                )
+                next_max = min(ep.capacity, prev_cnt + n_chunks)
                 out_mem_state = SOMAState(
                     percept.memory.state.fast_weights, percept.memory.state.slots,
-                    ep_k, ep_v, ep_val, ep_pos, ep_step,
+                    ep_k, ep_v, ep_val, ep_pos, ep_step, next_max,
                 )
         else:
             out_mem_state = percept.memory.state
@@ -1009,7 +991,6 @@ class SOMAOrganism(nn.Module):
             else tok_valid.new_zeros(())
         )
 
-        # Denoising Score Matching (cadenceable via `run_dsm`)
         if (
             run_dsm and training and torch.is_grad_enabled() and not caching and not skip_decode
             and not self._deterministic_mode and c.dsm_weight > 0.0 and c.dsm_noise_std > 0.0
@@ -1041,7 +1022,6 @@ class SOMAOrganism(nn.Module):
         else:
             dsm_l = tok_valid.new_zeros(())
 
-        # Zero-sync Local Symmetric Centered EqProp (+beta / -beta) on Distributed Exponential DAM (cadenceable via `run_eqprop`)
         eqprop_l = tok_valid.new_zeros(())
         if (
             run_eqprop and training and torch.is_grad_enabled() and not caching and not skip_decode
@@ -1176,7 +1156,6 @@ class SOMAOrganism(nn.Module):
             w = self.cfg.ouro_weight
             out.lm_loss = (1.0 - w) * out.final_lm_loss + w * expected.sum() / n_targets
         elif use_deep_sup and mid_readout is not None:
-            # Fast Mid + Final Deep Supervision: cuts LM-head FLOPs by ~60-70% vs decoding all 4..6 loops
             ce_mid = checkpoint(depth_loss, mid_readout, use_reentrant=False) if use_ckpt else depth_loss(mid_readout)
             dw = min(0.5, max(0.0, float(self.cfg.deep_sup_weight)))
             out.lm_loss = (1.0 - dw) * out.final_lm_loss + dw * (ce_mid.sum() / n_targets)

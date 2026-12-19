@@ -1,4 +1,4 @@
-"""Shared tensor primitives: RMSNorm, Sparsemax, CorticalColumnLinear, RoPE, masks, causal conv3, GQA, and FoX."""
+"""Shared tensor primitives: RMSNorm, Low-VRAM Sparsemax, CorticalColumnLinear, RoPE, masks, causal conv3, GQA & FoX."""
 
 from __future__ import annotations
 
@@ -28,13 +28,16 @@ def unit_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 class _MaskedSparsemaxFn(torch.autograd.Function):
     """Exact masked Sparsemax with Martins & Astudillo (ICML 2016) analytic Jacobian.
 
-    Saves ONLY the sparse output tensor `probs` for backward (eliminating ~8-10 full-size sort/cumsum/mask
-    activation buffers -> ~10x less VRAM and ~3x faster backward with bit-exact gradients).
+    Saves ONLY the 1-byte boolean support mask `supp = (probs > 0)` for backward (4x less VRAM than saving
+    float32 `probs`!) and uses in-place scratch ops inside `no_grad` to eliminate peak OOM allocations.
     """
 
     @staticmethod
-    def forward(ctx, logits: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
-        orig_dtype = logits.dtype
+    def forward(
+        ctx, logits: torch.Tensor, mask: Optional[torch.Tensor], out_dtype: Optional[torch.dtype] = None
+    ) -> torch.Tensor:
+        ctx.in_dtype = logits.dtype
+        target_dtype = logits.dtype if out_dtype is None else out_dtype
         with torch.no_grad():
             z = logits.float()
             if mask is not None:
@@ -46,68 +49,61 @@ class _MaskedSparsemaxFn(torch.autograd.Function):
                 any_valid = None
                 z_masked = z
 
-            z_max = z_masked.max(dim=-1, keepdim=True).values.clamp(min=-1e8)
-            z_shift = z_masked - z_max
+            z_max = z_masked.max(dim=-1, keepdim=True).values.clamp_(min=-1e8)
+            z_shift = z_masked.sub(z_max)
             if valid is not None:
-                z_shift = z_shift.masked_fill(~valid, -1e9)
+                z_shift.masked_fill_(~valid, -1e9)
 
             z_sorted, _ = torch.sort(z_shift, dim=-1, descending=True)
             k_range = torch.arange(1, z.shape[-1] + 1, device=z.device, dtype=torch.float32)
-            z_safe = z_sorted.clamp(min=-1e8)
-            cumsum = z_safe.cumsum(dim=-1)
+            cumsum = z_sorted.clamp(min=-1e8).cumsum(dim=-1)
             support = (1.0 + k_range * z_sorted) > cumsum
             if valid is not None:
                 n_valid = valid.sum(dim=-1, keepdim=True)
-                support = support & (k_range.to(torch.long) <= n_valid)
+                support.logical_and_(k_range.to(torch.long) <= n_valid)
 
-            k_z = support.sum(dim=-1, keepdim=True).clamp(min=1)
+            k_z = support.sum(dim=-1, keepdim=True).clamp_(min=1)
             tau_sum = cumsum.gather(-1, k_z - 1)
             tau = (tau_sum - 1.0) / k_z.float()
-            probs = F.relu(z_shift - tau)
+
+            # In-place computation avoids allocating extra full-size float32 scratch buffers
+            z_shift.sub_(tau).relu_()
             if valid is not None:
-                probs = probs.masked_fill(~valid, 0.0)
-                probs = torch.where(any_valid, probs, torch.zeros_like(probs))
-            out = probs.to(orig_dtype)
-        ctx.save_for_backward(out)
+                z_shift.masked_fill_(~valid, 0.0)
+                z_shift.mul_(any_valid)
+            supp = z_shift > 0
+            out = z_shift.to(target_dtype)
+        ctx.save_for_backward(supp)
         return out
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        (probs,) = ctx.saved_tensors
-        supp = probs > 0
+        (supp,) = ctx.saved_tensors
         g = grad_output.float()
         s_f = supp.float()
-        v_hat = (g * s_f).sum(dim=-1, keepdim=True) / s_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        grad_z = torch.where(supp, g - v_hat, torch.zeros_like(g)).to(grad_output.dtype)
-        return grad_z, None
+        v_hat = (g * s_f).sum(dim=-1, keepdim=True) / s_f.sum(dim=-1, keepdim=True).clamp_(min=1.0)
+        grad_z = g.sub(v_hat).mul_(s_f).to(ctx.in_dtype)
+        return grad_z, None, None
 
 
 def masked_sparsemax(
-    logits: torch.Tensor, mask: Optional[torch.Tensor] = None, dim: int = -1
+    logits: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+    dim: int = -1,
+    out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    """Exact differentiable Sparsemax (Martins & Astudillo 2016; Hu et al. 2023 Sparse Modern Hopfield).
-
-    Projects `logits` onto the probability simplex over entries where `mask` is True, assigning exact 0.0
-    outside the active support (zero bleed across unrelated memories or dormant specialist modules).
-    Rows with zero valid entries return all zeros cleanly without NaNs.
-    """
+    """Exact differentiable Sparsemax (Martins & Astudillo 2016; Hu et al. 2023 Sparse Modern Hopfield)."""
     if dim != -1 and dim != logits.ndim - 1:
         logits = logits.transpose(dim, -1)
         if mask is not None:
             mask = mask.transpose(dim, -1)
-        out = _MaskedSparsemaxFn.apply(logits, mask)
+        out = _MaskedSparsemaxFn.apply(logits, mask, out_dtype)
         return out.transpose(dim, -1)
-    return _MaskedSparsemaxFn.apply(logits, mask)
+    return _MaskedSparsemaxFn.apply(logits, mask, out_dtype)
 
 
 def column_shuffle(x: torch.Tensor, n_columns: int) -> torch.Tensor:
-    """Zero-parameter 50/50 cortico-cortical association-fiber permutation (diagonal-dominant Monarch mixing).
-
-    Within each cortical column, preserves the first half of neurons locally (strong diagonal dominance for
-    stable fixed-point extrapolation across 8..24 unseen reasoning loops) and routes the second half evenly
-    across all `n_columns` (all-to-all full-rank Monarch cross-column coupling across timescales & DAM heads).
-    When `(col_dim // 2) % n_columns == 0`, this is an exact symmetric involution (`P = P^T`, `P^2 = I`).
-    """
+    """Zero-parameter 50/50 cortico-cortical association-fiber permutation (diagonal-dominant Monarch mixing)."""
     if n_columns <= 1:
         return x
     dim = x.shape[-1]
@@ -128,15 +124,7 @@ def column_shuffle(x: torch.Tensor, n_columns: int) -> torch.Tensor:
 
 
 class CorticalColumnLinear(nn.Module):
-    """Anatomical cortical wiring: G local intracortical columns + association-fiber Monarch mix + white-matter tract.
-
-    y = BlockDiag_G(P(x); col_w) + (x @ tract_down^T) @ tract_up^T
-
-    - When `n_columns <= 1`, degrades cleanly to a standard dense `nn.Linear(in_features, out_features, bias=False)`.
-    - When `n_columns > 1` (e.g. G=8 columns x 64 neurons = 512d), `mix_input=True` applies the 0-param
-      association-fiber permutation `P` before the local blocks so paired projections (`o_proj`, `w_out`, `w_gate`)
-      achieve 100% full-rank cross-column integration across all timescales and memory heads without a low-rank choke.
-    """
+    """Anatomical cortical wiring: G local intracortical columns + association-fiber Monarch mix + white-matter tract."""
 
     def __init__(
         self,
@@ -191,8 +179,8 @@ class CorticalColumnLinear(nn.Module):
             return self.linear(x)
         x_local = column_shuffle(x, self.n_columns) if self.mix_input else x
         lead = x_local.shape[:-1]
-        xc = x_local.reshape(-1, self.n_columns, self.col_in).transpose(0, 1)  # (G, N, col_in)
-        w = self.col_w.to(x.dtype).transpose(1, 2)                            # (G, col_in, col_out)
+        xc = x_local.reshape(-1, self.n_columns, self.col_in).transpose(0, 1)
+        w = self.col_w.to(x.dtype).transpose(1, 2)
         out = torch.bmm(xc, w).transpose(0, 1).reshape(*lead, self.out_features)
         if self.tract_down is not None and self.tract_up is not None:
             out = out + F.linear(F.linear(x, self.tract_down.to(x.dtype)), self.tract_up.to(x.dtype))
@@ -218,12 +206,10 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 
 def document_starts(input_ids: torch.Tensor, bos_id: int = 1) -> torch.Tensor:
-    """Boolean `(B, T)` mask of `<BOS>` positions in packed text, without CPU-GPU sync."""
     return input_ids == bos_id
 
 
 def document_causal_mask(doc_starts: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-    """Causal mask `(B, 1, T, T)` blocking attention across packed documents, without CPU-GPU sync."""
     if doc_starts is None:
         return None
     doc_ids = doc_starts.to(torch.int32).cumsum(dim=1)
@@ -241,11 +227,6 @@ def causal_conv3(
     tok_valid: Optional[torch.Tensor] = None,
     need_state: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Strictly causal 3-tap depthwise filter on `(B, T, D)` supporting `<BOS>` resets and O(1) streaming cache.
-
-    `conv_state` holds the previous 2 tokens `(B, 2, D)` (oldest at index 0, most recent at index 1).
-    Returns `(filtered, next_conv_state)` where `next_conv_state` is computed only when `need_state=True`.
-    """
     bsz, seq_len, dim = x.shape
     prev = x.new_zeros((bsz, 2, dim)) if conv_state is None else conv_state.to(x.dtype)
 
@@ -263,7 +244,7 @@ def causal_conv3(
             next_state = cand_next
         return out, next_state
 
-    full = torch.cat([prev, x], dim=1)  # (B, T + 2, D)
+    full = torch.cat([prev, x], dim=1)
     back1 = full[:, 1 : seq_len + 1]
     back2 = full[:, 0:seq_len]
     if doc_starts is not None:
@@ -289,12 +270,10 @@ def causal_conv3(
 
 
 def split_heads(x: torch.Tensor, n_heads: int) -> torch.Tensor:
-    """`(N, T, H * D)` -> `(N, H, T, D)`."""
     return x.reshape(x.shape[0], x.shape[1], n_heads, -1).transpose(1, 2)
 
 
 def merge_heads(x: torch.Tensor) -> torch.Tensor:
-    """`(N, H, T, D)` -> `(N, T, H * D)`."""
     return x.transpose(1, 2).flatten(2)
 
 
@@ -313,7 +292,6 @@ def causal_attention(
     attn_mask: Optional[torch.Tensor] = None,
     is_causal: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Scaled dot-product attention; repeats grouped key/value heads to match the query heads."""
     k, v = _repeat_kv(k, v, q.shape[1])
     causal = (attn_mask is None) if is_causal is None else is_causal
     return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=causal)
@@ -360,8 +338,6 @@ def _sdpa_fox(
             attn_mask = attn_mask.repeat_interleave(n_batch // attn_mask.shape[0], dim=0)
         bias = bias.masked_fill(~attn_mask, float("-inf"))
     elif t_q > 1:
-        # Pure functional causal mask (no mutable global cache -> 100% safe under torch.compile + checkpoint recompute,
-        # and TorchInductor fuses `k_pos > q_pos` directly into the pointwise bias kernel with zero bool HBM tensor).
         offset = t_k - t_q
         q_pos = torch.arange(offset, t_k, device=q.device).unsqueeze(1)
         k_pos = torch.arange(t_k, device=q.device).unsqueeze(0)
@@ -391,7 +367,7 @@ def _get_compiled_flex_fox(grad_enabled: Optional[bool] = None) -> Any:
 
             dynamo.config.cache_size_limit = max(int(dynamo.config.cache_size_limit), 128)
             if hasattr(dynamo.config, "accumulated_cache_size_limit"):
-                dynamo.config.accumulated_cache_size_limit = max(int(dynamo.config.accumulated_cache_size_limit), 256)
+                dynamo.config.accumulated_cache_size_limit = max(int(dynamo.config.accumulated_cache_size_limit), 512)
         except Exception:
             pass
     if want_grad:
@@ -404,7 +380,7 @@ def _get_compiled_flex_fox(grad_enabled: Optional[bool] = None) -> Any:
 
 
 def fox_flex_available(device: torch.device, dtype: torch.dtype) -> bool:
-    """One-shot runtime verification of fused Triton FlexAttention for FoX (forward + backward + checkpoint + doc mask)."""
+    """One-shot runtime verification of fused Triton FlexAttention for FoX."""
     if device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
         return False
     key = (device, dtype)
@@ -431,7 +407,6 @@ def fox_flex_available(device: torch.device, dtype: torch.dtype) -> bool:
 
             bm = create_block_mask(doc_causal, B=2, H=None, Q_LEN=128, KV_LEN=128, device=device)
             fn = _get_compiled_flex_fox()
-            # Separate g_q and g_k buffers satisfy PyTorch FlexAttention's single-read-per-grad-buffer backward rule
             out_flex = _ckpt(lambda q_, k_, v_, g_: fn(q_, k_, v_, g_, g_.clone(), bm), q, k, v, g, use_reentrant=False)
             out_flex.float().pow(2).mean().backward()
             g_grad_flex = g.grad.detach().clone()
@@ -467,7 +442,6 @@ def build_fox_block_mask(
     device: torch.device,
     dtype: torch.dtype,
 ) -> Any:
-    """Build (or fetch cached) FlexAttention BlockMask once per forward pass; returns None when SDPA fallback is used."""
     if seq_len < 128 or (seq_len % 128) != 0 or not fox_flex_available(device, dtype):
         return None
     from torch.nn.attention.flex_attention import create_block_mask
@@ -493,23 +467,7 @@ def build_fox_block_mask(
 
 
 def _in_fx_or_compile_trace() -> bool:
-    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
-        return True
-    try:
-        from torch.fx._symbolic_trace import is_fx_tracing
-
-        if is_fx_tracing():
-            return True
-    except Exception:
-        pass
-    try:
-        from torch.fx.experimental.proxy_tensor import get_proxy_mode
-
-        if get_proxy_mode() is not None:
-            return True
-    except Exception:
-        pass
-    return False
+    return bool(hasattr(torch, "compiler") and torch.compiler.is_compiling())
 
 
 def forgetting_causal_attention(
@@ -521,13 +479,6 @@ def forgetting_causal_attention(
     attn_mask: Optional[torch.Tensor] = None,
     block_mask: Any = None,
 ) -> torch.Tensor:
-    """Forgetting Attention (FoX, Lin et al., ICLR 2025, arXiv:2503.02130).
-
-    Non-parametric O(e^d) LSE Associative Memory with data-dependent per-head forget gates:
-        logit_{h,i,j} = <q_{h,i}, k_{h,j}> / sqrt(d_h) + (g_{h,i} - g_{h,j})    for j <= i
-    where `g_{h,t} = sum_{s <= t} log(sigmoid(f_{h,s})) <= 0`. Uses fused Triton FlexAttention on CUDA when
-    available (zero O(T^2) bias allocation in HBM) and falls back transparently to exact SDPA otherwise.
-    """
     n_batch, _, t_q, _ = q.shape
     t_k = k.shape[2]
     g_key = g_q if g_k is None else g_k
@@ -542,7 +493,6 @@ def forgetting_causal_attention(
         and block_mask.shape[0] in (1, n_batch)
     ):
         g_q_f = g_q.float().contiguous()
-        # Separate g_k buffer satisfies FlexAttention's single-read-per-grad-buffer backward requirement
         g_k_f = g_q_f.clone() if (g_k is None or g_k is g_q) else g_key.float().contiguous()
         if _in_fx_or_compile_trace():
             return _flex_fox_eager(q, k, v, g_q_f, g_k_f, block_mask)
@@ -559,7 +509,6 @@ def selective_causal_attention(
     doc_starts: Optional[torch.Tensor] = None,
     tok_valid: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Selective Attention (Leviathan et al., ICLR 2025, arXiv:2410.02703) with +0 extra parameters (ablation)."""
     n_batch, n_heads, seq_len, head_dim = q.shape
     scale = 1.0 / math.sqrt(head_dim)
     l0 = (q[:, :1].float() @ k[:, :1].float().transpose(-1, -2)) * scale
