@@ -53,28 +53,36 @@ def _mitosis_steps(births: int, total_steps: int) -> List[int]:
 def evaluate_chat(
     model: SOMAOrganism, loader: ChatLoader, runtime: RuntimeDevice, batch_size: int
 ) -> Dict[str, float]:
-    """Held-out loss on pure real conversations and on cross-window memory splits (with mem_gain & ep_act)."""
+    """Held-out loss on pure real conversations and on cross-window memory splits (low-VRAM streaming eval)."""
     was_training = model.training
     model.eval()
     scores: Dict[str, float] = {}
     for prefix, with_context in (("val_lm", False), ("val_lm_memory", True)):
         rng = random.Random(EVAL_SEED)
-        outs = []
-        no_mem_losses = []
+        lm_vals, mid_vals, fp_vals, mi_vals, no_mem_vals, ep_vals = [], [], [], [], [], []
         for _ in range(_EVAL_BATCHES):
             batch = loader.next_batch(batch_size, runtime.device, rng, with_context)
             with autocast_context(runtime):
-                outs.append(run_batch(model, batch))
+                out = run_batch(model, batch)
+                lm_vals.append(float(out.final_lm_loss))
                 if with_context:
-                    no_mem_losses.append(float(model(batch.inputs, target_ids=batch.targets).final_lm_loss))
-        scores[prefix] = mean(float(o.final_lm_loss) for o in outs)
-        if with_context and no_mem_losses:
-            scores["mem_gain"] = mean(no_mem_losses) - scores[prefix]
-            scores["ep_act"] = mean(o.slot_write for o in outs)
+                    ep_vals.append(out.slot_write)
+                    del out
+                    no_mem_vals.append(float(model(batch.inputs, target_ids=batch.targets).final_lm_loss))
+                else:
+                    if out.mid_lm_loss is not None:
+                        mid_vals.append(float(out.mid_lm_loss))
+                    fp_vals.append(out.fp_residual)
+                    mi_vals.append(out.mi_xc)
+                    del out
+        scores[prefix] = mean(lm_vals)
+        if with_context and no_mem_vals:
+            scores["mem_gain"] = mean(no_mem_vals) - scores[prefix]
+            scores["ep_act"] = mean(ep_vals)
         if not with_context:
-            scores["val_mid_lm"] = mean(float(o.mid_lm_loss) for o in outs if o.mid_lm_loss is not None)
-            scores["fp_residual"] = mean(o.fp_residual for o in outs)
-            scores["mi_xc"] = mean(o.mi_xc for o in outs)
+            scores["val_mid_lm"] = mean(mid_vals) if mid_vals else scores[prefix]
+            scores["fp_residual"] = mean(fp_vals)
+            scores["mi_xc"] = mean(mi_vals)
     model.train(was_training)
     return scores
 
@@ -96,9 +104,9 @@ def run_evolution(
     memory_lr_scale: float = 0.85,
     growth_lr_scale: float = 2.0,
     carry_prob: float = 0.30,
-    task_mix: float = 0.12,
-    recall_mix: float = 0.25,
-    stitch_mix: float = 0.06,
+    task_mix: float = 0.10,
+    recall_mix: float = 0.15,
+    stitch_mix: float = 0.05,
     fpf_prob: float = 0.25,
     fpf_free_loops: int = 2,
     fpf_noise_std: float = 0.05,

@@ -57,36 +57,6 @@ _CONVOMEM_STOPWORDS = frozenset({
 })
 
 
-def _convomem_thought(question: str, src_name: str, rng: random.Random) -> str:
-    q_words = [
-        w for w in re.findall(r"[A-Za-z0-9]{3,}", question.lower())
-        if w not in _CONVOMEM_STOPWORDS
-    ]
-    topic = " ".join(q_words[:3]) if q_words else "those details"
-    if src_name == "convomem-change":
-        templates = (
-            f"Let me check how {topic} changed in our earlier turns.",
-            f"Looking at the updates about {topic}, I need the latest value.",
-            f"Tracing earlier mentions of {topic} to see what was updated last.",
-            f"Comparing older and newer messages about {topic} to get the current answer.",
-        )
-    elif src_name == "convomem-abstain":
-        templates = (
-            f"Checking our earlier chat to see if {topic} was ever mentioned.",
-            f"Let me verify whether {topic} actually came up earlier.",
-            f"Scanning past messages for {topic}; if absent, I shouldn't guess.",
-            f"Looking back through our conversation to see if {topic} was shared.",
-        )
-    else:
-        templates = (
-            f"Recalling what came up earlier about {topic}.",
-            f"Let me gather the earlier details regarding {topic}.",
-            f"Checking back through our chat for {topic}.",
-            f"Looking over what was mentioned earlier about {topic}.",
-        )
-    return rng.choice(templates)
-
-
 def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
     if not path.exists():
         return []
@@ -202,7 +172,6 @@ def _trim_convomem_history(
     else:
         ev_indices = [idx for idx, (_, _, flag) in enumerate(all_pairs) if flag]
         keep = set(ev_indices)
-        # Add neighbor context pairs around evidence turns (and a couple filler turns if abstention has 0 evidences)
         if not keep:
             keep.update(range(min(max_pairs, len(all_pairs))))
         else:
@@ -217,6 +186,37 @@ def _trim_convomem_history(
         if len(u_msg["content"]) <= 500 and len(a_msg["content"]) <= 550:
             msgs.extend([u_msg, a_msg])
     return msgs
+
+
+def _convomem_thought(question: str, src_name: str, rng: random.Random) -> str:
+    """Build a unique question-grounded short thought so ConvoMem never overfits static templates."""
+    q_words = [
+        w for w in re.findall(r"[A-Za-z0-9]{3,}", question.lower())
+        if w not in _CONVOMEM_STOPWORDS
+    ]
+    topic = " ".join(q_words[:3]) if q_words else "those details"
+    if src_name == "convomem-change":
+        templates = (
+            f"Let me check how {topic} changed in our earlier turns.",
+            f"Looking at the updates about {topic}, I need the latest value.",
+            f"Tracing earlier mentions of {topic} to see what was updated last.",
+            f"Comparing older and newer messages about {topic} to get the current answer.",
+        )
+    elif src_name == "convomem-abstain":
+        templates = (
+            f"Checking our earlier chat to see if {topic} was ever mentioned.",
+            f"Let me verify whether {topic} actually came up earlier.",
+            f"Scanning past messages for {topic}; if absent, I shouldn't guess.",
+            f"Looking back through our conversation to see if {topic} was shared.",
+        )
+    else:
+        templates = (
+            f"Recalling what came up earlier about {topic}.",
+            f"Let me gather the earlier details regarding {topic}.",
+            f"Checking back through our chat for {topic}.",
+            f"Looking over what was mentioned earlier about {topic}.",
+        )
+    return rng.choice(templates)
 
 
 def collect_convomem(
@@ -286,7 +286,7 @@ def collect_convomem(
             if len(history) < 2:
                 continue
 
-            # 88% direct natural recall; 12% diverse question-grounded <THINK> (never a single static string!)
+            # 88% direct natural recall; 12% diverse question-grounded <THINK> (never a static template!)
             if rng.random() < 0.12:
                 final_reply = f"<THINK>{_convomem_thought(question, src_name, rng)}</THINK>{answer}"
             else:
@@ -294,7 +294,6 @@ def collect_convomem(
 
             msgs = [*history, {"role": "user", "content": question}, {"role": "assistant", "content": final_reply}]
             if not _fits_soma(tokenizer, msgs, max_seq_len):
-                # Retry with tighter history if slightly over 1024 tokens
                 history = _trim_convomem_history(convs, _evidence_texts(item), max_pairs=4)
                 msgs = [*history, {"role": "user", "content": question}, {"role": "assistant", "content": final_reply}]
                 if len(history) < 2 or not _fits_soma(tokenizer, msgs, max_seq_len):
@@ -333,7 +332,6 @@ def collect_synthetic_persona_chat(
         if len(kept) >= max_items:
             break
         raw_conv = str(row.get("Best Generated Conversation") or "")
-        # Reject any template bracket placeholders like `[user 1's name]` or `[username]`
         if not raw_conv or _BRACKET_PLACEHOLDER_RE.search(raw_conv):
             continue
         turns: List[Dict[str, str]] = []

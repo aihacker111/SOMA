@@ -115,7 +115,7 @@ pretrain:
   eval_every: 500
   save_every: 2000
 
-# Stage 2: Attractor Shaping (FPF + Noise + NCA Replay), Multi-Turn Chat/Think SFT, and Endogenous GNG Mitosis (K=1->K=4)
+# Stage 2: Attractor Shaping (FPF + Noise + NCA Replay), Clean Multi-Turn Chat/Memory SFT & GNG Mitosis (K=1->K=4)
 evolve:
   epochs: 2.0
   batch_size: 16
@@ -164,7 +164,7 @@ evolve_rl:
   rollout_tokens: 192
   eval_every: 50
   save_every: 100
-  # Optional compact H-LPT GRPO settings (activate with `--rl-method grpo`)
+  # Optional compact H-LPT GRPO settings (activate with `--rl-method grpo --steps 1200`)
   grpo_group: 6
   lr: 1.2e-4
   grpo_micro_batch: 4

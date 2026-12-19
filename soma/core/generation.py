@@ -22,7 +22,7 @@ _STRUCTURAL_IDS = (Tok.PAD_ID, Tok.BOS_ID, Tok.UNK_ID, Tok.SYS_ID, Tok.USER_ID, 
 
 _W_VARENTROPY = 0.10
 _W_RESIDUAL = 1.0
-_W_BREVITY = 1.0
+_W_BREVITY = 0.15
 _W_UNFINISHED = 0.5
 _BREADTH_NOISE = 0.12
 
@@ -138,7 +138,7 @@ def _adaptive_temperature(
 
     - Branch 0 of multi-branch search stays sharp MAP (`0.0` during/after `<THINK>`, low in chat).
     - Confident post-`<THINK>` tokens (numbers, recalled names/codes) snap to ~0.10 so answers never flip.
-    - Open-ended casual chat smoothly rises to ~0.55..0.78 for natural human-like variety.
+    - Open-ended casual chat smoothly rises to ~0.55..0.82 for natural human-like variety.
     """
     if n_branches > 1 and branch_idx == 0:
         if thinking or after_think:
@@ -177,7 +177,7 @@ def _penalize_repetition(logits: torch.Tensor, recent: Sequence[int], penalty: f
 
 
 def _block_repeat_ngrams(logits: torch.Tensor, seq: Sequence[int], n: int = 4) -> None:
-    """Block repeated n-grams in the final reply (`n=4` stops loops like 'reasonable reasonable...' while allowing 10000)."""
+    """Block repeated n-grams in the final reply (`n=4` stops word loops while allowing 10000 under single-digit BPE)."""
     if n < 2 or len(seq) < n - 1:
         return
     prefix = tuple(seq[-(n - 1) :])
@@ -678,6 +678,11 @@ def _decode_branches_fast(
             else:
                 logits = logits.masked_fill(block_stop.unsqueeze(1) & stop_mask_v.unsqueeze(0), float("-inf"))
             logits[:, Tok.END_THINK_ID] = torch.where(in_think, logits[:, Tok.END_THINK_ID], float("-inf"))
+            if step > 0:
+                logits[:, Tok.THINK_ID] = float("-inf")
+            else:
+                block_think = in_think | closed_think
+                logits[:, Tok.THINK_ID] = torch.where(block_think, float("-inf"), logits[:, Tok.THINK_ID])
 
             if repetition_penalty > 1.0 and rec_pos > 0:
                 valid_r = recent >= 0
@@ -895,7 +900,9 @@ def _decode_branches(
                     logits[list(stop_set)] = float("-inf")
                 if not thinking:
                     logits[Tok.END_THINK_ID] = float("-inf")
-                if step == 0 and think_mode == "auto" and i > 0 and p_think_0 < 0.15:
+                if step > 0 or thinking or after_think:
+                    logits[Tok.THINK_ID] = float("-inf")
+                elif think_mode == "auto" and i > 0 and p_think_0 < 0.15:
                     logits[Tok.THINK_ID] = float("-inf")
 
                 # Reset repetition penalty window right after </THINK> so copied answers are NEVER penalized!
@@ -947,8 +954,6 @@ def _probe_auto_breadth(
 
     When `chosen_breadth == 1`, returns the prefill `SOMAOutput` so `_decode_branches` reuses it with 0ms waste!
     """
-    if model.cfg.max_seq_len - len(prompt_ids) < 2:
-        return 1, "", None
     if think_mode == "on":
         return 4, "auto:think=on", None
 

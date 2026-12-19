@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import random
+import re
+import zlib
 from pathlib import Path
 from typing import Any, Dict, Generic, List, NamedTuple, Optional, Sequence, Tuple, TypeVar
 
@@ -28,6 +30,12 @@ T = TypeVar("T")
 Encoded = Tuple[List[int], List[int]]  # (inputs, targets)
 _SODA_THINK_MARKER = "<THINK>Plan: understand the social context."
 _TOOL_CALL_MARKERS = ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", '"arguments":')
+_CASUAL_THINK_SOURCES = frozenset({
+    "smoltalk2-everyday-think",
+    "smoltalk2-system-think",
+    "dolphin-r1-flash",
+})
+_THINK_BLOCK_RE = re.compile(r"<THINK>(.*?)</THINK>", flags=re.DOTALL)
 
 
 class Batch(NamedTuple):
@@ -322,6 +330,34 @@ def _clean_soda_messages(messages: Sequence[Dict[str, str]], source: str) -> Lis
     return cleaned
 
 
+def _trim_casual_think(
+    messages: Sequence[Dict[str, str]],
+    source: str,
+    max_think_chars: int = 240,
+    keep_pct: int = 25,
+) -> List[Dict[str, str]]:
+    """Strip verbose 32B <THINK> monologues on casual chat sources while preserving their natural replies."""
+    if source not in _CASUAL_THINK_SOURCES:
+        return list(messages)
+    out: List[Dict[str, str]] = []
+    for m in messages:
+        role = str(m.get("role", ""))
+        content = str(m.get("content", ""))
+        if role == "assistant" and "<THINK>" in content:
+            match = _THINK_BLOCK_RE.search(content)
+            reply = SingleDigitBPETokenizer.strip_think_tags(content)
+            if match and reply:
+                thought = match.group(1).strip()
+                keep_short = (
+                    len(thought) <= max_think_chars
+                    and (zlib.crc32(content.encode("utf-8")) % 100) < keep_pct
+                )
+                if not keep_short:
+                    content = reply
+        out.append({"role": role, "content": content})
+    return out
+
+
 def encode_conversation_with_niches(
     tokenizer: SingleDigitBPETokenizer,
     messages: Sequence[Dict[str, str]],
@@ -356,7 +392,7 @@ def encode_conversation_with_niches(
 
 
 class ChatLoader:
-    """Clean, length-bucketed chat/memory/reasoning loader (zero SODA persona drift, balanced dialogue/think)."""
+    """Clean, length-bucketed chat/memory/reasoning loader (zero SODA persona drift, concise <THINK>, clean stitching)."""
 
     _BUCKETS = (64, 128, 192, 256, 384, 512, 768)
     _LEN_BUCKETS = (192, 384, 640, 1024)
@@ -391,7 +427,7 @@ class ChatLoader:
             raw_msgs = r["messages"]
             if any(any(tok in str(m.get("content", "")) for tok in _TOOL_CALL_MARKERS) for m in raw_msgs):
                 continue
-            msgs = _clean_soda_messages(raw_msgs, src)
+            msgs = _trim_casual_think(_clean_soda_messages(raw_msgs, src), src)
             dom = map_source_to_domain(src)
             is_soda = src in ("soda-social", "soda")
             is_mem_qa = src.startswith("convomem")
@@ -488,7 +524,7 @@ class ChatLoader:
         """Balanced multi-turn stitching (45% casual->casual so greetings never trigger <THINK> shortcuts)."""
         u = rng.random()
         if u < 0.22:
-            # Multi-fact + Contrastive sequential memory switch
+            # Multi-fact + Contrastive sequential memory switch + abstention + number-bleed inoculation
             msgs, _ = generate_in_window_memory_switch(rng)
             dom = "memory"
         elif u < 0.67:
@@ -550,7 +586,6 @@ class ChatLoader:
         if not cuts:
             return None
         if is_mem_qa and (len(messages) - 2) in cuts and rng.random() < 0.80:
-            # Put ALL evidence turns into cross-window memory, keep final multi-fact recall QA in active window!
             ordered_cuts = [len(messages) - 2] + [c for c in cuts if c != len(messages) - 2]
         else:
             rng.shuffle(cuts)
@@ -564,7 +599,9 @@ class ChatLoader:
 
     def _recall_sample(self, rng: random.Random) -> Tuple[List[int], Encoded]:
         while True:
-            dialogue = generate_recall_dialogue(rng, n_facts=rng.randint(2, 4), n_filler=rng.randint(0, 3))
+            dialogue = generate_recall_dialogue(
+                rng, n_facts=rng.randint(2, 4), n_filler=rng.randint(0, 3), abstain_prob=0.15
+            )
             past = self.tokenizer.encode_history(dialogue.past)
             window = self.tokenizer.encode_conversation(
                 [dialogue.question, {"role": "assistant", "content": dialogue.reply}], max_len=self.max_seq_len

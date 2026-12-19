@@ -332,7 +332,7 @@ def generate_verifiable_task(
     return _GENERATORS[category or rng.choice(categories)](rng, rng.randint(min_depth, max_depth))
 
 
-# ---------------------------------------------------------------------- Multi-Fact & Contrastive Memory Recall
+# ---------------------------------------------------------------------- Multi-Fact, Contrastive & Abstention Memory Recall
 
 _FACTS: Dict[str, Tuple[List[str], List[str], List[str], List[str]]] = {
     "name": (
@@ -388,6 +388,33 @@ _FACT_A_CLAUSE: Dict[str, str] = {
     "city": "you live in {}",
     "number": "your lucky number is {}",
 }
+_FACT_ABSTAIN_REPLIES: Dict[str, Tuple[str, ...]] = {
+    "name": (
+        "You haven't told me your name yet!",
+        "I don't think you mentioned your name yet—what should I call you?",
+        "You haven't shared your name with me so far.",
+    ),
+    "pet": (
+        "You haven't told me if you have a pet yet!",
+        "I don't recall you mentioning any pet so far.",
+        "You haven't shared anything about a pet yet.",
+    ),
+    "color": (
+        "You haven't told me your favorite color yet!",
+        "I don't think you mentioned your favorite color so far.",
+        "You haven't shared your favorite color with me yet.",
+    ),
+    "city": (
+        "You haven't told me where you live yet!",
+        "I don't think you mentioned which city you live in so far.",
+        "You haven't shared your city with me yet.",
+    ),
+    "number": (
+        "You haven't told me your lucky number yet!",
+        "I don't think you mentioned a lucky number so far.",
+        "You haven't shared a number for me to remember yet.",
+    ),
+}
 _ACKS = ("Got it!", "Nice, I will remember that.", "Okay, I'll keep that in mind.", "Noted!")
 
 _FILLER = [
@@ -438,20 +465,25 @@ class RecallDialogue:
     answers: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not self.answers:
+        if not self.answers and self.answer:
             self.answers = (self.answer,)
 
 
 def generate_recall_dialogue(
-    rng: random.Random, n_facts: int = 3, n_filler: int = 2, multi_fact_prob: float = 0.40
+    rng: random.Random,
+    n_facts: int = 3,
+    n_filler: int = 2,
+    multi_fact_prob: float = 0.40,
+    abstain_prob: float = 0.0,
 ) -> RecallDialogue:
-    """Conversation that states facts (individually or combined), moves on, and asks for 1 or 2 of them."""
-    kinds = rng.sample(list(_FACTS), k=min(max(1, n_facts), len(_FACTS)))
+    """Conversation that states facts, moves on, and asks for 1-2 of them (or an unmentioned fact when abstain_prob>0)."""
+    all_kinds = list(_FACTS)
+    max_n = len(all_kinds) - 1 if abstain_prob > 0.0 else len(all_kinds)
+    kinds = rng.sample(all_kinds, k=min(max(1, n_facts), max_n))
     values = {kind: rng.choice(_FACTS[kind][3]) for kind in kinds}
 
     turns: List[Tuple[str, str]] = []
     idx = 0
-    # ~45% chance to bundle the first two facts into one sentence ("My name is Minh and I have a cat.")
     if len(kinds) >= 2 and rng.random() < 0.45:
         k1, k2 = kinds[0], kinds[1]
         turns.append((_combine_statement(k1, values[k1], k2, values[k2]), rng.choice(_ACKS)))
@@ -467,6 +499,19 @@ def generate_recall_dialogue(
         for turn in (first, *rest)
         for role, text in zip(("user", "assistant"), turn)
     ]
+
+    missing = [k for k in all_kinds if k not in kinds]
+    if abstain_prob > 0.0 and missing and rng.random() < abstain_prob:
+        miss_k = rng.choice(missing)
+        q_text = _maybe_casual_q(rng.choice(_FACTS[miss_k][1]), rng)
+        r_text = rng.choice(_FACT_ABSTAIN_REPLIES[miss_k])
+        return RecallDialogue(
+            past=past,
+            question={"role": "user", "content": q_text},
+            answer="",
+            reply=r_text,
+            answers=(),
+        )
 
     if len(kinds) >= 2 and rng.random() < multi_fact_prob:
         k1, k2 = rng.sample(kinds, k=2)
@@ -573,7 +618,7 @@ def generate_casual_think_dialogue(rng: random.Random) -> List[Dict[str, str]]:
         "mood": _CASUAL_MOODS,
     }
     user_msg, reply = rng.choice(pools[kind])
-    use_think = rng.random() < 0.35
+    use_think = rng.random() < 0.20
     if kind == "greet" and rng.random() < 0.45:
         u2, r2 = rng.choice(_CASUAL_CHECKINS)
         a2 = f"<THINK>{rng.choice(_CASUAL_THOUGHTS['checkin'])}</THINK>{r2}" if use_think else r2
@@ -606,12 +651,19 @@ def generate_casual_warmup(rng: random.Random, max_turns: int = 2) -> List[Dict[
 
 
 def generate_in_window_memory_switch(rng: random.Random) -> Tuple[List[Dict[str, str]], List[int]]:
-    """Multi-turn in-window memory training:
-      - 40% Contrastive Sequential Recall (ask Fact #1 -> ask Fact #2 right after, curing recency-copying!)
-      - 35% Multi-Fact Combined Recall (state 2 facts together -> distraction -> ask BOTH!)
-      - 25% Single-Fact Recall (state 2 facts -> distraction -> ask 1 fact!)
+    """Multi-turn in-window memory training + number-bleed inoculation + abstention:
+      - 35% Contrastive Sequential Recall (ask Fact #1 -> switch cleanly to Fact #2)
+      - 30% Multi-Fact Combined Recall (ask BOTH facts together)
+      - 20% Single-Fact Recall
+      - 15% In-Window Abstention (ask an unmentioned fact -> admit not told yet!)
     """
-    kinds = rng.sample(list(_FACTS), k=2)
+    all_kinds = list(_FACTS)
+    if rng.random() < 0.35:
+        other = rng.choice([k for k in all_kinds if k != "number"])
+        kinds = ["number", other]
+        rng.shuffle(kinds)
+    else:
+        kinds = rng.sample(all_kinds, k=2)
     k1, k2 = kinds[0], kinds[1]
     v1, v2 = rng.choice(_FACTS[k1][3]), rng.choice(_FACTS[k2][3])
 
@@ -630,9 +682,10 @@ def generate_in_window_memory_switch(rng: random.Random) -> Tuple[List[Dict[str,
         ]
         niches = [0, 0, 0, 0]
 
-    # Interleave distraction turn (math or casual chat)
-    if rng.random() < 0.55:
-        task = generate_verifiable_task(rng, categories=("elementary", "arithmetic", "var_track"), max_depth=2)
+    # Interleave distraction turn (elementary math after numbers cures cross-turn number bleeding!)
+    if rng.random() < 0.65:
+        cats = ("elementary",) if rng.random() < 0.55 else ("arithmetic", "var_track")
+        task = generate_verifiable_task(rng, categories=cats, max_depth=2)
         ans_clean = re.sub(r"<THINK>.*?</THINK>", "", task.reference_reply, flags=re.DOTALL).strip()
         msgs += [*task.messages, {"role": "assistant", "content": ans_clean or task.answer}]
         niches += [1] * (len(task.messages) + 1)
@@ -642,44 +695,46 @@ def generate_in_window_memory_switch(rng: random.Random) -> Tuple[List[Dict[str,
         niches += [0, 0]
 
     mode = rng.random()
-    if mode < 0.40:
-        # Contrastive Sequential Recall: answer Fact #1 first, then switch cleanly to Fact #2!
+    if mode < 0.35:
         q1 = _maybe_casual_q(rng.choice(_FACTS[k1][1]), rng)
         r1 = rng.choice(_FACTS[k1][2]).format(v1)
         q2 = _maybe_casual_q(rng.choice(_FACTS[k2][1]), rng)
         r2 = rng.choice(_FACTS[k2][2]).format(v2)
         think2 = (
-            f"<THINK>Plan: earlier I answered {k1} ({v1}), and now they are asking for {k2}. "
-            f"From earlier in this chat, {k2} is {v2}.</THINK>{r2}"
+            f"<THINK>Earlier I answered {k1} ({v1}); now the question asks for {k2}, which is {v2}.</THINK>{r2}"
         )
         msgs += [
             {"role": "user", "content": q1},
             {"role": "assistant", "content": r1},
             {"role": "user", "content": q2},
-            {"role": "assistant", "content": think2 if rng.random() < 0.65 else r2},
+            {"role": "assistant", "content": think2 if rng.random() < 0.35 else r2},
         ]
         niches += [3, 3, 3, 3]
-    elif mode < 0.75:
-        # Multi-Fact Combined Recall: answer BOTH facts cleanly
+    elif mode < 0.65:
         q_both = _combine_question(k1, k2, rng)
         r_both = _combine_reply(k1, v1, k2, v2, rng)
-        think_both = (
-            f"<THINK>Plan: recall both details the user shared earlier: {k1} is {v1} and {k2} is {v2}.</THINK>{r_both}"
-        )
+        think_both = f"<THINK>Checking both shared details: {k1} is {v1} and {k2} is {v2}.</THINK>{r_both}"
         msgs += [
             {"role": "user", "content": q_both},
-            {"role": "assistant", "content": think_both if rng.random() < 0.65 else r_both},
+            {"role": "assistant", "content": think_both if rng.random() < 0.35 else r_both},
         ]
         niches += [3, 3]
-    else:
-        # Single-Fact Recall extracted from a 2-fact context
+    elif mode < 0.85:
         pick_k, pick_v = (k1, v1) if rng.random() < 0.5 else (k2, v2)
         q_one = _maybe_casual_q(rng.choice(_FACTS[pick_k][1]), rng)
         r_one = rng.choice(_FACTS[pick_k][2]).format(pick_v)
-        think_one = f"<THINK>Plan: look back at what the user shared for {pick_k}: {pick_v}.</THINK>{r_one}"
         msgs += [
             {"role": "user", "content": q_one},
-            {"role": "assistant", "content": think_one if rng.random() < 0.60 else r_one},
+            {"role": "assistant", "content": r_one},
+        ]
+        niches += [3, 3]
+    else:
+        miss_k = rng.choice([k for k in all_kinds if k not in (k1, k2)])
+        q_miss = _maybe_casual_q(rng.choice(_FACTS[miss_k][1]), rng)
+        r_miss = rng.choice(_FACT_ABSTAIN_REPLIES[miss_k])
+        msgs += [
+            {"role": "user", "content": q_miss},
+            {"role": "assistant", "content": r_miss},
         ]
         niches += [3, 3]
     return msgs, niches

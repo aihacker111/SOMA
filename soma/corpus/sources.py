@@ -272,7 +272,6 @@ def chat_messages(row: Row) -> Optional[Messages]:
         return None
     if _has_tool_markup(messages):
         return None
-    # Reject ultra-long single messages that crowd out 1024-token windows
     if any(len(m["content"]) > 1600 for m in messages):
         return None
     return messages
@@ -295,7 +294,6 @@ def smoltalk_think_messages(row: Row) -> Optional[Messages]:
     if not pairs:
         return None
 
-    # Keep up to 3 recent exchanges whose final turn has a conversational `<think>` trace (tokenizer checks <=1024)
     for end in range(min(len(pairs), 4), 0, -1):
         sub = pairs[max(0, end - 3) : end]
         final_reply = normalize_think_tag(sub[-1][1], max_think_chars=1850, max_reply_chars=1200)
@@ -323,12 +321,7 @@ def smoltalk_think_messages(row: Row) -> Optional[Messages]:
 
 
 def dolphin_think_messages(row: Row) -> Optional[Messages]:
-    """Extract concise conversational thinking traces from Dolphin-R1 (`reasoning-flash`).
-
-    Live schema uses `columns=['answer', 'messages', 'model', 'reasoning']` where `messages` holds the prompt
-    turns (ending with `user`) and the assistant output is split across `reasoning` + `answer`. Also supports
-    inline `<think>` / `<|begin_of_thought|>` traces inside a final `assistant` turn.
-    """
+    """Extract concise conversational thinking traces from Dolphin-R1 (`reasoning-flash`)."""
     raw = [
         {"role": str(m.get("role", "")).lower(), "content": clean_text(m.get("content"))}
         for m in row.get("messages") or []
@@ -366,7 +359,6 @@ def dolphin_think_messages(row: Row) -> Optional[Messages]:
                 return None
             final_reply = norm
 
-    # Keep at most the last 3 exchanges so multi-turn prompts stay within the 1024-token window
     if len(prefix) > 5:
         prefix = prefix[-5:]
         if prefix[0]["role"] != "user":
@@ -468,7 +460,7 @@ def math_messages(row: Row) -> Optional[Messages]:
     solution = clean_text(row.get("answer"))
     if not question or not solution or len(solution) > 950:
         return None
-    if "####" in solution:  # GSM8K marks the final answer explicitly
+    if "####" in solution:
         thought, answer = (part.strip() for part in solution.rsplit("####", 1))
         thought = normalize_math_text(thought)
         answer = answer.strip()
@@ -637,7 +629,7 @@ def open_source(source: Source) -> Tuple[Optional[SourceStream], List[str]]:
                 found = sorted(probe[0]) if probe else "no rows"
                 raise ValueError(f"none of the first {len(probe)} rows could be used (columns: {found})")
             return SourceStream(source, dataset, itertools.chain(probe, rows)), errors
-        except Exception as exc:  # network, missing repo, schema change: reported by the caller
+        except Exception as exc:
             errors.append(f"{dataset}: {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}")
     return None, errors
 
@@ -687,7 +679,7 @@ def synthetic_chat_sample(
     max_len: int,
     domain: Optional[str] = None,
 ) -> Optional[Tuple[str, Tuple[List[int], List[int]]]]:
-    """Domain-tagged synthetic chat sample focused on verifiable math, logic & memory."""
+    """Domain-tagged synthetic chat sample focused on verifiable math, logic & memory (no canned greeting spam)."""
     if domain is None:
         u = rng.random()
         domain = "dialogue" if u < 0.02 else ("math" if u < 0.60 else ("qa_logic" if u < 0.80 else "memory"))
